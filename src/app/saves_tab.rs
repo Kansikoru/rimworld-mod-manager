@@ -29,9 +29,14 @@ impl App {
         }
     }
 
-    /// The game's Saves folder (next to the Config folder with ModsConfig.xml).
+    /// The game's Saves folder (next to the Config folder with ModsConfig.xml). Before the
+    /// game's first start there is no ModsConfig.xml yet, but Steam Cloud may already have put
+    /// the saves into the game's data folder: that one then.
     pub fn saves_folder(&self) -> Option<PathBuf> {
-        self.mods_config_path.as_deref().and_then(crate::saves::saves_dir)
+        match self.mods_config_path.as_deref() {
+            Some(config) => crate::saves::saves_dir(config),
+            None => crate::game_install::user_data_dir().map(|dir| dir.join("Saves")),
+        }
     }
 
     /// Reads the save headers in the background (the first read of big files can be slow).

@@ -28,9 +28,13 @@ pub struct ModpacksState {
 }
 
 impl App {
-    /// The game's ModLists folder (next to the Config folder with ModsConfig.xml).
+    /// The game's ModLists folder (next to the Config folder with ModsConfig.xml), or in the
+    /// game's data folder before its first start (no ModsConfig.xml yet).
     pub fn modlists_folder(&self) -> Option<PathBuf> {
-        self.mods_config_path.as_deref().and_then(crate::modlists::modlists_dir)
+        match self.mods_config_path.as_deref() {
+            Some(config) => crate::modlists::modlists_dir(config),
+            None => crate::game_install::user_data_dir().map(|dir| dir.join("ModLists")),
+        }
     }
 
     pub fn refresh_modlists(&mut self) {

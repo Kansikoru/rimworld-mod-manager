@@ -869,7 +869,10 @@ pub fn launch_rimworld(steam_paths: &SteamPaths, args: &[String]) -> Result<(), 
         .env("SteamGameId", RIMWORLD_APP_ID.to_string());
 
     match cmd.spawn() {
-        Ok(_) => Ok(()),
+        Ok(child) => {
+            crate::platform::reap_when_done(child);
+            Ok(())
+        }
         Err(e) => Err(tr!(
             "Не удалось запустить процесс: {}",
             "Could not start the process: {}",

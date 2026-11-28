@@ -10,6 +10,11 @@ pub const WAYLITH_EXE: &str = "RimWorld.exe";
 pub const STEAM_API_LIB: &str = "steam_api64.dll";
 pub const CASE_INSENSITIVE_PATHS: bool = true;
 
+/// Windows forgets a finished process by itself: nothing to wait for.
+pub fn reap_when_done(child: std::process::Child) {
+    drop(child);
+}
+
 pub const STEAMCMD_INSTALLER_URL: &str = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip";
 pub const STEAMCMD_EXE: &str = "steamcmd.exe";
 /// SteamCMD keeps `steamapps` right in its folder.

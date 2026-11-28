@@ -91,6 +91,39 @@ pub fn load_active_mods(config_path: &Path) -> Vec<String> {
     active_mods
 }
 
+/// Where to make ModsConfig.xml for a game that was never started (it writes the file on
+/// its first start): `Config/ModsConfig.xml` in the game's data folder, when that folder is
+/// there (Steam Cloud makes it with the saves). `None` when there is no such folder either.
+pub fn config_path_to_create() -> Option<PathBuf> {
+    crate::game_install::user_data_dir().map(|dir| dir.join("Config").join("ModsConfig.xml"))
+}
+
+/// Makes a ModsConfig.xml the way the game writes it, with no mods yet; saving the order
+/// then fills it in as usual. `game_version` is the game's Version.txt line.
+pub fn create_config(path: &Path, game_version: Option<&str>) -> Result<(), String> {
+    let failed = |e: std::io::Error| {
+        tr!(
+            "Не удалось создать {}: {}",
+            "Could not create {}: {}",
+            "无法创建 {}：{}",
+            path.display(),
+            e
+        )
+    };
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(failed)?;
+    }
+    let version = game_version
+        .unwrap_or("")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let text = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ModsConfigData>\n  <version>{version}</version>\n  <activeMods>\n  </activeMods>\n  <knownExpansions>\n  </knownExpansions>\n</ModsConfigData>\n"
+    );
+    crate::fs_util::write_atomic(path, text).map_err(failed)
+}
+
 pub fn save_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(), String> {
     save_active_mods_with_backup(config_path, active_mods, &backups_dir())
 }
@@ -408,6 +441,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_made_config_takes_the_order() {
+        let dir = std::env::temp_dir().join(format!("rwmm_new_config_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = dir.join("Config").join("ModsConfig.xml");
+        create_config(&config, Some("1.7.5021 rev1365")).unwrap();
+        assert!(load_active_mods(&config).is_empty());
+        let mods = vec!["brrainz.harmony".to_string(), "ludeon.rimworld".to_string()];
+        write_active_mods(&config, &mods).unwrap();
+        assert_eq!(load_active_mods(&config), mods);
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("<version>1.7.5021 rev1365</version>") && text.contains("<knownExpansions>"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

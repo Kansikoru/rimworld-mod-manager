@@ -18,7 +18,8 @@
 //! - `STEAMCMD_STEAM_ROOT`: the folder inside SteamCMD's own one that holds its `steamapps`
 //!   (empty when it is that folder itself);
 //! - `steamcmd_missing_requirement()`: what the system lacks to run SteamCMD, if anything;
-//! - `CASE_INSENSITIVE_PATHS`: whether `C:\Mods` and `c:\mods` are the same folder.
+//! - `CASE_INSENSITIVE_PATHS`: whether `C:\Mods` and `c:\mods` are the same folder;
+//! - `reap_when_done(child)`: what to do with a started program the app doesn't wait for.
 
 #[cfg(windows)]
 mod windows;

@@ -2053,11 +2053,25 @@ impl App {
 
     /// Writes the load order to ModsConfig.xml. Returns whether it was saved.
     pub fn save_config(&mut self) -> bool {
+        // A game that was never started has no ModsConfig.xml yet: it is made in the game's
+        // data folder now (as the game would), and the order goes into it.
+        if self.mods_config_path.is_none() {
+            if let Some(path) = crate::mods_config::config_path_to_create() {
+                match crate::mods_config::create_config(&path, self.steam_paths.game_version.as_deref()) {
+                    Ok(()) => self.mods_config_path = Some(path),
+                    Err(e) => {
+                        self.status_message = e;
+                        return false;
+                    }
+                }
+            }
+        }
         let Some(config_p) = self.mods_config_path.clone() else {
+            // Usually a game that was never started: it makes the file on its first start.
             self.status_message = tr!(
-                "ModsConfig.xml не найден — укажите его в Настройках",
-                "ModsConfig.xml not found — set it in Settings",
-                "找不到 ModsConfig.xml — 请在设置中指定"
+                "ModsConfig.xml не найден: запустите RimWorld один раз или укажите файл в Настройках",
+                "ModsConfig.xml not found: start RimWorld once or set the file in Settings",
+                "找不到 ModsConfig.xml：先启动一次 RimWorld，或在设置中指定文件"
             )
             .to_string();
             return false;

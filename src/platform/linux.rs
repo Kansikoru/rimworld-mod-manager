@@ -14,6 +14,15 @@ pub const WAYLITH_EXE: &str = "RimWorld";
 pub const STEAM_API_LIB: &str = "libsteam_api.so";
 pub const CASE_INSENSITIVE_PATHS: bool = false;
 
+/// A started program (the game, `steam -applaunch`) is waited for in a thread of its own.
+/// Otherwise its process stays as a zombie after it ends, for as long as this app runs: it
+/// still looks like a running game, and Steam keeps showing the game as "Stopping".
+pub fn reap_when_done(mut child: std::process::Child) {
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+}
+
 pub const STEAMCMD_INSTALLER_URL: &str = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz";
 pub const STEAMCMD_EXE: &str = "steamcmd.sh";
 /// SteamCMD keeps its library in `$HOME/Steam`; it is started with `HOME` set to its own
@@ -145,14 +154,26 @@ pub fn desktop_dir() -> Option<PathBuf> {
     xdg_dir("XDG_DESKTOP_DIR", "Desktop")
 }
 
-/// The running game, from the process names in `/proc/<pid>/comm`.
+/// The running game, from the process names in `/proc/<pid>/comm`. A process that has
+/// already ended but not been waited for (a zombie) is not the game running.
 pub fn game_pid() -> Option<u32> {
     let entries = std::fs::read_dir("/proc").ok()?;
     entries.flatten().find_map(|entry| {
         let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
         let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
-        is_game_process(&comm).then_some(pid)
+        if !is_game_process(&comm) {
+            return None;
+        }
+        let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+        (!has_ended(&stat)).then_some(pid)
     })
+}
+
+/// The state in a `/proc/<pid>/stat` line (the first field after the name in brackets):
+/// `Z` (zombie) or `X` (dead) is a process that has ended.
+fn has_ended(stat: &str) -> bool {
+    let state = stat.rfind(')').and_then(|i| stat[i + 1..].split_whitespace().next());
+    matches!(state, Some("Z" | "X"))
 }
 
 /// `comm` holds the executable's name cut to 15 bytes, with a line break.
@@ -251,14 +272,15 @@ pub fn launch_through_steam(app_id: u32, args: &[String]) -> Result<(), String> 
         .args(["-applaunch", &id])
         .args(&args)
         .spawn();
-    if native.is_ok() {
+    if let Ok(child) = native {
+        reap_when_done(child);
         return Ok(());
     }
     std::process::Command::new("flatpak")
         .args(["run", "com.valvesoftware.Steam", "-applaunch", &id])
         .args(&args)
         .spawn()
-        .map(|_| ())
+        .map(reap_when_done)
         .map_err(|_| {
             crate::i18n::tr!(
                 "Не нашлось ни Linux-версии игры, ни клиента Steam, чтобы её запустить",
@@ -316,6 +338,25 @@ mod tests {
         assert!(is_game_process("RimWorld\n"));
         assert!(!is_game_process("RimWorldModMan\n"));
         assert!(!is_game_process("steam\n"));
+    }
+
+    #[test]
+    fn ended_processes_are_told_by_their_state() {
+        assert!(has_ended("28167 (RimWorld) Z 28084 28167 28084 0 -1"));
+        assert!(has_ended("1 (Rim (World)) X 0"));
+        assert!(!has_ended("28167 (RimWorld) S 28084 28167 28084 0 -1"));
+        assert!(!has_ended("28167 (RimWorld) R 1"));
+    }
+
+    #[test]
+    fn a_waited_child_leaves_no_zombie() {
+        let child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        reap_when_done(child);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Waited for: the process is gone, not left as a zombie.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(stat.is_empty(), "the process is still there: {stat}");
     }
 
     #[test]
