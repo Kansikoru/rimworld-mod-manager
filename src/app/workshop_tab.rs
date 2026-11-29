@@ -18,6 +18,8 @@ pub struct WorkshopTabState {
     pub(super) collection_rx: Option<Receiver<CollectionMods>>,
     /// Items sent to Steam or SteamCMD from the tab this session.
     pub requested: std::collections::HashSet<String>,
+    /// The collections downloaded with the manager, the newest first.
+    pub downloaded: Vec<crate::workshop_browse::WorkshopItem>,
     pub(super) previews: std::collections::HashMap<String, PreviewSlot>,
     pub(super) preview_tx: Option<std::sync::mpsc::Sender<(String, String, u32)>>,
     pub(super) preview_rx: Option<Receiver<(String, Option<egui::ColorImage>)>>,
@@ -28,6 +30,7 @@ impl App {
     pub fn ensure_workshop_loaded(&mut self) {
         if !self.workshop.loaded {
             self.workshop.loaded = true;
+            self.load_downloaded_collections();
             self.browse_workshop();
         }
     }
@@ -38,6 +41,10 @@ impl App {
             return;
         }
         self.workshop.error = None;
+        if self.workshop.query.section == crate::workshop_browse::Section::Downloaded {
+            self.show_downloaded_collections();
+            return;
+        }
         let query = self.workshop.query.clone();
         let route = self.workshop_route();
         self.workshop.rx = Some(self.spawn_task(move || crate::workshop_browse::load_page(&query, &route)));
@@ -246,8 +253,21 @@ impl App {
     /// Workshop IDs on disk: Workshop mods, and folders named by a Workshop ID in the game's
     /// Mods folder (SteamCMD links, copies on a game without Steam).
     pub fn installed_workshop_ids(&self) -> std::collections::HashSet<String> {
+        // The folders as they are now: the mods themselves are read again only now and then.
+        let seen = self.mod_watch.seen();
+        let watched = [&self.steam_paths.workshop_path, &self.steam_paths.local_mods_path];
+        let gone = |dir: &Path| {
+            seen.as_ref().is_some_and(|(mods, _)| {
+                !mods.contains_key(dir) && watched.iter().any(|w| w.as_deref() == dir.parent())
+            })
+        };
+        let new = seen.iter().flat_map(|(mods, _)| mods.keys()).filter_map(|dir| {
+            let name = dir.file_name()?.to_str()?;
+            crate::modlists::is_workshop_id(name).then(|| name.to_string())
+        });
         self.all_mods
             .iter()
+            .filter(|m| !gone(&m.dir_path))
             .filter_map(|m| {
                 m.steam_item_id.clone().or_else(|| {
                     m.dir_path
@@ -257,6 +277,7 @@ impl App {
                         .map(str::to_string)
                 })
             })
+            .chain(new)
             .collect()
     }
 
@@ -267,6 +288,65 @@ impl App {
         }
         self.workshop.requested.insert(id.to_string());
         self.subscribe_steam_mod(id);
+    }
+
+    pub fn load_downloaded_collections(&mut self) {
+        if self.workshop.downloaded.is_empty() {
+            self.workshop.downloaded =
+                crate::workshop_browse::load_downloaded(&crate::workshop_browse::downloaded_path());
+        }
+    }
+
+    /// The "Downloaded" section: the remembered collections whose name has the search text.
+    fn show_downloaded_collections(&mut self) {
+        let text = self.workshop.query.text.to_lowercase();
+        let list = self.workshop.downloaded.iter();
+        self.workshop.items = list
+            .filter(|i| text.is_empty() || i.title.to_lowercase().contains(&text))
+            .cloned()
+            .collect();
+    }
+
+    /// Puts the collection shown into the "Downloaded" section, whatever of it is on disk.
+    pub fn remember_collection(&mut self, id: &str) {
+        self.load_downloaded_collections();
+        if let Some(item) = self.workshop.items.iter().find(|i| i.id == id).cloned() {
+            crate::workshop_browse::remember_downloaded(&mut self.workshop.downloaded, &item);
+            self.save_downloaded_collections();
+        }
+    }
+
+    /// The collection is in the "Downloaded" section.
+    pub fn collection_remembered(&self, id: &str) -> bool {
+        self.workshop.downloaded.iter().any(|i| i.id == id)
+    }
+
+    /// Downloads what is missing of a collection, and remembers the collection.
+    pub fn download_collection(&mut self, id: &str, missing: Vec<String>) {
+        self.remember_collection(id);
+        self.download_workshop_items(missing);
+    }
+
+    /// Takes a collection out of the "Downloaded" section; its mods stay.
+    pub fn forget_downloaded_collection(&mut self, id: &str) {
+        self.workshop.downloaded.retain(|i| i.id != id);
+        self.save_downloaded_collections();
+        if self.workshop.query.section == crate::workshop_browse::Section::Downloaded {
+            self.workshop.selected = None;
+            self.show_downloaded_collections();
+        }
+    }
+
+    fn save_downloaded_collections(&mut self) {
+        let path = crate::workshop_browse::downloaded_path();
+        if let Err(e) = crate::workshop_browse::save_downloaded(&path, &self.workshop.downloaded) {
+            self.status_message = tr!(
+                "Не удалось сохранить список скачанных коллекций: {}",
+                "Could not save the list of downloaded collections: {}",
+                "无法保存已下载合集列表：{}",
+                e
+            );
+        }
     }
 
     /// W1: downloads the Workshop item together with its missing dependencies.

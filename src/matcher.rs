@@ -19,6 +19,7 @@ pub fn classify_and_link_translations(mods: &mut [ModInfo]) {
     for m in mods.iter_mut() {
         if is_protected_package_id(&m.package_id) {
             m.is_translation_mod = false;
+            m.translation_like = false;
             m.parent_package_id = None;
             continue;
         }
@@ -31,6 +32,27 @@ pub fn classify_and_link_translations(mods: &mut [ModInfo]) {
             m.is_translation_mod = false;
             m.parent_package_id = None;
         }
+        m.translation_like =
+            is_trans || (reads_like_translation(m) && find_parent_package_id(m, &id_to_index, &name_to_id).is_some());
+    }
+}
+
+/// A translation by its name that the strict rule doesn't take for one, because it brings a
+/// compatibility patch, translated textures or whole Defs along. Good enough for the category
+/// only: nothing is deleted by it. It also needs a mod on disk it belongs to.
+fn reads_like_translation(m: &ModInfo) -> bool {
+    let name = m.name.to_lowercase();
+    let marked = crate::models::has_translation_keyword(&name) || crate::models::is_mod_name_translation_tagged(&name);
+    // "ru", "Russian": a flag, a faction or a weapon pack may be called that too, so there
+    // must be a language inside, and no Defs.
+    let language = crate::models::has_ru_tag_or_keyword(&name)
+        || crate::models::has_zh_tag_or_keyword(&name)
+        || crate::models::has_de_tag_or_keyword(&name)
+        || crate::models::has_fr_tag_or_keyword(&name);
+    if m.has_defs {
+        marked && !m.has_assemblies
+    } else {
+        marked || (language && !m.languages.is_empty())
     }
 }
 
@@ -350,6 +372,24 @@ pub fn translations_for_mod(
         .collect()
 }
 
+/// One of the mod's translations among these Workshop items is already on disk.
+pub fn translation_installed(
+    items: &[crate::workshop_search::WorkshopItemResult],
+    base_name: &str,
+    base_steam_id: Option<&str>,
+    target_lang: crate::models::TranslationTargetLang,
+    installed_steam_ids: &std::collections::HashSet<String>,
+) -> bool {
+    let on_disk: Vec<_> = items
+        .iter()
+        .filter(|i| installed_steam_ids.contains(&i.id))
+        .cloned()
+        .collect();
+    filter_and_rank_workshop_translations(on_disk, base_name, base_steam_id, target_lang)
+        .iter()
+        .any(|item| title_names_mod(base_name, &item.title))
+}
+
 /// Strictly filters and ranks Workshop translation items against a base mod and target language.
 pub fn filter_and_rank_workshop_translations(
     items: Vec<crate::workshop_search::WorkshopItemResult>,
@@ -406,6 +446,122 @@ pub fn filter_and_rank_workshop_translations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real mods of 30.11.2026 that the strict rule doesn't take for translations:
+    /// name, languages, Defs, DLLs, whether a mod they depend on is there.
+    #[test]
+    fn translations_with_patches_get_the_category() {
+        let translations = [
+            ("World Domination 2.0 RUS", 1, false, false),
+            ("Vanilla Books Expanded Russian Language Pack", 1, false, false),
+            ("Русский язык для Alpha Animals", 1, false, false),
+            ("Vanilla Backstories Expanded Russian Language Pack", 1, true, false),
+            (
+                "Big and Small Races и Prerequisites Framework (Russian Language Pack)",
+                0,
+                false,
+                false,
+            ),
+            ("Vanilla Quests Expanded - Cryptoforge[RU]", 0, true, false),
+            ("Vanilla Gravship Expanded - Chapter 1 Russian", 1, false, false),
+            ("Alpha Random ru", 1, false, false),
+            ("ISEKAI RPG LEVELING ru th pr", 4, false, true),
+            ("Big and Small - Vampires and the Undead [rus]", 1, false, false),
+            ("Leo - Events Russian Language", 1, false, false),
+            ("ISEKAI RPG LEVELING - Full Russian Translation", 1, false, true),
+            ("Alpha Props - Ship Parts - Русский перевод", 0, false, false),
+            (
+                "Vanilla Storytellers Expanded - Winston Waves - Русский перевод",
+                0,
+                false,
+                true,
+            ),
+            ("[RUS] Big and Small - Framework", 2, false, true),
+        ];
+        let others = [
+            (
+                "The Dead Man's Switch - GuardianCorps 失能机关扩展-戍卫兵团",
+                3,
+                true,
+                true,
+            ),
+            ("[KCB] Liftoff Effects (이륙 이펙트)", 6, true, true),
+            ("LunarFramework Harmony 3 兼容修复", 0, false, true),
+            ("Rimsenal Style Pack - French", 1, true, false),
+            ("Russian: Adaptive Storage Framework", 3, true, true),
+            // Made up: content that is Russian, not in Russian.
+            ("Russian Weapons", 0, true, false),
+            ("Rus Flags Retexture", 0, false, false),
+        ];
+        let parent = make_test_mod("some.parent", "Some Parent");
+        let make = |(name, langs, defs, dll): (&str, usize, bool, bool)| ModInfo {
+            languages: vec!["Russian".to_string(); langs],
+            has_defs: defs,
+            has_assemblies: dll,
+            has_other_content: true,
+            has_patches: true,
+            load_after: vec!["some.parent".into()],
+            ..make_test_mod("some.translation", name)
+        };
+        for (case, expected) in translations
+            .map(|c| (c, true))
+            .into_iter()
+            .chain(others.map(|c| (c, false)))
+        {
+            let mut mods = vec![parent.clone(), make(case)];
+            classify_and_link_translations(&mut mods);
+            assert_eq!(mods[1].translation_like, expected, "{}", case.0);
+            let translation = vec![crate::categories::ModCategory::Translation];
+            assert_eq!(
+                crate::categories::compute_categories(&mods[1], 0) == translation,
+                expected,
+                "{}",
+                case.0
+            );
+            // Never to be deleted with "all translations": it has more than a language inside.
+            assert!(!mods[1].is_translation_mod, "{}", case.0);
+            // Without the mod it belongs to, it's a mod of its own.
+            let mut alone = vec![make(case)];
+            classify_and_link_translations(&mut alone);
+            assert!(!alone[0].translation_like, "{}", case.0);
+        }
+    }
+
+    /// Live, read-only: `cargo test real_unrecognized_translations -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_unrecognized_translations() {
+        let paths = crate::steam::detect_steam_paths();
+        let mut mods =
+            crate::scanner::scan_mods(paths.workshop_path.as_deref(), paths.local_mods_path.as_deref(), None);
+        classify_and_link_translations(&mut mods);
+        let strict = mods.iter().filter(|m| m.is_translation_mod).count();
+        println!("{} mods, {strict} translations by the strict rule", mods.len());
+        for m in mods.iter().filter(|m| !m.is_translation_mod) {
+            let name = m.name.to_lowercase();
+            let marked = is_translation_title(&m.name)
+                || crate::models::is_package_id_translation(&m.package_id.to_lowercase())
+                || crate::models::has_translation_keyword(&name);
+            if marked {
+                println!(
+                    "{} {} | {} | langs {} defs {} ({}) dll {} patches {} textures {} other {} | deps {} after {} cat {:?}",
+                    if m.translation_like { "+" } else { "-" },
+                    m.name,
+                    m.package_id,
+                    m.languages.len(),
+                    m.has_defs,
+                    m.def_stats.total_defs,
+                    m.has_assemblies,
+                    m.has_patches,
+                    m.has_textures,
+                    m.has_other_content,
+                    m.dependencies.len(),
+                    m.load_after.len(),
+                    crate::categories::compute_categories(m, 0)
+                );
+            }
+        }
+    }
     use crate::models::{ModInfo, ModOrigin};
     use std::collections::HashMap;
     use std::path::PathBuf;

@@ -46,7 +46,7 @@ impl Section {
     }
 }
 
-/// Width of the section list on the left.
+/// The least width of the section list on the left.
 const NAV_W: f32 = 244.0;
 
 /// Where the open section is kept (egui's memory, not the app).
@@ -71,10 +71,27 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
         .as_ref()
         .map(|r| (r.culprits.len().max(usize::from(r.has_hard_crash)), true));
 
+    let count_of = |item: Section| match item {
+        Section::Errors => errors_count.filter(|(n, _)| *n > 0),
+        _ => None,
+    };
+    let groups: [(&str, &[Section]); 2] = [
+        (
+            crate::i18n::tr!("ОТЧЁТ", "REPORT", "报告"),
+            &[Section::Overview, Section::Errors, Section::FullLog],
+        ),
+        (
+            crate::i18n::tr!("ДИАГНОСТИКА", "DIAGNOSTICS", "诊断"),
+            &[Section::Changes, Section::Bisect, Section::LoadTime, Section::InGame],
+        ),
+    ];
+    let items = groups.iter().flat_map(|(_, items)| items.iter());
+    let nav_w = side_nav_width(ui, items.map(|&i| (i.title(t), count_of(i))), 34.0, NAV_W, 0.4);
+
     egui::Panel::left("analyzer_nav")
         .resizable(false)
-        .default_size(NAV_W)
-        .size_range(NAV_W..=NAV_W)
+        .default_size(nav_w)
+        .size_range(nav_w..=nav_w)
         .show_separator_line(false)
         .frame(egui::Frame {
             outer_margin: egui::Margin {
@@ -108,23 +125,10 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
             });
             ui.add_space(4.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            let groups: [(&str, &[Section]); 2] = [
-                (
-                    crate::i18n::tr!("ОТЧЁТ", "REPORT", "报告"),
-                    &[Section::Overview, Section::Errors, Section::FullLog],
-                ),
-                (
-                    crate::i18n::tr!("ДИАГНОСТИКА", "DIAGNOSTICS", "诊断"),
-                    &[Section::Changes, Section::Bisect, Section::LoadTime, Section::InGame],
-                ),
-            ];
             for (title, items) in groups {
                 side_nav_group(ui, title, false);
                 for &item in items {
-                    let count = match item {
-                        Section::Errors => errors_count.filter(|(n, _)| *n > 0),
-                        _ => None,
-                    };
+                    let count = count_of(item);
                     if side_nav_item(ui, item.icon(), item.title(t), item == section, false, count).clicked() {
                         section = item;
                     }
@@ -364,7 +368,7 @@ fn render_culprits(ui: &mut Ui, t: crate::i18n::I18n, report: &crate::analyzer::
         card_container(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.heading(
                         egui::RichText::new(&culprit.mod_name)
                             .color(THEME.text_primary)

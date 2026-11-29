@@ -1,0 +1,324 @@
+# Что за что отвечает
+
+RimWorld Mod Manager: программа на Rust (окно на egui/eframe), которая управляет модами RimWorld 1.6 и 1.7. Здесь описано, где что лежит и что делает каждый файл.
+
+- [Как всё устроено в целом](#как-всё-устроено-в-целом)
+- [Где искать, если нужно поменять…](#где-искать-если-нужно-поменять)
+- [Запуск и ядро](#запуск-и-ядро)
+- [Моды на диске](#моды-на-диске)
+- [Порядок загрузки и зависимости](#порядок-загрузки-и-зависимости)
+- [Steam и Workshop](#steam-и-workshop)
+- [Сборки, сохранения, версии модов](#сборки-сохранения-версии-модов)
+- [Диагностика](#диагностика)
+- [Текстуры](#текстуры)
+- [Настройки и мелочи](#настройки-и-мелочи)
+- [Экраны](#экраны)
+- [Операционные системы](#операционные-системы)
+- [Мод-компаньон](#мод-компаньон)
+- [Файлы программы на диске](#файлы-программы-на-диске)
+- [Остальные папки проекта](#остальные-папки-проекта)
+- [Сборка, проверки, релиз](#сборка-проверки-релиз)
+- [Правила, которые легко нарушить](#правила-которые-легко-нарушить)
+
+## Как всё устроено в целом
+
+```
+ экраны               src/ui/view_*.rs      рисуют вкладки и окна, сами ничего не решают
+    │ вызывают
+ приложение           src/app.rs, src/app/  состояние программы и действия пользователя
+    │ запускает в фоне
+ логика               src/*.rs              сканирование, сортировка, Steam, анализ логов…
+    │ спрашивает
+ операционная система src/platform/         пути, имена файлов, запущена ли игра
+```
+
+- **Всё состояние** хранится в одной структуре `App` (`src/app.rs`). У больших областей своя часть состояния и свой файл в `src/app/`.
+- **Долгая работа** идёт в фоновых потоках: `App::spawn_task` запускает, `App::poll_background_tasks` каждый кадр забирает результат. Окно при этом не зависает.
+- **Со Steam** программа разговаривает через отдельный невидимый процесс: тот же exe, запущенный с `--steam-helper`. Почему, см. [Steam и Workshop](#steam-и-workshop).
+- **Тексты** на трёх языках: русский, английский, китайский.
+
+## Где искать, если нужно поменять…
+
+| Что | Где |
+|---|---|
+| Автосортировку | [sorter.rs](src/sorter.rs) |
+| Встроенные правила порядка | [default_community_rules.json](data/default_community_rules.json) |
+| Категории модов (Перевод, Патч, Фреймворк…) | [categories.rs](src/categories.rs), для переводов ещё [matcher.rs](src/matcher.rs) |
+| Скачивание и отписку через Steam | [steam_queue.rs](src/steam_queue.rs), [steam.rs](src/steam.rs), [steam/helper.rs](src/steam/helper.rs) |
+| Скачивание через SteamCMD | [steamcmd.rs](src/steamcmd.rs) |
+| Удаление модов | [cleaner.rs](src/cleaner.rs), запуск из `App::confirm_pending_delete` |
+| Удаление сборки вместе с модами | [app/pack_delete.rs](src/app/pack_delete.rs) |
+| Обновление счётчиков само по себе | [mod_watch.rs](src/mod_watch.rs) |
+| Вкладку Workshop и «Скачанные» | [workshop_browse.rs](src/workshop_browse.rs), [app/workshop_tab.rs](src/app/workshop_tab.rs), [ui/view_workshop.rs](src/ui/view_workshop.rs) |
+| Поиск переводов | [matcher.rs](src/matcher.rs), [app/translations_tab.rs](src/app/translations_tab.rs) |
+| Разбор логов и вылетов | [analyzer.rs](src/analyzer.rs) |
+| Тексты и переводы интерфейса | [i18n.rs](src/i18n.rs) и макрос `tr!` прямо в коде |
+| Цвета и темы | [ui/theme.rs](src/ui/theme.rs) |
+| Кнопки, метки, карточки | [ui/components.rs](src/ui/components.rs) |
+| Пути и особенности Windows, Linux, macOS | [platform/](src/platform) |
+| Номер версии | [Cargo.toml](Cargo.toml) |
+
+## Запуск и ядро
+
+| Файл | За что отвечает |
+|---|---|
+| [main.rs](src/main.rs) | Точка входа. Пишет падения в `crash_log.txt`, с `--steam-helper` становится помощником Steam, иначе открывает окно. В режиме снимков окно за экраном |
+| [lib.rs](src/lib.rs) | Список всех модулей |
+| [app.rs](src/app.rs) | Сердце программы: структура `App`, список модов и порядок, отмена и повтор, сканирование, удаление, запуск игры, боковая панель, окна подтверждения |
+| [models.rs](src/models.rs) | Общие типы: `ModInfo` (один мод), языки переводов, признаки перевода в названии, защищённые моды |
+| [i18n.rs](src/i18n.rs) | Тексты интерфейса на трёх языках, макрос `tr!` |
+| [fs_util.rs](src/fs_util.rs) | Безопасная запись файла (через временный), копирование папок, удаление ссылок |
+
+Области приложения, `src/app/`:
+
+| Файл | За что отвечает |
+|---|---|
+| [workshop_tab.rs](src/app/workshop_tab.rs) | Вкладка Workshop: поиск, коллекции, «Скачанные», картинки, кнопки «Скачать» |
+| [modpacks_tab.rs](src/app/modpacks_tab.rs) | Сборки: создать, включить, переименовать, сравнить, объединить, импорт и экспорт |
+| [pack_delete.rs](src/app/pack_delete.rs) | «Удалить вместе с модами»: что удалится, что останется и кто это держит |
+| [saves_tab.rs](src/app/saves_tab.rs) | Сохранения: моды из сохранения, сравнение, переименование, удаление |
+| [translations_tab.rs](src/app/translations_tab.rs) | Поиск переводов для мода и для всей сборки, галочки, подписка |
+| [optimizer_tab.rs](src/app/optimizer_tab.rs) | Запуск и откат оптимизации текстур, проверка видеопамяти перед игрой |
+| [analyzer_tab.rs](src/app/analyzer_tab.rs) | Анализ лога, компаньон, последний рабочий порядок |
+| [bisect_tab.rs](src/app/bisect_tab.rs) | Поиск сломанного мода по шагам |
+| [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Установка SteamCMD и загрузки через него |
+
+## Моды на диске
+
+| Файл | За что отвечает |
+|---|---|
+| [scanner.rs](src/scanner.rs) | Читает папки модов и `About.xml`, определяет содержимое и языки, убирает дубли с одинаковым packageId |
+| [mod_watch.rs](src/mod_watch.rs) | Следит за папками модов: взгляд раз в 2 секунды двигает счётчики, полное сканирование само запускается изредка |
+| [categories.rs](src/categories.rs) | Категория мода по тому, что у него внутри. Ручные категории пользователя важнее |
+| [matcher.rs](src/matcher.rs) | Что является переводом и чей он, подбор переводов по названию |
+| [game_install.rs](src/game_install.rs) | Какая игра установлена (1.6 Unity или 1.7 Waylith), где её файлы, запущена ли, очистка кэша |
+| [cleaner.rs](src/cleaner.rs) | Отписка и перемещение папок в Корзину. Core и DLC не удаляет никогда |
+| [freeze.rs](src/freeze.rs) | «Заморозка»: оставить текущую версию мода |
+| [mod_colors.rs](src/mod_colors.rs) | Цветные метки модов |
+| [relations.rs](src/relations.rs) | Подсветка связанных модов: переводы, дополнения, зависимости |
+| [icon_cache.rs](src/icon_cache.rs) | Кэш картинок модов |
+
+## Порядок загрузки и зависимости
+
+| Файл | За что отвечает |
+|---|---|
+| [sorter.rs](src/sorter.rs) | Автосортировка |
+| [dependencies.rs](src/dependencies.rs) | Проверка зависимостей: нет, выключена, стоит не там, несовместима |
+| [community_rules.rs](src/community_rules.rs) | Правила порядка: встроенные и база RimSort |
+| [user_order.rs](src/user_order.rs) | Правила пользователя: «Запомнить место в порядке» |
+| [version_check.rs](src/version_check.rs) | Подходит ли мод к версии игры |
+| [mods_config.rs](src/mods_config.rs) | Чтение и запись `ModsConfig.xml`, резервные копии |
+
+**Как работает сортировка.** Моды связываются правилами «этот раньше того». Правила добавляются от сильных к слабым, и правило, которое замкнуло бы круг, не добавляется:
+
+1. `About.xml` модов: сначала force-правила, потом `loadAfter`/`loadBefore`, потом зависимости. Это же проверяет сама игра.
+2. Core и DLC в своём порядке. Выше них встают моды, которые сами об этом просят (Loading Progress, Faster Game Loading), ниже все остальные.
+3. Правила пользователя.
+4. Переводы после своего мода.
+5. Правила сообщества.
+6. HugsLib и VEF повыше.
+
+Среди модов, которым порядок безразличен, решает группа (фреймворки, расы, предметы, патчи…), внутри группы остаётся порядок пользователя.
+
+## Steam и Workshop
+
+| Файл | За что отвечает |
+|---|---|
+| [steam.rs](src/steam.rs) | Где Steam и игра, вызовы Steam API: подписка, отписка, запросы к Workshop. Запуск игры |
+| [steam/helper.rs](src/steam/helper.rs) | Отдельный короткий процесс для Steam API и общение с ним |
+| [steam_queue.rs](src/steam_queue.rs) | Фоновый «сторож»: доводит загрузки и удаления до конца |
+| [steam_web.rs](src/steam_web.rs) | Общий HTTP-клиент и адреса сайта Steam |
+| [workshop_browse.rs](src/workshop_browse.rs) | Каталог Workshop: страницы, коллекции, описания, картинки, список «Скачанных» |
+| [workshop_search.rs](src/workshop_search.rs) | Поиск в Workshop по названию |
+| [workshop_db.rs](src/workshop_db.rs) | База «packageId ↔ номер в Workshop» |
+| [name_search.rs](src/name_search.rs) | Поиск недостающих модов по названию |
+| [mod_updates.rs](src/mod_updates.rs) | Какие моды устарели, загрузка состава коллекций |
+| [changelog.rs](src/changelog.rs) | Список изменений мода со страницы Workshop |
+| [steamcmd.rs](src/steamcmd.rs) | Загрузка модов без клиента Steam |
+
+**Почему нужен отдельный процесс.** Steam считает запущенной игрой тот процесс, который включил Steam API, и до его завершения не удаляет файлы модов. Поэтому менеджер сам Steam API не включает: это делает помощник, который выполняет одну задачу и выходит.
+
+**Что делает сторож** (`steam_queue.rs`):
+- отправляет запросы пачками по 50 и ждёт ответ на каждый: около сотни запросов подряд Steam принимает, остальные молча теряет;
+- хранит очередь в `steam_queue.json` и продолжает после перезапуска менеджера;
+- сначала удаления, потом загрузки; пока запущена игра, ждёт;
+- если Steam занят делом, не вмешивается;
+- побеждает последнее действие пользователя: от чего отписался, заново не скачает; что попросил снова, не удалит.
+
+## Сборки, сохранения, версии модов
+
+| Файл | За что отвечает |
+|---|---|
+| [modlists.rs](src/modlists.rs) | Сборки: файлы `.rml` самой игры, чтение, запись, сравнение, архивы |
+| [modlist_settings.rs](src/modlist_settings.rs) | Настройки модов, сохранённые вместе со сборкой |
+| [modlist_images.rs](src/modlist_images.rs) | Картинки сборок |
+| [modlist_tags.rs](src/modlist_tags.rs) | Метки сборок |
+| [saves.rs](src/saves.rs) | Список модов из сохранения, резервные копии сохранений |
+| [mod_versions.rs](src/mod_versions.rs) | Прошлая версия мода перед обновлением и её возврат |
+| [last_good.rs](src/last_good.rs) | Последний рабочий набор модов: что изменилось с тех пор |
+
+## Диагностика
+
+| Файл | За что отвечает |
+|---|---|
+| [analyzer.rs](src/analyzer.rs) | Разбор `Player.log`: ошибки, виновные моды, причина вылета, отчёты |
+| [bisect.rs](src/bisect.rs) | Поиск сломанного мода делением пополам |
+| [load_time.rs](src/load_time.rs) | Сколько грузится игра, история запусков |
+| [load_profile.rs](src/load_profile.rs) | Время загрузки по модам |
+| [tick_profile.rs](src/tick_profile.rs) | Нагрузка модов во время игры |
+| [companion.rs](src/companion.rs) | Установка и обновление мода-компаньона |
+| [companion_report.rs](src/companion_report.rs) | Чтение отчёта компаньона |
+
+## Текстуры
+
+| Файл | За что отвечает |
+|---|---|
+| [optimizer.rs](src/optimizer.rs) | Сжатие текстур в DDS, откат, расчёт видеопамяти, исправление перевёрнутых текстур между 1.6 и 1.7 |
+
+## Настройки и мелочи
+
+| Файл | За что отвечает |
+|---|---|
+| [settings.rs](src/settings.rs) | Настройки программы: пути, язык, параметры запуска, SteamCMD |
+| [ui_prefs.rs](src/ui_prefs.rs) | Внешний вид: тема, шрифт, размер текста, видимые вкладки |
+| [settings_backup.rs](src/settings_backup.rs) | Перенос настроек одним файлом |
+| [fonts.rs](src/fonts.rs) | Загрузка шрифтов |
+| [update_check.rs](src/update_check.rs) | Проверка новой версии на GitHub раз в день. Сама ничего не скачивает |
+
+## Экраны
+
+Всё в `src/ui/`. Экраны только рисуют и вызывают методы `App`.
+
+| Файл | Что показывает |
+|---|---|
+| [view_mods.rs](src/ui/view_mods.rs) | Моды: доступные, активные, описание справа |
+| [view_workshop.rs](src/ui/view_workshop.rs) | Workshop: моды, коллекции, скачанные |
+| [view_sets.rs](src/ui/view_sets.rs) | Сборки |
+| [view_saves.rs](src/ui/view_saves.rs) | Сохранения |
+| [view_translations.rs](src/ui/view_translations.rs) | Переводы |
+| [view_optimizer.rs](src/ui/view_optimizer.rs) | Оптимизация |
+| [view_analyzer.rs](src/ui/view_analyzer.rs) | Анализатор логов и все его разделы |
+| [view_settings.rs](src/ui/view_settings.rs) | Настройки |
+| [view_bisect.rs](src/ui/view_bisect.rs) | Окно «Поиск сломанного мода» |
+| [view_name_search.rs](src/ui/view_name_search.rs) | Окно «Найти моды по названию» |
+| [view_changelog.rs](src/ui/view_changelog.rs) | Окно «Что изменилось» |
+| [view_steamcmd.rs](src/ui/view_steamcmd.rs) | Окно SteamCMD |
+| [view_search.rs](src/ui/view_search.rs) | Общий поиск (Ctrl+K) |
+| [components.rs](src/ui/components.rs) | Общие элементы: кнопки, метки, карточки, пункты меню |
+| [theme.rs](src/ui/theme.rs) | Темы и цвета, заголовок окна |
+| [icons.rs](src/ui/icons.rs) | Значки |
+
+## Операционные системы
+
+| Файл | За что отвечает |
+|---|---|
+| [platform/mod.rs](src/platform/mod.rs) | Список того, что у каждой системы своё |
+| [platform/windows.rs](src/platform/windows.rs) | Windows: реестр, AppData, `tasklist` |
+| [platform/linux.rs](src/platform/linux.rs) | Linux: папки Steam, XDG, `/proc`. Проверено только в WSL |
+| [platform/macos.rs](src/platform/macos.rs) | macOS: экспериментально, на настоящем Mac не проверялось |
+
+Остальной код не должен знать про конкретную систему: всё спрашивается здесь.
+
+## Мод-компаньон
+
+Маленький мод для игры (C#), папка `companion/`. Менеджер хранит его внутри себя и ставит по кнопке. Игру не меняет, только читает.
+
+| Файл | За что отвечает |
+|---|---|
+| [LoadTimeReporter.cs](companion/Source/LoadTimeReporter.cs) | Пишет в лог точное время загрузки |
+| [CompanionReport.cs](companion/Source/CompanionReport.cs) | Отчёт: что моды заменили друг у друга, какие методы патчат несколько модов |
+| [TextureMemory.cs](companion/Source/TextureMemory.cs) | Видеопамять текстур по модам (только 1.6) |
+| [TickProfiler.cs](companion/Source/TickProfiler.cs) | Замер нагрузки модов в игре по запросу менеджера |
+| [JsonWriter.cs](companion/Source/JsonWriter.cs) | Запись JSON |
+| [build.ps1](companion/build.ps1) | Сборка dll для 1.6 и 1.7. Готовые dll лежат в репозитории |
+
+## Файлы программы на диске
+
+В Windows всё в `%LOCALAPPDATA%\RimWorldModManager`, в Linux в `~/.local/share/RimWorldModManager`, в macOS в `~/Library/Application Support/RimWorldModManager`.
+
+| Файл или папка | Что внутри |
+|---|---|
+| `settings.json`, `ui_prefs.json` | Настройки и внешний вид |
+| `steam_queue.json` | Что ещё скачать и удалить. Есть, только пока есть работа |
+| `downloaded_collections.json` | Раздел «Скачанные» |
+| `category_overrides.json`, `mod_colors.json` | Категории и цвета, выбранные вручную |
+| `user_order_rules.json` | Свои правила порядка |
+| `community_rules.json` | Скачанные правила сообщества |
+| `ignored_duplicates.json`, `optimizer_ignore.txt` | Что пользователь попросил не показывать и не трогать |
+| `modlist_tags.json`, `modlist_images\`, `modlist_settings\` | Метки, картинки и настройки сборок |
+| `mod_settings_backup\` | Настройки модов до замены настройками сборки |
+| `backups\` | Копии `ModsConfig.xml` |
+| `mod_versions\` | Прошлые версии модов |
+| `texture_backup\`, `dds_manifest.tsv` | Для отката оптимизации текстур |
+| `last_good.json`, `load_times.json`, `bisect.json` | Последний рабочий порядок, история загрузок, незаконченный поиск сломанного мода |
+| `load_probe.csv`, `verbose_log_for_load_profile.txt` | Замеры загрузки |
+| `companion_report.json`, `tick_profile.json`, `tick_profile.request` | Обмен с компаньоном |
+| `workshop_ids.json`, `category_cache.json`, `texture_sides_cache.tsv`, `cache\` | Кэши, восстанавливаются сами |
+| `update_check.json` | Последняя проверка новой версии |
+| `steamcmd\` | SteamCMD и его загрузки |
+| `crash_log.txt` | Падения программы |
+
+Порядок модов и сборки хранит сама игра: `ModsConfig.xml` и папка `ModLists`.
+
+## Остальные папки проекта
+
+| Путь | Что это |
+|---|---|
+| `assets/` | Значки, иконка, шрифты Montserrat |
+| `data/` | Встроенные правила порядка |
+| `tests/` | [steam_helper.rs](tests/steam_helper.rs): проверка процесса-помощника. `data/`: образцы логов и отчётов. Остальные тесты лежат внутри самих модулей |
+| `packaging/` | Упаковка для Linux и macOS |
+| `docs/` | Скриншоты для README |
+| `.github/workflows/` | Проверки и релизы |
+| [build.rs](build.rs) | Иконка в exe, библиотеки C++ для Linux и macOS |
+| [README.md](README.md), [README.ru.md](README.ru.md) | Описание для пользователей |
+| [PORT-LINUX.md](PORT-LINUX.md), [PORT-MACOS.md](PORT-MACOS.md) | Заметки о портах |
+| `promo/`, `PLAN.md`, `run_rust.bat` | Личное, в git не попадает |
+| `target/` | Результат сборки, в git не попадает |
+
+## Сборка, проверки, релиз
+
+```powershell
+cargo build --release
+```
+
+```powershell
+cargo fmt --check
+```
+
+```powershell
+cargo clippy --all-targets -- -D warnings
+```
+
+```powershell
+cargo test
+```
+
+Готовая программа: `target\release\rimworld-mod-manager.exe`.
+
+Проверки на настоящих данных компьютера запускаются отдельно, они только читают. Например, нарушения порядка в текущем списке модов:
+
+```powershell
+cargo test --lib real_order_complaints -- --ignored --nocapture
+```
+
+| Файл | Когда срабатывает |
+|---|---|
+| [ci.yml](.github/workflows/ci.yml) | На push и pull request: Windows, Linux, macOS |
+| [release.yml](.github/workflows/release.yml) | На тег `v*`: exe, страница релиза, Nexus (если в коммите версии нет `Skip-Nexus: true`), затем Linux и macOS |
+| [linux-release.yml](.github/workflows/linux-release.yml) | AppImage и tar.gz. Можно запустить вручную |
+| [macos-release.yml](.github/workflows/macos-release.yml) | zip с приложением. Можно запустить вручную |
+
+Снимки экрана делает сама программа, окно при этом за экраном: `RWMM_SCREENSHOT` (файл), `RWMM_WINDOW` (размер), `RWMM_TAB` (вкладка), `RWMM_WAIT` (секунды), `RWMM_SET` и `RWMM_SAVE` (какую сборку или сохранение открыть).
+
+## Правила, которые легко нарушить
+
+1. **Не включать Steam API в самом менеджере**, только через `steam/helper.rs`. Иначе Steam решит, что запущена игра, и перестанет удалять и обновлять моды.
+2. **«Удалить все переводы» работает по строгому признаку** `is_translation_mod`. Мягкий `translation_like` годится только для категории: по нему удалять нельзя.
+3. **Сначала отписка, потом удаление папки.** Если Steam отписку не принял, папку не трогать: он скачает мод заново.
+4. **Удалять в Корзину**, а не насовсем.
+5. **Файлы писать через `fs_util::write_atomic`**, чтобы сбой не оставил половину файла.
+6. **Пути и имена для разных систем** только через `platform`.
+7. **Каждый текст на трёх языках.**
+8. **Долгую работу** выносить в фон, в отрисовке её быть не должно.
+9. **Новое правило порядка** добавлять через `LoadGraph::add`, он сам не даст замкнуть круг.

@@ -272,16 +272,43 @@ pub fn classify_mod_tier_with_db(
     ModTier::Tier5ContentItems
 }
 
-/// Where an edge of the load order graph comes from, strongest first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Edge {
-    /// A mod's About.xml: dependencies, loadAfter, loadBefore.
-    AboutXml,
-    /// The player's own rule (`user_order.rs`); dropped where it goes against About.xml.
-    Own,
-    /// Community rules, translations after their mod, Core and the DLCs first, frameworks
-    /// early; dropped where it goes against an own rule.
-    Soft,
+/// The load order graph: which mod comes before which. Rules are added from the strongest to
+/// the weakest, and one that would close a circle with those already there is left out. So a
+/// weak rule never costs a strong one: a circle has no order, and taking it apart later would
+/// break any rule in it.
+struct LoadGraph {
+    next: Vec<HashSet<usize>>,
+}
+
+impl LoadGraph {
+    fn new(mods: usize) -> Self {
+        Self {
+            next: vec![HashSet::new(); mods],
+        }
+    }
+
+    /// Whether `to` comes after `from` by the rules so far.
+    fn reaches(&self, from: usize, to: usize) -> bool {
+        let mut seen = vec![false; self.next.len()];
+        let mut stack = vec![from];
+        while let Some(at) = stack.pop() {
+            if at == to {
+                return true;
+            }
+            for &n in &self.next[at] {
+                if !std::mem::replace(&mut seen[n], true) {
+                    stack.push(n);
+                }
+            }
+        }
+        false
+    }
+
+    fn add(&mut self, before: usize, after: usize) {
+        if before != after && !self.next[before].contains(&after) && !self.reaches(after, before) {
+            self.next[before].insert(after);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -390,22 +417,6 @@ pub fn sort_load_order_with_db(
         }
     }
 
-    let mut adj: HashMap<String, HashSet<String>> = HashMap::new();
-    let mut in_degree: HashMap<String, usize> = HashMap::new();
-
-    for (id_lower, _) in &unique_active {
-        in_degree.insert(id_lower.clone(), 0);
-        adj.insert(id_lower.clone(), HashSet::new());
-    }
-
-    // The player's own rules turn round any edge but a mod's About.xml (which the game
-    // checks): the opposite edge of each own rule is not added.
-    let turned_round: HashSet<(String, String)> = db_ref
-        .user_order
-        .iter()
-        .map(|r| (r.after.to_lowercase(), r.before.to_lowercase()))
-        .collect();
-
     // A mod named in a rule may be enabled as its Steam copy, `<id>_steam` (the game's name
     // for the second copy of a mod), or the other way round: it's the same mod, so the rule
     // holds for it. Without this, a dependency enabled as `_steam` got no edge, the sort left
@@ -425,114 +436,158 @@ pub fn sort_load_order_with_db(
             .map(str::to_string)
     };
 
-    let mut add_edge = |from: &str, to: &str, kind: Edge| {
+    let mut graph = LoadGraph::new(total_mods);
+    let mut add_edge = |from: &str, to: &str| {
         let (Some(from_l), Some(to_l)) = (resolve(from), resolve(to)) else {
             return;
         };
-        if from_l != to_l {
-            if is_canon_official(&to_l) && !is_canon_official(&from_l) {
-                return;
-            }
-            match kind {
-                Edge::AboutXml => {}
-                // About.xml edges are all in by now.
-                Edge::Own if adj.get(&to_l).is_some_and(|next| next.contains(&from_l)) => return,
-                Edge::Own => {}
-                Edge::Soft if turned_round.contains(&(from_l.clone(), to_l.clone())) => return,
-                Edge::Soft => {}
-            }
-
-            if adj.entry(from_l.clone()).or_default().insert(to_l.clone()) {
-                *in_degree.entry(to_l).or_insert(0) += 1;
-            }
+        if is_canon_official(&to_l) && !is_canon_official(&from_l) {
+            return;
         }
+        graph.add(idx_map[&from_l], idx_map[&to_l]);
     };
 
-    for (id_lower, _) in &unique_active {
-        if let Some(m) = mod_map.get(id_lower) {
-            for dep in m
-                .load_after
-                .iter()
-                .chain(m.force_load_after.iter())
-                .chain(m.dependencies.iter())
-            {
-                add_edge(dep, id_lower, Edge::AboutXml);
-            }
-            for target in m.load_before.iter().chain(m.force_load_before.iter()) {
-                add_edge(id_lower, target, Edge::AboutXml);
-            }
+    // 1. The mods' own About.xml, which the game checks: what they force, then what they ask
+    //    for, then what they need.
+    let installed = || unique_active.iter().filter_map(|(id, _)| Some((id, *mod_map.get(id)?)));
+    for (id_lower, m) in installed() {
+        for dep in &m.force_load_after {
+            add_edge(dep, id_lower);
+        }
+        for target in &m.force_load_before {
+            add_edge(id_lower, target);
+        }
+    }
+    for (id_lower, m) in installed() {
+        for dep in &m.load_after {
+            add_edge(dep, id_lower);
+        }
+        for target in &m.load_before {
+            add_edge(id_lower, target);
+        }
+    }
+    for (id_lower, m) in installed() {
+        for dep in &m.dependencies {
+            add_edge(dep, id_lower);
         }
     }
 
-    for rule in &db_ref.user_order {
-        add_edge(&rule.before, &rule.after, Edge::Own);
+    // 2. Core and the DLCs in their order; above them the mods that ask for it (Loading
+    //    Progress, Faster Game Loading), below them all the others.
+    let present: Vec<&str> = CANON_OFFICIAL_ORDER
+        .iter()
+        .copied()
+        .filter(|&id| active_set.contains(id))
+        .collect();
+    for window in present.windows(2) {
+        add_edge(window[0], window[1]);
     }
-
-    // Load order rules from the community database.
-    for (rule_id, rule) in &db_ref.rules {
-        for target in &rule.load_before {
-            add_edge(rule_id, target, Edge::Soft);
-        }
-        for target in &rule.force_load_before {
-            add_edge(rule_id, target, Edge::Soft);
-        }
-        for dep in &rule.load_after {
-            add_edge(dep, rule_id, Edge::Soft);
-        }
-        for dep in &rule.force_load_after {
-            add_edge(dep, rule_id, Edge::Soft);
+    let mut above_core: Vec<(usize, usize)> = Vec::new();
+    for (id_lower, m) in installed() {
+        if !is_canon_official(id_lower) {
+            let officials = m.force_load_before.iter().chain(&m.load_before);
+            let officials = officials
+                .filter_map(|id| resolve(id))
+                .filter(|id| is_canon_official(id));
+            above_core.extend(officials.map(|id| (idx_map[id_lower], idx_map[&id])));
         }
     }
-
-    for (trans_id, parent_id) in &parent_of_trans {
-        add_edge(parent_id, trans_id, Edge::Soft);
+    // A mod comes along only with mods that ask for it too: a wish of one mod doesn't take
+    // others, which never asked, above Core (VEF, say, which it wants to be below).
+    loop {
+        let asking: HashSet<usize> = above_core.iter().map(|&(above, _)| above).collect();
+        let held_back: HashSet<usize> = (0..total_mods)
+            .filter(|from| !asking.contains(from) && !is_canon_official(&unique_active[*from].0))
+            .flat_map(|from| graph.next[from].iter().copied())
+            .collect();
+        let before = above_core.len();
+        above_core.retain(|(above, _)| !held_back.contains(above));
+        if above_core.len() == before {
+            break;
+        }
     }
-
-    for window in CANON_OFFICIAL_ORDER.windows(2) {
-        add_edge(window[0], window[1], Edge::Soft);
+    for (above, official) in above_core {
+        graph.add(above, official);
     }
-
+    let mut add_edge = |from: &str, to: &str| {
+        let (Some(from_l), Some(to_l)) = (resolve(from), resolve(to)) else {
+            return;
+        };
+        if !is_canon_official(&to_l) || is_canon_official(&from_l) {
+            graph.add(idx_map[&from_l], idx_map[&to_l]);
+        }
+    };
     let last_official = CANON_OFFICIAL_ORDER
         .iter()
         .rev()
         .find(|&&id| active_set.contains(id))
         .copied();
-
     if let Some(last_off) = last_official {
         for (id_lower, _) in &unique_active {
             if !is_canon_official(id_lower) {
-                add_edge(last_off, id_lower, Edge::Soft);
+                add_edge(last_off, id_lower);
             }
         }
     }
 
-    // Special hardcoded priority for Core Frameworks (HugsLib, VEF)
-    // to ensure they rise to the top of Tier2Frameworks regardless of alphabet/original index
+    // 3. The player's own rules.
+    for rule in &db_ref.user_order {
+        add_edge(&rule.before, &rule.after);
+    }
+
+    // 4. Translations after their mod.
+    for (id_lower, _) in &unique_active {
+        if let Some(parent_id) = parent_of_trans.get(id_lower) {
+            add_edge(parent_id, id_lower);
+        }
+    }
+
+    // 5. The community rules, in an order that doesn't change from one sort to the next.
+    let mut rules: Vec<_> = db_ref.rules.iter().collect();
+    rules.sort_by_key(|(id, _)| *id);
+    for (rule_id, rule) in &rules {
+        for target in &rule.force_load_before {
+            add_edge(rule_id, target);
+        }
+        for dep in &rule.force_load_after {
+            add_edge(dep, rule_id);
+        }
+    }
+    for (rule_id, rule) in &rules {
+        for target in &rule.load_before {
+            add_edge(rule_id, target);
+        }
+        for dep in &rule.load_after {
+            add_edge(dep, rule_id);
+        }
+    }
+
+    // 6. Core frameworks (HugsLib, VEF) at the top of the mods, whatever their name or place
+    //    was; except for what itself asks to be above them.
     let special_early = [
         "unlimitedhugs.hugslib",
         "oskarpotocki.vanillafactionsexpanded.core",
         "bustedbunny.adaptivestorageframework",
     ];
-
+    for w in special_early.windows(2) {
+        add_edge(w[0], w[1]);
+    }
     for special in &special_early {
         if active_set.contains(*special) {
             for (id_lower, _) in &unique_active {
                 if !is_canon_official(id_lower) && !special_early.contains(&id_lower.as_str()) {
-                    add_edge(special, id_lower, Edge::Soft);
+                    add_edge(special, id_lower);
                 }
             }
         }
     }
 
-    // Explicitly order special_early among themselves
-    for w in special_early.windows(2) {
-        if active_set.contains(w[0]) && active_set.contains(w[1]) {
-            add_edge(w[0], w[1], Edge::Soft);
-        }
+    let mut in_degree = vec![0usize; total_mods];
+    for &after in graph.next.iter().flatten() {
+        in_degree[after] += 1;
     }
 
     let mut ready_heap: BinaryHeap<SortCandidate> = BinaryHeap::new();
-    let mut emitted: HashSet<String> = HashSet::new();
     let mut result_lower: Vec<String> = Vec::with_capacity(total_mods);
 
     let make_candidate = |pkg_id: &str| -> SortCandidate {
@@ -548,67 +603,21 @@ pub fn sort_load_order_with_db(
         }
     };
 
-    for (id_lower, _) in &unique_active {
-        if in_degree.get(id_lower).copied().unwrap_or(0) == 0 {
+    for (i, (id_lower, _)) in unique_active.iter().enumerate() {
+        if in_degree[i] == 0 {
             ready_heap.push(make_candidate(id_lower));
         }
     }
 
-    while result_lower.len() < total_mods {
-        if let Some(candidate) = ready_heap.pop() {
-            let u = candidate.package_id;
-            if emitted.contains(&u) {
-                continue;
-            }
-            emitted.insert(u.clone());
-            result_lower.push(u.clone());
-
-            if let Some(neighbors) = adj.get(&u) {
-                for v in neighbors {
-                    if let Some(deg) = in_degree.get_mut(v) {
-                        if *deg > 0 {
-                            *deg -= 1;
-                            if *deg == 0 {
-                                ready_heap.push(make_candidate(v));
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            let mut best_unblock: Option<String> = None;
-            let mut best_key = (ModTier::Tier11Optimizers, usize::MAX, usize::MAX);
-
-            for (id_lower, _) in &unique_active {
-                if !emitted.contains(id_lower) {
-                    let t = tier_map.get(id_lower).copied().unwrap_or(ModTier::Tier5ContentItems);
-                    let deg = in_degree.get(id_lower).copied().unwrap_or(1);
-                    let idx = idx_map.get(id_lower).copied().unwrap_or(0);
-                    let key = (t, deg, idx);
-                    if best_unblock.is_none() || key < best_key {
-                        best_key = key;
-                        best_unblock = Some(id_lower.clone());
-                    }
-                }
-            }
-
-            if let Some(unblock_id) = best_unblock {
-                in_degree.insert(unblock_id.clone(), 0);
-                ready_heap.push(make_candidate(&unblock_id));
-            } else {
-                break;
+    // The graph has no circles, so this gets to every mod.
+    while let Some(candidate) = ready_heap.pop() {
+        for &after in &graph.next[candidate.orig_idx] {
+            in_degree[after] -= 1;
+            if in_degree[after] == 0 {
+                ready_heap.push(make_candidate(&unique_active[after].0));
             }
         }
-    }
-
-    let mut canon_found: Vec<String> = Vec::new();
-    for &official_id in CANON_OFFICIAL_ORDER {
-        if let Some(pos) = result_lower.iter().position(|x| x == official_id) {
-            canon_found.push(result_lower.remove(pos));
-        }
-    }
-    for (i, off_id) in canon_found.into_iter().enumerate() {
-        result_lower.insert(i, off_id);
+        result_lower.push(candidate.package_id);
     }
 
     if let Some(pos) = result_lower.iter().position(|x| x == "krkr.rocketman") {
@@ -637,6 +646,229 @@ pub fn sort_load_order_with_db(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the game's mod list complains about: a mod below one it says it loads before, or
+    /// above one it says it loads after.
+    fn complaints(order: &[String], mods: &[ModInfo]) -> Vec<String> {
+        let pos: HashMap<String, usize> = order.iter().enumerate().map(|(i, id)| (id.to_lowercase(), i)).collect();
+        let mut out = Vec::new();
+        for m in mods {
+            let Some(&at) = pos.get(&m.package_id.to_lowercase()) else {
+                continue;
+            };
+            for id in m.load_before.iter().chain(&m.force_load_before) {
+                if pos.get(&id.to_lowercase()).is_some_and(|&other| other < at) {
+                    out.push(format!(
+                        "{} must be before {}",
+                        m.package_id.to_lowercase(),
+                        id.to_lowercase()
+                    ));
+                }
+            }
+            for id in m.load_after.iter().chain(&m.force_load_after) {
+                if pos.get(&id.to_lowercase()).is_some_and(|&other| other > at) {
+                    out.push(format!(
+                        "{} must be after {}",
+                        m.package_id.to_lowercase(),
+                        id.to_lowercase()
+                    ));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    fn a_mod(id: &str, after: &[&str], before: &[&str]) -> ModInfo {
+        let list = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect();
+        ModInfo {
+            package_id: id.into(),
+            name: id.into(),
+            load_after: list(after),
+            load_before: list(before),
+            ..Default::default()
+        }
+    }
+
+    const VEF: &str = "oskarpotocki.vanillafactionsexpanded.core";
+
+    /// 30.11.2026: three mods ask to be above the Vanilla Expanded Framework, which the sort
+    /// put above everything. The circle was taken apart at random, and mods that only asked to
+    /// be below it ended up above.
+    #[test]
+    fn what_mods_ask_for_is_never_broken_by_the_sorts_own_wishes() {
+        let mods = vec![
+            a_mod("ebsg.framework", &[VEF], &[]),
+            a_mod("oels.vehiclemapframework", &[VEF, "smashphil.vehicleframework"], &[]),
+            a_mod("smashphil.vehicleframework", &[], &[]),
+            a_mod("adaptive.storage.framework", &[], &[VEF]),
+            a_mod("redmattis.betterprerequisites", &[], &[VEF]),
+            a_mod(VEF, &["brrainz.harmony", "ludeon.rimworld"], &[]),
+            a_mod(
+                "vanillaexpanded.backgrounds",
+                &["ludeon.rimworld"],
+                &[VEF, "unlimitedhugs.hugslib"],
+            ),
+            a_mod("some.weapons", &[], &[]),
+            a_mod("brrainz.harmony", &[], &["ludeon.rimworld"]),
+            a_mod("ludeon.rimworld", &[], &[]),
+        ];
+        // Whatever order they come in.
+        let mut ids: Vec<String> = mods.iter().map(|m| m.package_id.clone()).collect();
+        for _ in 0..ids.len() {
+            ids.rotate_left(1);
+            let sorted = sort_load_order_with_db(&ids, &mods, None);
+            assert_eq!(sorted.len(), mods.len());
+            assert_eq!(complaints(&sorted, &mods), Vec::<String>::new(), "{sorted:?}");
+            let pos = |id: &str| sorted.iter().position(|s| s == id).unwrap();
+            assert_eq!((pos("brrainz.harmony"), pos("ludeon.rimworld")), (0, 1));
+            // The framework is still above what has nothing against it.
+            assert!(pos(VEF) < pos("some.weapons") && pos(VEF) < pos("smashphil.vehicleframework"));
+            assert_eq!(sort_load_order_with_db(&sorted, &mods, None), sorted);
+        }
+    }
+
+    /// 01.12.2026: both ask to be above Core and were in the middle of the list.
+    #[test]
+    fn mods_that_ask_to_be_above_core_are() {
+        let mods = vec![
+            a_mod("some.weapons", &["ludeon.rimworld"], &[]),
+            a_mod(
+                "taranchuk.fastergameloading",
+                &["brrainz.harmony", "ilyvion.loadingprogress"],
+                &["Ludeon.RimWorld"],
+            ),
+            a_mod(VEF, &["brrainz.harmony", "ludeon.rimworld"], &[]),
+            a_mod("ilyvion.loadingprogress", &["brrainz.harmony"], &["ludeon.rimworld"]),
+            // Wants to be above Core, but below mods that don't: it can't have both, and the
+            // others stay where they are.
+            a_mod("below.vef", &[VEF], &["ludeon.rimworld"]),
+            a_mod("below.weapons", &["some.library"], &["ludeon.rimworld"]),
+            a_mod("below.below", &["below.weapons"], &["ludeon.rimworld"]),
+            a_mod("some.library", &[], &[]),
+            a_mod("ludeon.rimworld.ideology", &["ludeon.rimworld"], &[]),
+            a_mod("ludeon.rimworld", &[], &[]),
+            a_mod("brrainz.harmony", &[], &["ludeon.rimworld"]),
+        ];
+        let mut ids: Vec<String> = mods.iter().map(|m| m.package_id.clone()).collect();
+        for _ in 0..ids.len() {
+            ids.rotate_left(1);
+            let sorted = sort_load_order_with_db(&ids, &mods, None);
+            let top: Vec<&str> = sorted.iter().take(5).map(String::as_str).collect();
+            // No Royalty here: Core and Ideology keep their order without it.
+            let expected = [
+                "brrainz.harmony",
+                "ilyvion.loadingprogress",
+                "taranchuk.fastergameloading",
+                "ludeon.rimworld",
+                "ludeon.rimworld.ideology",
+            ];
+            assert_eq!(top, expected, "{sorted:?}");
+            let pos = |id: &str| sorted.iter().position(|s| s == id).unwrap();
+            assert!(pos("below.vef") > pos(VEF));
+            assert!(pos("below.weapons") > pos("some.library"));
+            assert!(pos("below.below") > pos("below.weapons"));
+            assert_eq!(sort_load_order_with_db(&sorted, &mods, None), sorted);
+        }
+    }
+
+    /// Two mods that ask for opposite things can't both have them; nobody else suffers.
+    #[test]
+    fn a_contradiction_between_mods_stays_between_them() {
+        let mods = vec![
+            a_mod("z.first", &[], &["a.second"]),
+            a_mod("a.second", &[], &["z.first"]),
+            a_mod("m.after", &["z.first", "a.second"], &[]),
+            a_mod("b.before", &[], &["z.first", "a.second"]),
+        ];
+        let ids: Vec<String> = mods.iter().map(|m| m.package_id.clone()).collect();
+        let sorted = sort_load_order_with_db(&ids, &mods, None);
+        assert_eq!(sorted.len(), 4);
+        assert_eq!(complaints(&sorted, &mods).len(), 1, "{sorted:?}");
+        assert_eq!((sorted[0].as_str(), sorted[3].as_str()), ("b.before", "m.after"));
+    }
+
+    /// Random mods with random wishes (without contradictions): all of them are met.
+    #[test]
+    fn every_wish_without_a_contradiction_is_met() {
+        let mut seed = 20261130u64;
+        let mut random = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for _ in 0..30 {
+            // A hidden order; the wishes are read off it, so they can all be met.
+            let n = 60;
+            let id = |i: usize| match i {
+                20 => VEF.to_string(),
+                35 => "unlimitedhugs.hugslib".to_string(),
+                _ => format!("mod.n{i}"),
+            };
+            let mut mods: Vec<ModInfo> = (0..n).map(|i| a_mod(&id(i), &[], &[])).collect();
+            for _ in 0..180 {
+                let (a, b) = (random(n), random(n));
+                match a.cmp(&b) {
+                    Ordering::Less => mods[a].load_before.push(id(b)),
+                    Ordering::Greater => mods[a].load_after.push(id(b)),
+                    Ordering::Equal => {}
+                }
+            }
+            let mut ids: Vec<String> = mods.iter().map(|m| m.package_id.clone()).collect();
+            for i in (1..n).rev() {
+                ids.swap(i, random(i + 1));
+            }
+            let sorted = sort_load_order_with_db(&ids, &mods, None);
+            assert_eq!(sorted.len(), n);
+            assert_eq!(complaints(&sorted, &mods), Vec::<String>::new());
+        }
+    }
+
+    /// Live, read-only: `cargo test real_order_complaints -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_order_complaints() {
+        let paths = crate::steam::detect_steam_paths();
+        let mut mods = crate::scanner::dedupe_mods(crate::scanner::scan_mods(
+            paths.workshop_path.as_deref(),
+            paths.local_mods_path.as_deref(),
+            paths.game_data_path.as_deref(),
+        ))
+        .0;
+        crate::scanner::resolve_versioned_fields(&mut mods, paths.game_major_minor().as_deref());
+        crate::matcher::classify_and_link_translations(&mut mods);
+        crate::categories::assign_categories(&mut mods, &HashMap::new());
+        let config = crate::mods_config::get_default_mods_config_path().unwrap();
+        let saved = crate::mods_config::load_active_mods(&config);
+        let now = complaints(&saved, &mods);
+        println!("as saved: {} mods, {} complaints", saved.len(), now.len());
+        for c in &now {
+            println!("  {c}");
+        }
+        let started = std::time::Instant::now();
+        let sorted = sort_load_order_with_db(&saved, &mods, None);
+        let after = complaints(&sorted, &mods);
+        println!("sorted in {:?}: {} complaints", started.elapsed(), after.len());
+        for c in &after {
+            println!("  {c}");
+        }
+        println!("top: {:?}", &sorted[..sorted.len().min(24)]);
+        let again = sort_load_order_with_db(&sorted, &mods, None);
+        println!("sorting the result again changes it: {}", again != sorted);
+        for name in ["ludeon.rimworld", "ludeon.rimworld.royalty"] {
+            let about: Vec<&str> = mods
+                .iter()
+                .filter(|m| {
+                    m.load_before
+                        .iter()
+                        .chain(&m.force_load_before)
+                        .any(|b| b.eq_ignore_ascii_case(name))
+                })
+                .map(|m| m.package_id.as_str())
+                .collect();
+            println!("before {name}: {about:?}");
+        }
+    }
 
     #[test]
     fn a_dependency_enabled_as_its_steam_copy_still_goes_first() {

@@ -166,6 +166,8 @@ impl App {
             .map(|i| i.id.clone())
             .collect();
         self.steamcmd.rx = None;
+        // What failed may be asked for again.
+        self.workshop.requested.clear();
         self.status_message = status;
         // Just installed: from now on every "Download" goes through SteamCMD (Settings can
         // turn it off again).

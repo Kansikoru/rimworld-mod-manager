@@ -31,6 +31,7 @@ mod analyzer_tab;
 mod bisect_tab;
 mod modpacks_tab;
 mod optimizer_tab;
+pub mod pack_delete;
 mod saves_tab;
 mod steamcmd_tab;
 mod translations_tab;
@@ -268,11 +269,14 @@ pub enum DeleteKind {
 type DeleteTarget = (String, PathBuf, Option<String>);
 
 /// What a finished background deletion reports back.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct DeleteDone {
     pub message: String,
     /// The Steam step worked (for `Unsubscribe`: the mods are unsubscribed).
     pub steam_ok: bool,
+    /// Workshop IDs Steam unsubscribed from, and those it didn't answer about (`Unsubscribe`).
+    pub unsubscribed: Vec<String>,
+    pub not_yet: Vec<String>,
 }
 
 /// A Workshop collection's ID and its mods (or why they didn't load).
@@ -312,6 +316,10 @@ pub struct PendingDelete {
     pub kind: DeleteKind,
     pub ids: Vec<String>,
     pub names: Vec<String>,
+    /// Set-aside copies of these mods, which no package ID leads to.
+    pub copies: Vec<ModInfo>,
+    /// The modpack or collection that goes with its mods.
+    pub pack: Option<pack_delete::Pack>,
 }
 
 /// Question shown in a modal window.
@@ -417,6 +425,8 @@ pub struct ModTranslations {
     pub package_id: String,
     pub mod_name: String,
     pub items: Vec<WorkshopItemResult>,
+    /// The mod has a translation on disk already.
+    pub has_installed: bool,
 }
 
 /// Messages from the modpack-wide translation search.
@@ -573,9 +583,16 @@ pub struct App {
     pub steam_rx: Option<Receiver<String>>,
     /// Progress of the running Steam client download (`GetItemDownloadInfo`).
     pub steam_progress: Option<crate::steam::SteamDownloadProgress>,
-    steam_progress_rx: Option<Receiver<crate::steam::SteamDownloadProgress>>,
-    /// Flag to cancel waiting for Steam client download early (S1).
-    pub steam_stop_flag: Arc<AtomicBool>,
+    /// Notices mods that come and go on disk; the folders as they were when the mods were read
+    /// last, when that was, how long it took.
+    mod_watch: crate::mod_watch::ModWatch,
+    scanned_mods: Option<Arc<crate::mod_watch::Snapshot>>,
+    scan_started: std::time::Instant,
+    scan_took: std::time::Duration,
+    /// The status line shows the mods count: a rescan in the background renews it.
+    status_is_count: bool,
+    /// Workshop downloads and removals that go on by themselves until they're done.
+    pub steam_queue: crate::steam_queue::SteamQueue,
     /// History of game loading times and changes (F11).
     pub load_time_history: crate::load_time::LoadTimeHistory,
     /// Wall-clock timestamp when RimWorld was launched from the manager, used to verify
@@ -601,6 +618,11 @@ pub struct App {
     allow_close: bool,
     /// Background delete (Steam unsubscribe + Recycle Bin); yields the status message.
     pub delete_rx: Option<Receiver<DeleteDone>>,
+    /// The window about deleting a modpack with its mods, and the one being deleted.
+    pub pack_delete: Option<pack_delete::PackDelete>,
+    deleting_pack: Option<pack_delete::Pack>,
+    /// RWMM_TAB=workshop-delete: the window for the first downloaded collection (screenshots).
+    pack_delete_after_scan: bool,
     /// What the running deletion does, and to which mods (ID, folder, Workshop ID).
     delete_job: Option<(DeleteKind, Vec<DeleteTarget>)>,
     /// Background reset of the 1.7 game cache.
@@ -826,7 +848,7 @@ impl App {
         let start_tab = match start_view.as_str() {
             "sets" => AppTab::Sets,
             "saves" | "saves-findname" => AppTab::Saves,
-            "workshop" => AppTab::Workshop,
+            "workshop" | "workshop-downloaded" | "workshop-delete" => AppTab::Workshop,
             "translations" | "translations-batch" => AppTab::Translations,
             "bisect" => AppTab::Analyzer,
             "optimizer" => AppTab::Optimizer,
@@ -871,6 +893,7 @@ impl App {
                 batch_skipped: 0,
                 batch_checked: std::collections::HashSet::new(),
                 batch_subscribed: std::collections::HashSet::new(),
+                batch_rejected: std::collections::HashSet::new(),
                 show_batch_results: false,
                 batch_search_after_scan: false,
             },
@@ -950,8 +973,23 @@ impl App {
             rules_rx: None,
             steam_rx: None,
             steam_progress: None,
-            steam_progress_rx: None,
-            steam_stop_flag: Arc::new(AtomicBool::new(false)),
+            mod_watch: match repaint_ctx.clone() {
+                Some(ctx) => crate::mod_watch::ModWatch::start(move || ctx.request_repaint()),
+                None => crate::mod_watch::ModWatch::default(),
+            },
+            scanned_mods: None,
+            scan_started: std::time::Instant::now(),
+            scan_took: std::time::Duration::ZERO,
+            status_is_count: false,
+            steam_queue: match repaint_ctx.clone() {
+                // Not in the tests, nor for a screenshot.
+                Some(ctx) if std::env::var_os("RWMM_SCREENSHOT").is_none_or(|p| p.is_empty()) => {
+                    crate::steam_queue::SteamQueue::start(crate::steam_queue::queue_path(), move || {
+                        ctx.request_repaint()
+                    })
+                }
+                _ => crate::steam_queue::SteamQueue::idle(),
+            },
             load_time_history: crate::load_time::LoadTimeHistory::load(),
             game_launch_time: None,
             game_launch_active_mods: Vec::new(),
@@ -964,6 +1002,9 @@ impl App {
             pending_question: None,
             allow_close: false,
             delete_rx: None,
+            pack_delete: None,
+            pack_delete_after_scan: start_view == "workshop-delete",
+            deleting_pack: None,
             delete_job: None,
             cache_rx: None,
             legacy_rx: None,
@@ -1044,6 +1085,11 @@ impl App {
             workshop: WorkshopTabState {
                 query: crate::workshop_browse::BrowseQuery {
                     page: 1,
+                    section: if matches!(start_view.as_str(), "workshop-downloaded" | "workshop-delete") {
+                        crate::workshop_browse::Section::Downloaded
+                    } else {
+                        Default::default()
+                    },
                     ..Default::default()
                 },
                 search: String::new(),
@@ -1056,6 +1102,7 @@ impl App {
                 collection: None,
                 collection_rx: None,
                 requested: std::collections::HashSet::new(),
+                downloaded: Vec::new(),
                 previews: std::collections::HashMap::new(),
                 preview_tx: None,
                 preview_rx: None,
@@ -1279,36 +1326,12 @@ impl App {
             }
         }
         self.poll_translation_search();
-        if let Some(rx) = &self.steam_progress_rx {
-            let t = self.i18n;
-            while let Ok(prog) = rx.try_recv() {
-                self.status_message = if prog.bytes_total > 0 || prog.installed > 0 {
-                    fmt(
-                        t.get(TranslationKey::SteamDownloadProgress),
-                        &[
-                            &prog.installed.to_string(),
-                            &prog.total.to_string(),
-                            &prog.percent().to_string(),
-                        ],
-                    )
-                } else {
-                    fmt(
-                        t.get(TranslationKey::SteamDownloadProgressNoPct),
-                        &[&prog.installed.to_string(), &prog.total.to_string()],
-                    )
-                };
-                self.steam_progress = Some(prog);
-            }
-        }
+        self.poll_steam_queue();
+        self.poll_mod_watch();
         if let Some(rx) = &self.steam_rx {
             if let Ok(msg) = rx.try_recv() {
                 self.steam_rx = None;
-                self.steam_progress_rx = None;
-                let installed = self.steam_progress.take().map_or(0, |p| p.installed);
                 self.status_message = msg;
-                if installed > 0 {
-                    self.rescan_mods_keep_status();
-                }
             }
         }
         if let Some(rx) = &self.rules_rx {
@@ -1346,9 +1369,14 @@ impl App {
         if let Some(rx) = &self.delete_rx {
             if let Ok(done) = rx.try_recv() {
                 self.delete_rx = None;
-                self.status_message = done.message;
+                self.status_message.clone_from(&done.message);
                 if let Some((kind, targets)) = self.delete_job.take() {
-                    self.finish_delete_job(kind, targets, done.steam_ok);
+                    self.finish_delete_job(kind, targets, &done);
+                }
+                // Steam did not take it: the modpack stays too, to try again.
+                if let Some(pack) = self.deleting_pack.take().filter(|_| done.steam_ok) {
+                    self.forget_pack(&pack);
+                    self.status_message.clone_from(&done.message);
                 }
                 self.rescan_mods_keep_status();
             }
@@ -1852,6 +1880,9 @@ impl App {
             .to_string();
         }
 
+        self.watch_mod_folders();
+        self.scanned_mods = self.mod_watch.seen().map(|(mods, _)| mods);
+        self.scan_started = std::time::Instant::now();
         let workshop = self.steam_paths.workshop_path.clone();
         let local = self.steam_paths.local_mods_path.clone();
         let data = self.steam_paths.game_data_path.clone();
@@ -1876,7 +1907,46 @@ impl App {
         }));
     }
 
+    fn watch_mod_folders(&self) {
+        let dirs = [&self.steam_paths.workshop_path, &self.steam_paths.local_mods_path];
+        self.mod_watch.set_dirs(dirs.map(|d| d.as_deref()));
+    }
+
+    /// Reads the mods again when they changed on disk by themselves (a download, a removal,
+    /// anything outside the manager): soon after it's over, now and then while it goes on.
+    fn poll_mod_watch(&mut self) {
+        self.watch_mod_folders();
+        if self.rescan_rx.is_some() {
+            return;
+        }
+        let Some((mods, changed)) = self.mod_watch.seen() else {
+            return;
+        };
+        let Some(scanned) = &self.scanned_mods else {
+            // The first look: the mods were read just before it.
+            self.scanned_mods = Some(mods);
+            return;
+        };
+        if Arc::ptr_eq(scanned, &mods) || *scanned == mods {
+            return;
+        }
+        // Not under the user's hand, nor under a job on the mods' files.
+        let dragging = self.repaint_ctx.as_ref().is_some_and(|c| c.dragged_id().is_some());
+        let busy = dragging || self.delete_rx.is_some() || self.optimizer.rx.is_some();
+        // These orders measure every mod's folder after each reading: once, at the end.
+        let costly = matches!(self.inactive_sort, InactiveSort::Size | InactiveSort::Added);
+        let wait_for_end = costly && changed < std::time::Duration::from_secs(10);
+        if !busy && !wait_for_end && crate::mod_watch::rescan_due(changed, self.scan_started.elapsed(), self.scan_took)
+        {
+            self.status_is_count = self.status_message == self.mods_count_status();
+            self.rescan_mods_keep_status();
+        } else if let Some(ctx) = &self.repaint_ctx {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
     fn apply_rescan(&mut self, res: RescanResult) {
+        self.scan_took = self.scan_started.elapsed();
         // Overrides may have changed while scanning: apply the current ones.
         let mut mods = res.mods;
         crate::categories::assign_categories(&mut mods, &self.category_overrides);
@@ -1921,6 +1991,13 @@ impl App {
         if std::mem::take(&mut self.translations.batch_search_after_scan) {
             self.start_batch_translation_search();
         }
+        if std::mem::take(&mut self.pack_delete_after_scan) {
+            self.load_downloaded_collections();
+            if let Some(id) = self.workshop.downloaded.first().map(|i| i.id.clone()) {
+                self.workshop.selected = Some(id.clone());
+                self.request_pack_delete(pack_delete::Pack::Collection(id));
+            }
+        }
         if std::mem::take(&mut self.bisect.open_after_scan) {
             self.open_bisect();
         }
@@ -1941,9 +2018,8 @@ impl App {
             }
         }
         self.name_search_when_ready();
-        if self.rescan_keep_status {
-            self.rescan_keep_status = false;
-        } else {
+        let renew_count = std::mem::take(&mut self.status_is_count);
+        if !std::mem::take(&mut self.rescan_keep_status) || renew_count {
             self.status_message = self.mods_count_status();
         }
 
@@ -2281,63 +2357,175 @@ impl App {
             return;
         }
         let t = self.i18n;
-        let Some(dll) = self.steam_paths.steam_dll_path.clone() else {
+        if self.steam_paths.steam_dll_path.is_none() {
             self.status_message = fmt(t.get(TranslationKey::SetsNoSteamDll), &[crate::platform::STEAM_API_LIB]);
             return;
-        };
+        }
         self.status_message = fmt(t.get(TranslationKey::SetsSubscribing), &[&ids.len().to_string()]);
-        self.start_steam_client_download(dll, ids, reinstall);
+        self.start_steam_client_download(ids, reinstall);
     }
 
-    fn start_steam_client_download(&mut self, dll: PathBuf, ids: Vec<String>, force_download: bool) {
-        let t = self.i18n;
-        // A flag of its own: a wait stopped just before keeps its "stop" even if it has not
-        // looked at it yet.
-        self.steam_stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_flag = self.steam_stop_flag.clone();
-        let (prog_tx, prog_rx) = channel();
+    /// Hands the items to the background queue (`steam_queue`), which downloads them through
+    /// the Steam client and sees the download through.
+    fn start_steam_client_download(&mut self, ids: Vec<String>, force_download: bool) {
         self.steam_progress = Some(crate::steam::SteamDownloadProgress {
-            installed: 0,
             total: ids.len(),
-            bytes_done: 0,
-            bytes_total: 0,
             active: true,
+            ..Default::default()
         });
-        self.steam_progress_rx = Some(prog_rx);
-        let ctx = self.repaint_ctx.clone();
-        self.steam_rx = Some(self.spawn_task(move || {
-            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-            let mut on_prog = |prog: crate::steam::SteamDownloadProgress| {
-                let _ = prog_tx.send(prog);
-                if let Some(ctx) = &ctx {
-                    ctx.request_repaint();
-                }
-            };
-            match crate::steam::subscribe_workshop_items_with_progress(
-                &dll,
-                &refs,
-                Some(stop_flag),
-                force_download,
-                &mut on_prog,
-            ) {
-                Ok((_accepted, installed)) if installed > 0 => fmt(
-                    t.get(TranslationKey::SteamDownloadFinished),
-                    &[&installed.to_string(), &ids.len().to_string()],
-                ),
-                Ok((accepted, _)) => fmt(t.get(TranslationKey::SetsSubscribed), &[&accepted.to_string()]),
-                Err(e) => fmt(t.get(TranslationKey::SetsSubscribeError), &[&e]),
-            }
-        }));
+        self.workshop.requested.extend(ids.iter().cloned());
+        self.steam_queue.set_dll(self.steam_queue_dll().as_deref());
+        self.steam_queue.download(&ids, force_download);
     }
 
-    /// S1: Stops waiting for Steam client downloads to finish, releasing the Steam API session.
+    /// The library the queue may reach Steam through: none while SteamCMD does the downloads.
+    fn steam_queue_dll(&self) -> Option<PathBuf> {
+        (!self.steamcmd_active())
+            .then(|| self.steam_paths.steam_dll_path.clone())
+            .flatten()
+    }
+
+    /// Stops the download for good: what Steam has taken, it still downloads by itself.
     pub fn stop_steam_wait(&mut self) {
-        self.steam_stop_flag.store(true, Ordering::Relaxed);
+        self.steam_queue.cancel_downloads();
+        self.workshop.requested.clear();
         self.steam_rx = None;
-        self.steam_progress_rx = None;
         self.steam_progress = None;
         self.status_message = self.i18n.get(TranslationKey::SteamStoppedWaiting).to_string();
         self.rescan_mods_keep_status();
+    }
+
+    /// What the background queue has to say (called every frame).
+    fn poll_steam_queue(&mut self) {
+        use crate::steam_queue::Event;
+        let dll = self.steam_queue_dll();
+        self.steam_queue.set_dll(dll.as_deref());
+        self.steam_queue.hold(self.delete_rx.is_some());
+        let t = self.i18n;
+        while let Some(event) = self.steam_queue.next_event() {
+            match event {
+                Event::Progress(prog) => {
+                    self.status_message = if prog.bytes_total > 0 || prog.installed > 0 {
+                        fmt(
+                            t.get(TranslationKey::SteamDownloadProgress),
+                            &[
+                                &prog.installed.to_string(),
+                                &prog.total.to_string(),
+                                &prog.percent().to_string(),
+                            ],
+                        )
+                    } else {
+                        fmt(
+                            t.get(TranslationKey::SteamDownloadProgressNoPct),
+                            &[&prog.installed.to_string(), &prog.total.to_string()],
+                        )
+                    };
+                    self.steam_progress = Some(prog);
+                }
+                Event::Session {
+                    installed,
+                    refused,
+                    left,
+                    goes_on,
+                    error,
+                } => {
+                    self.steam_progress = None;
+                    self.workshop.requested = self.steam_queue.download_ids();
+                    let mut msg = if left == 0 {
+                        tr!(
+                            "Загрузка в Steam завершена, установлено модов: {}",
+                            "Steam download finished, mods installed: {}",
+                            "Steam 下载完成，已安装模组：{}",
+                            installed
+                        )
+                    } else if goes_on {
+                        tr!(
+                            "Осталось скачать модов: {} — загрузка продолжится сама",
+                            "Mods left to download: {} — the download goes on by itself",
+                            "剩余待下载模组：{} — 将自动继续下载",
+                            left
+                        )
+                    } else {
+                        tr!(
+                            "Осталось скачать модов: {}. Steam не отвечает: загрузка продолжится при следующем запуске менеджера",
+                            "Mods left to download: {}. Steam does not answer: the download goes on at the manager's next start",
+                            "剩余待下载模组：{}。Steam 没有响应：下次启动管理器时继续下载",
+                            left
+                        )
+                    };
+                    if refused > 0 {
+                        msg.push_str(&tr!(
+                            " | Удалены или скрыты в Workshop: {}",
+                            " | Deleted or hidden on the Workshop: {}",
+                            " | 在创意工坊中已删除或隐藏：{}",
+                            refused
+                        ));
+                    }
+                    if let Some(e) = error {
+                        msg = format!("{} | {msg}", fmt(t.get(TranslationKey::SetsSubscribeError), &[&e]));
+                    }
+                    self.status_message = msg;
+                    if installed > 0 {
+                        self.rescan_mods_keep_status();
+                    }
+                }
+                Event::Cancelled => {
+                    self.steam_progress = None;
+                    self.rescan_mods_keep_status();
+                }
+                Event::WaitsForRemoval { left, taken } if taken > 0 => {
+                    self.status_message = tr!(
+                        "Steam удаляет одни моды и докачивает другие одной пачкой: появятся все сразу (осталось: {})",
+                        "Steam removes some mods and downloads the others in one go: they all appear at once (left: {})",
+                        "Steam 正在一次性删除部分模组并下载其余模组：将同时出现（剩余：{}）",
+                        left
+                    );
+                }
+                Event::WaitsForRemoval { left, .. } => {
+                    self.status_message = tr!(
+                        "Steam удаляет файлы других модов, потом начнётся загрузка (модов: {})",
+                        "Steam is removing the files of other mods, the download starts after that (mods: {})",
+                        "Steam 正在删除其他模组的文件，之后开始下载（模组：{}）",
+                        left
+                    );
+                }
+                Event::WaitsForGame { left } => {
+                    self.status_message = tr!(
+                        "Осталось скачать модов: {} — загрузка продолжится после закрытия игры",
+                        "Mods left to download: {} — the download goes on once the game closes",
+                        "剩余待下载模组：{} — 关闭游戏后继续下载",
+                        left
+                    );
+                }
+                Event::Removed { done, left: 0 } => {
+                    self.status_message = tr!(
+                        "Steam удалил файлы модов: {}",
+                        "Steam removed the files of mods: {}",
+                        "Steam 已删除模组文件：{}",
+                        done
+                    );
+                    self.rescan_mods_keep_status();
+                }
+                Event::Removed { done, left } => {
+                    self.status_message = tr!(
+                        "Steam удаляет файлы модов: {} из {}",
+                        "Steam is removing the files of mods: {} of {}",
+                        "Steam 正在删除模组文件：{} / {}",
+                        done,
+                        done + left
+                    );
+                }
+                Event::NotRemoved(n) => {
+                    self.status_message = tr!(
+                        "Steam так и не удалил файлы модов: {}. Перезапустите Steam",
+                        "Steam has not removed the files of mods: {}. Restart Steam",
+                        "Steam 仍未删除模组文件：{}。请重启 Steam",
+                        n
+                    );
+                    self.rescan_mods_keep_status();
+                }
+            }
+        }
     }
 
     /// The game's Mods folder, where links to downloaded mods go.
@@ -2477,7 +2665,7 @@ impl App {
 
     /// Subscribes to the ticked items of the "find by name" window in one Steam session.
     pub fn subscribe_name_search_checked(&mut self) {
-        if self.steam_rx.is_some() {
+        if self.steam_busy() {
             return;
         }
         let Some(search) = self.name_search.as_mut() else {
@@ -2510,6 +2698,20 @@ impl App {
     /// The tabs the side bar shows, as the user set them up in Settings (Settings always).
     pub fn visible_tabs(&self) -> Vec<AppTab> {
         AppTab::ALL.into_iter().filter(|tab| self.tab_visible(*tab)).collect()
+    }
+
+    /// Counts next to the tabs' names: active mods, modpacks, saves; mods with a newer
+    /// Workshop version light up the Workshop item.
+    fn nav_count(&self, tab: AppTab) -> Option<(usize, bool)> {
+        let outdated = || self.mod_updates.as_ref().map_or(0, |r| r.outdated_count());
+        let (n, alert) = match tab {
+            AppTab::Mods => return Some((self.active_mods.len(), false)),
+            AppTab::Sets => (self.modpacks.lists.len(), false),
+            AppTab::Saves => (self.saves.list.len(), false),
+            AppTab::Workshop => (outdated(), true),
+            _ => return None,
+        };
+        (n > 0).then_some((n, alert))
     }
 
     /// A tab's name.
@@ -3047,7 +3249,7 @@ impl App {
     /// Whether a Steam request (subscribe, check) is running now.
     /// A Steam subscription or a SteamCMD download is running.
     pub fn steam_busy(&self) -> bool {
-        self.steam_rx.is_some() || self.steamcmd.rx.is_some()
+        self.steam_rx.is_some() || self.steamcmd.rx.is_some() || self.steam_queue.downloading()
     }
 
     /// Opens the "History" window with the ModsConfig.xml backups.
@@ -3259,6 +3461,8 @@ impl App {
             kind: DeleteKind::Single,
             ids: vec![m.package_id.clone()],
             names: vec![m.name.clone()],
+            copies: Vec::new(),
+            pack: None,
         };
         self.pending_delete = Some(pending);
     }
@@ -3285,6 +3489,8 @@ impl App {
             kind,
             ids: mods.iter().map(|m| m.package_id.clone()).collect(),
             names: mods.iter().map(|m| m.name.clone()).collect(),
+            copies: Vec::new(),
+            pack: None,
         };
         self.pending_delete = Some(pending);
     }
@@ -3301,12 +3507,20 @@ impl App {
 
     /// After a background deletion: deleted mods leave the active list, unsubscribed ones
     /// too; reinstalled ones stay and are downloaded again.
-    fn finish_delete_job(&mut self, kind: DeleteKind, targets: Vec<DeleteTarget>, steam_ok: bool) {
+    fn finish_delete_job(&mut self, kind: DeleteKind, targets: Vec<DeleteTarget>, done: &DeleteDone) {
         match kind {
             DeleteKind::Unsubscribe => {
-                if steam_ok {
-                    let ids: Vec<String> = targets.into_iter().map(|(id, _, _)| id).collect();
+                if done.steam_ok {
+                    let ids: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
                     remove_mods(&mut self.active_mods, &ids);
+                    let removals = targets.into_iter().filter_map(|(_, dir, ws)| {
+                        let ws = ws?;
+                        let accepted = done.unsubscribed.contains(&ws);
+                        (accepted || done.not_yet.contains(&ws)).then_some(())?;
+                        let id = ws.parse().ok()?;
+                        Some(crate::steam_queue::Removal { id, dir, accepted })
+                    });
+                    self.steam_queue.removing(removals.collect());
                 }
             }
             DeleteKind::Reinstall => {
@@ -3352,10 +3566,12 @@ impl App {
             .filter_map(|id| self.find_mod(id))
             .filter(|m| !self.is_official_mod(m))
             .cloned()
+            .chain(pending.copies.iter().cloned())
             .collect();
         if targets.is_empty() {
             return;
         }
+        self.deleting_pack.clone_from(&pending.pack);
         let steam_paths = self.steam_paths.clone();
         let freezing = matches!(pending.kind, DeleteKind::Freeze | DeleteKind::Unfreeze);
         let mods_dir = self.game_mods_dir();
@@ -3375,7 +3591,16 @@ impl App {
         let done = |message: String| DeleteDone {
             message,
             steam_ok: true,
+            ..Default::default()
         };
+        // Steam is needed for this one, a download goes on after it. And these mods are not
+        // to be downloaded any more (a reinstall asks for them again itself).
+        if !freezing {
+            let ids: Vec<String> = targets.iter().filter_map(workshop_id_of).collect();
+            self.steam_queue.hold(true);
+            self.steam_queue.forget_downloads(&ids);
+            self.steam_queue.interrupt(std::time::Duration::from_secs(5));
+        }
 
         self.delete_rx = Some(self.spawn_task(move || match pending.kind {
             DeleteKind::Freeze | DeleteKind::Unfreeze => {
@@ -3408,10 +3633,19 @@ impl App {
             DeleteKind::Unsubscribe => {
                 let refs: Vec<&ModInfo> = targets.iter().collect();
                 match crate::cleaner::unsubscribe_mods(&refs, &steam_paths) {
-                    Ok(n) => done(fmt(t.get(TranslationKey::ModsUnsubscribed), &[&n.to_string()])),
+                    Ok(unsubscribed) => {
+                        let n = unsubscribed.done.len();
+                        DeleteDone {
+                            message: fmt(t.get(TranslationKey::ModsUnsubscribed), &[&n.to_string()]),
+                            steam_ok: true,
+                            unsubscribed: unsubscribed.done.iter().map(u64::to_string).collect(),
+                            not_yet: unsubscribed.left.iter().map(u64::to_string).collect(),
+                        }
+                    }
                     Err(e) => DeleteDone {
                         message: fmt(t.get(TranslationKey::ModsUnsubscribeFailed), &[&e]),
                         steam_ok: false,
+                        ..Default::default()
                     },
                 }
             }
@@ -3438,7 +3672,11 @@ impl App {
                         err
                     ));
                 }
-                done(msg)
+                DeleteDone {
+                    message: msg,
+                    steam_ok: res.errors.is_empty(),
+                    ..Default::default()
+                }
             }
             DeleteKind::Single => {
                 let m = &targets[0];
@@ -3469,7 +3707,7 @@ impl App {
 
     /// Read-only Steam API diagnostics (Settings): starts the API, counts subscriptions.
     pub fn check_steam_api(&mut self) {
-        if self.steam_rx.is_some() {
+        if self.steam_busy() {
             return;
         }
         let Some(dll) = self.steam_paths.steam_dll_path.clone() else {
@@ -3512,7 +3750,7 @@ impl App {
             self.start_steamcmd_job(vec![item_id.to_string()]);
             return;
         }
-        if let Some(dll) = self.steam_paths.steam_dll_path.clone() {
+        if self.steam_paths.steam_dll_path.is_some() {
             let id = item_id.to_string();
             self.status_message = tr!(
                 "Отправка запроса на подписку #{}...",
@@ -3520,7 +3758,7 @@ impl App {
                 "正在发送订阅请求 #{}...",
                 id
             );
-            self.start_steam_client_download(dll, vec![id], false);
+            self.start_steam_client_download(vec![id], false);
         } else {
             crate::ui::components::open_external(crate::steam::workshop_url(item_id));
             self.status_message = tr!(
@@ -3577,6 +3815,8 @@ impl App {
                 self.status_message = fmt(self.i18n.get(TranslationKey::LoadProfileStartFailed), &[&e]);
             }
         }
+        // A download lets go of Steam for the game, and goes on after it.
+        self.steam_queue.interrupt_for_game();
         let args = self.launch_args();
         match launch_rimworld(&self.steam_paths, &args) {
             Ok(_) => {
@@ -3743,7 +3983,15 @@ impl eframe::App for App {
             fill: THEME.bg_surface,
             ..Default::default()
         };
-        let nav_w = if compact { 64.0 } else { 212.0 };
+        let tabs = self.visible_tabs();
+        let search_label = tr!("Поиск  (Ctrl+K)", "Search  (Ctrl+K)", "搜索 (Ctrl+K)");
+        let nav_w = if compact {
+            64.0
+        } else {
+            let items = tabs.iter().map(|&tab| (self.tab_name(tab), self.nav_count(tab)));
+            let items = items.chain([(self.tab_name(AppTab::Settings), None), (search_label, None)]);
+            crate::ui::components::side_nav_width(root, items, 20.0, 212.0, 0.25)
+        };
         egui::Panel::left("nav_sidebar")
             .resizable(false)
             .default_size(nav_w)
@@ -3834,15 +4082,19 @@ impl eframe::App for App {
                 });
                 if let (Some(latest), Some(text)) = (self.update_available.clone(), update_text.as_deref()) {
                     ui.add_space(8.0);
+                    let hint = tr!(
+                        "Открыть страницу новой версии на GitHub",
+                        "Open the new version's page on GitHub",
+                        "在 GitHub 上打开新版本页面"
+                    );
+                    let hint = if compact {
+                        format!("{text}\n{hint}")
+                    } else {
+                        hint.to_string()
+                    };
                     let shown = if compact { "↑" } else { text };
-                    if crate::ui::components::tag(ui, shown, THEME.accent_emerald)
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(tr!(
-                            "Открыть страницу новой версии на GitHub",
-                            "Open the new version's page on GitHub",
-                            "在 GitHub 上打开新版本页面"
-                        ))
+                    if crate::ui::components::side_nav_tag(ui, shown, THEME.accent_emerald)
+                        .on_hover_text(hint)
                         .clicked()
                     {
                         crate::ui::components::open_external(&latest.url);
@@ -3851,9 +4103,7 @@ impl eframe::App for App {
                 if let Some(text) = bisect_text.as_deref() {
                     ui.add_space(8.0);
                     let shown = if compact { "?" } else { text };
-                    if crate::ui::components::tag(ui, shown, THEME.accent_amber)
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    if crate::ui::components::side_nav_tag(ui, shown, THEME.accent_amber)
                         .on_hover_text(text)
                         .clicked()
                     {
@@ -3863,19 +4113,8 @@ impl eframe::App for App {
                 ui.add_space(14.0);
 
                 // The tabs; Settings goes to the bottom of the bar.
-                let tabs = self.visible_tabs();
                 let name_of = move |tab: AppTab| App::tab_title(t, tab);
                 ui.spacing_mut().item_spacing.y = 2.0;
-                // Counts next to the names: active mods, modpacks, saves; mods with a newer
-                // Workshop version light up the Workshop item.
-                let outdated = self.mod_updates.as_ref().map_or(0, |r| r.outdated_count());
-                let count_of = |tab: AppTab| match tab {
-                    AppTab::Mods => Some((self.active_mods.len(), false)),
-                    AppTab::Sets => Some((self.modpacks.lists.len(), false)).filter(|(n, _)| *n > 0),
-                    AppTab::Saves => Some((self.saves.list.len(), false)).filter(|(n, _)| *n > 0),
-                    AppTab::Workshop => (outdated > 0).then_some((outdated, true)),
-                    _ => None,
-                };
                 let groups: [(String, &[AppTab]); 2] = [
                     (
                         tr!("БИБЛИОТЕКА", "LIBRARY", "库").to_string(),
@@ -3904,7 +4143,7 @@ impl eframe::App for App {
                             name_of(tab),
                             self.current_tab == tab,
                             compact,
-                            count_of(tab),
+                            self.nav_count(tab),
                         )
                         .clicked()
                         {
@@ -3928,7 +4167,6 @@ impl eframe::App for App {
                         self.current_tab = AppTab::Settings;
                     }
                     // Search over the whole app (also Ctrl+K), right above Settings.
-                    let search_label = tr!("Поиск  (Ctrl+K)", "Search  (Ctrl+K)", "搜索 (Ctrl+K)");
                     if crate::ui::components::side_nav_item(ui, ICON_SEARCH, search_label, false, compact, None)
                         .clicked()
                     {
@@ -4010,7 +4248,7 @@ impl eframe::App for App {
                             .color(THEME.text_secondary)
                             .size(12.0),
                     );
-                    if self.steam_progress.is_some() || self.steam_rx.is_some() {
+                    if self.steam_progress.is_some() || self.steam_queue.has_downloads() {
                         ui.add_space(8.0);
                         if crate::ui::components::small_button(
                             ui,
@@ -4087,6 +4325,7 @@ impl eframe::App for App {
         self.render_question(ctx);
         self.render_history_window(ctx);
         self.render_modlist_dialog(ctx);
+        self.render_pack_delete(ctx);
         self.render_save_dialog(ctx);
         crate::ui::view_bisect::render_bisect_window(self, ctx);
         crate::ui::view_name_search::render_name_search_window(self, ctx);

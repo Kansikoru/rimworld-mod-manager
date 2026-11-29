@@ -20,6 +20,8 @@ pub struct TranslationsState {
     /// Workshop IDs ticked for "Subscribe", and the ones already sent to Steam.
     pub batch_checked: std::collections::HashSet<String>,
     pub batch_subscribed: std::collections::HashSet<String>,
+    /// The ones the user unticked: nothing ticks them again by itself.
+    pub batch_rejected: std::collections::HashSet<String>,
     /// The right column shows the modpack results (true) or the manual search (false).
     pub show_batch_results: bool,
     /// RWMM_TAB=translations-batch: start the modpack search once the mods are scanned (screenshots).
@@ -73,6 +75,8 @@ impl App {
             kind: DeleteKind::Translations,
             ids: mods.iter().map(|m| m.package_id.clone()).collect(),
             names: mods.iter().map(|m| m.name.clone()).collect(),
+            copies: Vec::new(),
+            pack: None,
         };
         self.pending_delete = Some(pending);
     }
@@ -162,6 +166,7 @@ impl App {
 
         self.translations.batch_results.clear();
         self.translations.batch_checked.clear();
+        self.translations.batch_rejected.clear();
         self.translations.batch_lang = lang;
         self.translations.batch_skipped = skipped;
         self.translations.batch_progress = (0, candidates.len());
@@ -209,6 +214,13 @@ impl App {
                         let query = format!("{} {}", name, lang.search_suffix());
                         match search_steam_workshop(&query, &route) {
                             Ok(raw) => {
+                                let has_installed = crate::matcher::translation_installed(
+                                    &raw,
+                                    name,
+                                    steam_id.as_deref(),
+                                    lang,
+                                    &installed_steam,
+                                );
                                 let items = crate::matcher::translations_for_mod(
                                     raw,
                                     name,
@@ -221,6 +233,7 @@ impl App {
                                         package_id: package_id.clone(),
                                         mod_name: name.clone(),
                                         items,
+                                        has_installed,
                                     }));
                                 }
                             }
@@ -245,6 +258,52 @@ impl App {
                 ctx.request_repaint();
             }
         });
+    }
+
+    /// The translation of a mod to tick by itself: the best one, if the mod has none yet. It
+    /// has one when that is installed, sent to Steam or ticked; and the user's unticking any
+    /// of its translations is a "no" to this mod.
+    fn translation_to_tick(&self, found: &ModTranslations) -> Option<String> {
+        let tr = &self.translations;
+        let decided = |id: &String| {
+            tr.batch_checked.contains(id) || tr.batch_subscribed.contains(id) || tr.batch_rejected.contains(id)
+        };
+        if found.has_installed || found.items.iter().any(|i| decided(&i.id)) {
+            return None;
+        }
+        let best = &found.items.first()?.id;
+        // Another Workshop item with the same package ID: the game would see the mod twice.
+        let package = |id: &str| self.workshop_index.as_ref().and_then(|idx| idx.package_for_id(id));
+        if let Some(pkg) = package(best) {
+            let same = |id: &String| package(id).is_some_and(|p| p.eq_ignore_ascii_case(pkg));
+            if self.find_mod(pkg).is_some() || tr.batch_checked.iter().chain(&tr.batch_subscribed).any(same) {
+                return None;
+            }
+        }
+        Some(best.clone())
+    }
+
+    /// "Tick the best": one translation for each mod that has none.
+    pub fn tick_best_translations(&mut self) {
+        let results = std::mem::take(&mut self.translations.batch_results);
+        for found in &results {
+            if let Some(best) = self.translation_to_tick(found) {
+                self.translations.batch_checked.insert(best);
+            }
+        }
+        self.translations.batch_results = results;
+    }
+
+    /// The user's own tick. Unticked: nothing ticks it again by itself.
+    pub fn tick_translation(&mut self, id: &str, on: bool) {
+        let tr = &mut self.translations;
+        if on {
+            tr.batch_rejected.remove(id);
+            tr.batch_checked.insert(id.to_string());
+        } else {
+            tr.batch_checked.remove(id);
+            tr.batch_rejected.insert(id.to_string());
+        }
     }
 
     /// T2: mods for which the last modpack search found a translation that isn't subscribed
@@ -276,13 +335,14 @@ impl App {
     pub(super) fn poll_batch_search(&mut self) {
         let Some(rx) = &self.translations.batch_rx else { return };
         let mut finished = None;
-        while let Ok(msg) = rx.try_recv() {
+        let messages: Vec<BatchSearchMsg> = rx.try_iter().collect();
+        for msg in messages {
             match msg {
                 BatchSearchMsg::Progress { done, total } => self.translations.batch_progress = (done, total),
                 BatchSearchMsg::Found(found) => {
                     // The best match of each mod is ticked; results stay sorted by mod name.
-                    if let Some(best) = found.items.first() {
-                        self.translations.batch_checked.insert(best.id.clone());
+                    if let Some(best) = self.translation_to_tick(&found) {
+                        self.translations.batch_checked.insert(best);
                     }
                     let key = found.mod_name.to_lowercase();
                     let pos = self
@@ -334,7 +394,7 @@ impl App {
             self.start_steamcmd_job(ids);
             return;
         }
-        let Some(dll) = self.steam_paths.steam_dll_path.clone() else {
+        if self.steam_paths.steam_dll_path.is_none() {
             self.status_message = tr!(
                 "{} не найден — проверьте папку игры в Настройках",
                 "{} not found — check the game folder in Settings",
@@ -342,7 +402,7 @@ impl App {
                 crate::platform::STEAM_API_LIB
             );
             return;
-        };
+        }
         let ids: Vec<String> = self.translations.batch_checked.drain().collect();
         self.translations.batch_subscribed.extend(ids.iter().cloned());
         self.status_message = tr!(
@@ -351,7 +411,7 @@ impl App {
             "正在订阅翻译：{}...",
             ids.len()
         );
-        self.start_steam_client_download(dll, ids, false);
+        self.start_steam_client_download(ids, false);
     }
 
     /// Free-text Workshop search — in the background (S5).
@@ -379,5 +439,57 @@ impl App {
             );
             Ok((res, status))
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(name: &str, items: &[&str], has_installed: bool) -> ModTranslations {
+        ModTranslations {
+            package_id: name.into(),
+            mod_name: name.into(),
+            items: items
+                .iter()
+                .map(|id| WorkshopItemResult {
+                    id: id.to_string(),
+                    ..crate::workshop_search::found_item(String::new(), String::new(), None, Vec::new(), "")
+                })
+                .collect(),
+            has_installed,
+        }
+    }
+
+    /// 30.11.2026: "Tick all" ticked every translation of every mod, and with them the ones
+    /// the user had unticked: 75 duplicates were subscribed to.
+    #[test]
+    fn one_translation_per_mod_is_ticked() {
+        let mut app = App::build(None);
+        app.workshop_index = None;
+        app.translations.batch_results = vec![
+            found("two to choose from", &["1", "2", "3"], false),
+            found("translated already", &["4"], true),
+            found("unticked by the user", &["5", "6"], false),
+            found("sent to Steam", &["7", "8"], false),
+            found("the same item as the first", &["1"], false),
+        ];
+        app.translations.batch_checked.clear();
+        app.translations.batch_subscribed = ["8".to_string()].into();
+        app.tick_translation("5", true);
+        app.tick_translation("5", false);
+        app.tick_best_translations();
+        assert_eq!(app.translations.batch_checked, ["1".to_string()].into());
+
+        // "Untick all" and "Tick the best" again: the same, and no more.
+        app.translations.batch_checked.clear();
+        app.tick_best_translations();
+        assert_eq!(app.translations.batch_checked, ["1".to_string()].into());
+
+        // The user may still take several, or change their mind.
+        app.tick_translation("2", true);
+        app.tick_translation("5", true);
+        assert_eq!(app.translations.batch_checked.len(), 3);
+        assert!(!app.translations.batch_rejected.contains("5"));
     }
 }

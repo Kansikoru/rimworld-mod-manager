@@ -3,6 +3,7 @@
 use eframe::egui;
 use rimworld_mod_manager::app::App;
 use rimworld_mod_manager::fonts::setup_custom_fonts;
+use rimworld_mod_manager::steam::helper::{helper_main, HELPER_ARG};
 use rimworld_mod_manager::ui::theme::{apply_theme, set_theme};
 
 fn load_app_icon() -> Option<egui::IconData> {
@@ -42,6 +43,12 @@ fn main() {
         eprintln!("{}", msg);
     }));
 
+    // Work with Steam, in a process that Steam may take for the game (see `steam::helper`).
+    if std::env::args_os().nth(1).is_some_and(|a| a == HELPER_ARG) {
+        helper_main();
+        return;
+    }
+
     let mut viewport = egui::ViewportBuilder::default()
         // Wide enough on the first start for the Mods tab to show a mod's details on the
         // right (it needs 1260 px for itself), and still fits a 1366 px laptop screen.
@@ -50,6 +57,15 @@ fn main() {
         // rearranges itself to fit.
         .with_min_inner_size([640.0, 480.0])
         .with_title("RimWorld Mod & Load Order Manager");
+
+    // The screenshot mode (see `promo_screenshot`) draws its picture off screen: no window over
+    // the user's work, no focus taken, nothing on the taskbar.
+    if std::env::var_os("RWMM_SCREENSHOT").is_some_and(|p| !p.is_empty()) {
+        viewport = viewport
+            .with_position([-10_000.0, -10_000.0])
+            .with_active(false)
+            .with_taskbar(false);
+    }
 
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);

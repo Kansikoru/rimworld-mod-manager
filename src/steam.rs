@@ -1,6 +1,8 @@
+pub mod helper;
+
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use crate::game_install::{self, GameEngine};
 use crate::i18n::tr;
@@ -140,8 +142,7 @@ pub fn parse_libraryfolders_vdf(content: &str) -> Vec<PathBuf> {
     libs
 }
 
-/// One Steam API session at a time: two threads starting and shutting down the API
-/// in the same process at once (e.g. a delete and a subscribe) is not safe.
+/// One Steam API session (one helper process) at a time.
 static STEAM_API_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// What a Steam API session is for.
@@ -207,6 +208,9 @@ const CALLBACK_PUMP: std::time::Duration = std::time::Duration::from_millis(1500
 
 type UgcFn = unsafe extern "C" fn(*mut std::ffi::c_void, u64) -> u64;
 
+/// Only in the helper process (see `helper`): whatever process runs this counts as the
+/// running game for Steam until it exits.
+///
 /// Starts the Steam API with the game's app id, gets the UGC (Workshop) interface,
 /// runs `action`, lets Steam process the requests and shuts the API down.
 ///
@@ -219,7 +223,6 @@ unsafe fn with_steam_ugc<F, R>(dll_path: &Path, session: Session, action: F) -> 
 where
     F: FnOnce(*mut std::ffi::c_void, &libloading::Library) -> Result<R, String>,
 {
-    let _session = session_lock(session)?;
     let lib = libloading::Library::new(dll_path).map_err(|e| e.to_string())?;
 
     unsafe {
@@ -295,29 +298,246 @@ where
     result
 }
 
-/// Sends one Subscribe/Unsubscribe request per item in a single Steam API session.
-/// Returns how many requests were sent.
-fn ugc_batch(dll_path: &Path, symbol: &[u8], item_ids: &[&str]) -> Result<usize, String> {
-    let ids: Vec<u64> = item_ids.iter().filter_map(|s| s.trim().parse().ok()).collect();
-    if ids.is_empty() {
-        return Ok(0);
+fn parse_ids(item_ids: &[&str]) -> Vec<u64> {
+    item_ids.iter().filter_map(|s| s.trim().parse().ok()).collect()
+}
+
+/// Requests sent at once. Steam takes about 100 of them and silently drops the rest for the
+/// next 20 seconds or so (their calls fail only after that long; seen on 30.11.2026), so the
+/// next batch goes out once Steam has answered this one, and what it dropped is sent again.
+const REQUEST_BATCH: usize = 50;
+
+/// How long to wait for Steam to answer one batch.
+const BATCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Batches in a row that Steam may leave unanswered before the session gives up.
+const FRUITLESS_BATCHES: u32 = 3;
+
+/// `RemoteStorageSubscribePublishedFileResult_t` / `RemoteStorageUnsubscribePublishedFileResult_t`.
+const SUBSCRIBE_RESULT_CALLBACK: i32 = 1313;
+const UNSUBSCRIBE_RESULT_CALLBACK: i32 = 1315;
+
+/// Steam's answer to one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reply {
+    Done,
+    /// Asking again is no use (the item is deleted or hidden).
+    Refused,
+    /// No answer, or Steam is busy: ask again.
+    Later,
+}
+
+/// `EResult` of a subscribe or unsubscribe request.
+fn reply_of(result: i32) -> Reply {
+    match result {
+        // OK, DuplicateRequest.
+        E_RESULT_OK | 29 => Reply::Done,
+        // Fail, NoConnection, Busy, Timeout, ServiceUnavailable, NotLoggedOn, Pending,
+        // LimitExceeded, Cancelled, RateLimitExceeded.
+        2 | 3 | 10 | 16 | 20 | 21 | 22 | 25 | 52 | 84 => Reply::Later,
+        _ => Reply::Refused,
     }
-    unsafe {
-        with_steam_ugc(dll_path, Session::Requests, |ugc_ptr, lib| {
-            let call: libloading::Symbol<UgcFn> = lib.get(symbol).map_err(|e| e.to_string())?;
-            for id in &ids {
-                let _call_handle = call(ugc_ptr, *id);
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Sent {
+    done: Vec<u64>,
+    refused: Vec<u64>,
+    /// Not answered: to be sent again in another session.
+    left: Vec<u64>,
+}
+
+/// Sends the requests batch by batch; what Steam didn't answer goes to the end of the line.
+/// `go_on` runs before each batch with the number of unanswered batches in a row.
+fn send_in_batches(ids: &[u64], mut go_on: impl FnMut(u32) -> bool, mut ask: impl FnMut(&[u64]) -> Vec<Reply>) -> Sent {
+    let mut line: std::collections::VecDeque<u64> = ids.iter().copied().collect();
+    let mut sent = Sent::default();
+    let mut fruitless = 0;
+    while !line.is_empty() && fruitless < FRUITLESS_BATCHES && go_on(fruitless) {
+        let batch: Vec<u64> = line.drain(..line.len().min(REQUEST_BATCH)).collect();
+        fruitless += 1;
+        for (id, reply) in batch.iter().zip(ask(&batch)) {
+            match reply {
+                Reply::Done => sent.done.push(*id),
+                Reply::Refused => sent.refused.push(*id),
+                Reply::Later => {
+                    line.push_back(*id);
+                    continue;
+                }
             }
-            Ok(ids.len())
+            fruitless = 0;
+        }
+    }
+    sent.left = line.into();
+    sent
+}
+
+/// A pause before the next batch, longer after unanswered ones; false once `stop` is set.
+fn wait_before_batch(fruitless: u32, stop: Option<&AtomicBool>) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(u64::from(fruitless) * 3);
+    let stopped = || stop.is_some_and(|f| f.load(Ordering::Relaxed));
+    while std::time::Instant::now() < until && !stopped() {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    !stopped()
+}
+
+/// The calls that send subscribe / unsubscribe requests and read Steam's answers.
+struct RequestApi {
+    ugc: Ptr,
+    utils: Option<Ptr>,
+    call: UgcFn,
+    is_completed: Option<unsafe extern "C" fn(Ptr, u64, *mut bool) -> bool>,
+    call_result: Option<CallResultFn>,
+    callback: i32,
+}
+
+impl RequestApi {
+    unsafe fn load(ugc: Ptr, lib: &libloading::Library, name: &[u8], callback: i32) -> Result<Self, String> {
+        Ok(Self {
+            ugc,
+            utils: steam_utils(lib),
+            call: symbol(lib, name)?,
+            is_completed: symbol(lib, b"SteamAPI_ISteamUtils_IsAPICallCompleted\0").ok(),
+            call_result: symbol(lib, b"SteamAPI_ISteamUtils_GetAPICallResult\0").ok(),
+            callback,
         })
+    }
+
+    /// Sends one request per item and waits for the answers.
+    unsafe fn ask(&self, ids: &[u64]) -> Vec<Reply> {
+        let calls: Vec<u64> = ids.iter().map(|id| (self.call)(self.ugc, *id)).collect();
+        let (Some(utils), Some(is_completed)) = (self.utils, self.is_completed) else {
+            // No way to read the answers: give Steam time to take the batch.
+            std::thread::sleep(CALLBACK_PUMP);
+            return vec![Reply::Done; ids.len()];
+        };
+        let mut replies = vec![Reply::Later; ids.len()];
+        let mut waiting: Vec<usize> = (0..ids.len()).filter(|&i| calls[i] != API_CALL_INVALID).collect();
+        let started = std::time::Instant::now();
+        while !waiting.is_empty() && started.elapsed() < BATCH_TIMEOUT {
+            waiting.retain(|&i| {
+                let mut failed = false;
+                if !is_completed(utils, calls[i], &mut failed) {
+                    return true;
+                }
+                if !failed {
+                    replies[i] = self.read(utils, calls[i]);
+                }
+                false
+            });
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        replies
+    }
+
+    unsafe fn read(&self, utils: Ptr, call: u64) -> Reply {
+        // { EResult, PublishedFileId_t }: Steam packs its structs at 8 on Windows, at 4 elsewhere.
+        let mut answer = [0i32; 4];
+        let size = if cfg!(windows) { 16 } else { 12 };
+        let mut failed = false;
+        let known = self.call_result.is_some_and(|read| {
+            read(
+                utils,
+                call,
+                answer.as_mut_ptr().cast(),
+                size,
+                self.callback,
+                &mut failed,
+            ) && !failed
+        });
+        if known {
+            reply_of(answer[0])
+        } else {
+            Reply::Done
+        }
+    }
+}
+
+/// Helper process: unsubscribes from the items, batch by batch. `on_batch` is called after
+/// each; `done` gets the items unsubscribed and the ones Steam didn't answer about, and the
+/// Steam API is shut down only after it.
+fn unsubscribe_here(
+    dll_path: &Path,
+    ids: &[u64],
+    mut on_batch: impl FnMut(),
+    done: impl FnOnce(Vec<u64>, Vec<u64>),
+) -> Result<(), String> {
+    unsafe {
+        with_steam_ugc(dll_path, Session::Requests, |ugc, lib| {
+            let name = b"SteamAPI_ISteamUGC_UnsubscribeItem\0";
+            let api = RequestApi::load(ugc, lib, name, UNSUBSCRIBE_RESULT_CALLBACK)?;
+            let sent = send_in_batches(
+                ids,
+                |fruitless| wait_before_batch(fruitless, None),
+                |batch| {
+                    let replies = api.ask(batch);
+                    on_batch();
+                    replies
+                },
+            );
+            // A refused unsubscribe is of an item that no longer exists: nothing left to undo.
+            let unsubscribed = [sent.done, sent.refused].concat();
+            if unsubscribed.is_empty() && !sent.left.is_empty() {
+                return Err(no_answer());
+            }
+            done(unsubscribed, sent.left);
+            Ok(())
+        })
+    }
+}
+
+/// The Steam API kept open by a helper process after an unsubscribe. While it is, Steam
+/// doesn't touch the mods' files; once dropped, it removes them.
+pub struct SteamHold {
+    _helper: helper::Helper,
+    _session: std::sync::MutexGuard<'static, ()>,
+}
+
+/// What became of an unsubscribe.
+#[derive(Default)]
+pub struct Unsubscribed {
+    pub done: Vec<u64>,
+    /// Steam didn't answer about these: still subscribed.
+    pub left: Vec<u64>,
+    /// To be dropped when Steam may remove the files.
+    pub hold: Option<SteamHold>,
+}
+
+/// Unsubscribes from Workshop items in one Steam API session.
+pub fn unsubscribe_workshop_items(dll_path: &Path, item_ids: &[&str]) -> Result<Unsubscribed, String> {
+    let ids = parse_ids(item_ids);
+    if ids.is_empty() {
+        return Ok(Unsubscribed::default());
+    }
+    let session = session_lock(Session::Requests)?;
+    let mut helper = helper::Helper::start(dll_path, helper::Job::Unsubscribe { ids })?;
+    match helper.result(None, |_| {})? {
+        helper::Answer::Unsubscribed { done, left } => Ok(Unsubscribed {
+            done,
+            left,
+            hold: Some(SteamHold {
+                _helper: helper,
+                _session: session,
+            }),
+        }),
+        _ => Err(no_answer()),
     }
 }
 
 /// Read-only check that the Steam API works: starts it and asks how many Workshop items
 /// the user is subscribed to for RimWorld. Changes nothing.
 pub fn steam_api_check(dll_path: &Path) -> Result<u32, String> {
+    let _session = session_lock(Session::Requests)?;
+    match helper::run(dll_path, helper::Job::Check)? {
+        helper::Answer::Count(n) => Ok(n),
+        _ => Err(no_answer()),
+    }
+}
+
+fn steam_api_check_here(dll_path: &Path) -> Result<u32, String> {
     unsafe {
-        with_steam_ugc(dll_path, Session::Requests, |ugc_ptr, lib| {
+        with_steam_ugc(dll_path, Session::Query, |ugc_ptr, lib| {
             let count: libloading::Symbol<unsafe extern "C" fn(*mut std::ffi::c_void) -> u32> = lib
                 .get(b"SteamAPI_ISteamUGC_GetNumSubscribedItems\0")
                 .map_err(|e| e.to_string())?;
@@ -326,18 +546,15 @@ pub fn steam_api_check(dll_path: &Path) -> Result<u32, String> {
     }
 }
 
-pub fn unsubscribe_workshop_items_batch_native(dll_path: &Path, item_ids: &[&str]) -> Result<usize, String> {
-    ugc_batch(dll_path, b"SteamAPI_ISteamUGC_UnsubscribeItem\0", item_ids)
-}
-
 /// Steam `EItemState` flags returned by `SteamAPI_ISteamUGC_GetItemState`.
+const ITEM_STATE_SUBSCRIBED: u32 = 1;
 const ITEM_STATE_INSTALLED: u32 = 4;
 const ITEM_STATE_NEEDS_UPDATE: u32 = 8;
 const ITEM_STATE_DOWNLOADING: u32 = 16;
 const ITEM_STATE_DOWNLOAD_PENDING: u32 = 32;
 
 /// Live download progress reported by the Steam client (`GetItemState` + `GetItemDownloadInfo`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SteamDownloadProgress {
     pub installed: usize,
     pub total: usize,
@@ -359,100 +576,198 @@ impl SteamDownloadProgress {
     }
 }
 
-/// Subscribes to `item_ids` and polls `GetItemState` + `GetItemDownloadInfo` while the Steam
-/// client downloads them, calling `on_progress` with updates. Returns `(subscribed_count, installed_count)`.
-/// `stop_flag` allows stopping the wait early to release the Steam API session (S1).
-/// `force_download` (reinstall): also asks Steam to download the items now, and does not
-/// trust an "installed" state in the first seconds, which Steam may still report for files
-/// that were just removed.
-pub fn subscribe_workshop_items_with_progress(
+/// An item to subscribe to and download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadItem {
+    pub id: u64,
+    /// Steam took the subscription in an earlier session: if it's gone by now, the user has
+    /// unsubscribed, and the item isn't subscribed to again.
+    pub accepted: bool,
+    /// A reinstall: the files were just removed, Steam is asked to download them again.
+    pub force: bool,
+    /// Which of the user's requests it belongs to.
+    #[serde(default)]
+    pub round: u64,
+}
+
+/// What became of a download session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DownloadOutcome {
+    /// Subscribed to now (the installed ones too).
+    pub accepted: Vec<u64>,
+    pub installed: Vec<u64>,
+    /// Steam doesn't give these: deleted or hidden.
+    pub refused: Vec<u64>,
+    /// The user has unsubscribed from these meanwhile.
+    pub dropped: Vec<u64>,
+}
+
+/// Subscribes to the items and follows the Steam client downloading them, calling
+/// `on_progress` with updates. Items that stop moving are asked for again. `stop` ends the
+/// session early, which lets go of Steam (it still downloads what it has taken).
+pub fn download_workshop_items(
     dll_path: &Path,
-    item_ids: &[&str],
-    stop_flag: Option<Arc<AtomicBool>>,
-    force_download: bool,
-    mut on_progress: impl FnMut(SteamDownloadProgress),
-) -> Result<(usize, usize), String> {
-    let ids: Vec<u64> = item_ids.iter().filter_map(|s| s.trim().parse().ok()).collect();
-    if ids.is_empty() {
-        return Ok((0, 0));
+    items: Vec<DownloadItem>,
+    stop: &AtomicBool,
+    on_progress: impl FnMut(SteamDownloadProgress),
+) -> Result<DownloadOutcome, String> {
+    if items.is_empty() {
+        return Ok(DownloadOutcome::default());
     }
+    let _session = session_lock(Session::Requests)?;
+    let mut helper = helper::Helper::start(dll_path, helper::Job::Subscribe { items })?;
+    match helper.result(Some(stop), on_progress)? {
+        helper::Answer::Subscribed(outcome) => Ok(outcome),
+        _ => Err(no_answer()),
+    }
+}
+
+/// How long a download may stand still before Steam is asked for it again: while Steam says
+/// it is busy with it, and while it says nothing is going on.
+const STALL_ACTIVE: std::time::Duration = std::time::Duration::from_secs(60);
+const STALL_IDLE: std::time::Duration = std::time::Duration::from_secs(10);
+/// How many times in a row it is asked before the session ends.
+const STALL_POKES: u32 = 3;
+
+fn subscribe_here(
+    dll_path: &Path,
+    items: &[DownloadItem],
+    stop: &AtomicBool,
+    mut on_progress: impl FnMut(SteamDownloadProgress),
+) -> Result<DownloadOutcome, String> {
+    type GetStateFn = unsafe extern "C" fn(Ptr, u64) -> u32;
+    type GetDlInfoFn = unsafe extern "C" fn(Ptr, u64, *mut u64, *mut u64) -> bool;
+    type DownloadFn = unsafe extern "C" fn(Ptr, u64, bool) -> bool;
+    const BUSY: u32 = ITEM_STATE_DOWNLOADING | ITEM_STATE_DOWNLOAD_PENDING | ITEM_STATE_NEEDS_UPDATE;
     unsafe {
-        with_steam_ugc(dll_path, Session::Requests, |ugc_ptr, lib| {
-            let call: libloading::Symbol<UgcFn> = lib
-                .get(b"SteamAPI_ISteamUGC_SubscribeItem\0")
-                .map_err(|e| e.to_string())?;
-            for id in &ids {
-                let _call_handle = call(ugc_ptr, *id);
-            }
-            if force_download {
-                type DownloadFn = unsafe extern "C" fn(*mut std::ffi::c_void, u64, bool) -> bool;
-                if let Ok(download) = lib.get::<DownloadFn>(b"SteamAPI_ISteamUGC_DownloadItem\0") {
-                    for id in &ids {
-                        download(ugc_ptr, *id, true);
-                    }
+        with_steam_ugc(dll_path, Session::Requests, |ugc, lib| {
+            let name = b"SteamAPI_ISteamUGC_SubscribeItem\0";
+            let api = RequestApi::load(ugc, lib, name, SUBSCRIBE_RESULT_CALLBACK)?;
+            let get_state: GetStateFn = symbol(lib, b"SteamAPI_ISteamUGC_GetItemState\0")?;
+            let get_dl_info = symbol::<GetDlInfoFn>(lib, b"SteamAPI_ISteamUGC_GetItemDownloadInfo\0").ok();
+            let download = symbol::<DownloadFn>(lib, b"SteamAPI_ISteamUGC_DownloadItem\0").ok();
+            let run_callbacks = symbol::<unsafe extern "C" fn()>(lib, b"SteamAPI_RunCallbacks\0").ok();
+            let ask_again = |id: u64| {
+                if let Some(download) = download {
+                    download(ugc, id, true);
+                }
+            };
+
+            // Steam reads the subscription list again when a game starts.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let mut out = DownloadOutcome::default();
+            let mut to_send = Vec::new();
+            for item in items {
+                if get_state(ugc, item.id) & ITEM_STATE_SUBSCRIBED != 0 {
+                    out.accepted.push(item.id);
+                } else if item.accepted {
+                    out.dropped.push(item.id);
+                } else {
+                    to_send.push(item.id);
                 }
             }
-            let trust_installed_after = if force_download {
+            let mut total = items.len() - out.dropped.len();
+
+            // What Steam already knows and has not got: it may have stopped on it.
+            for item in items.iter().filter(|i| out.accepted.contains(&i.id)) {
+                let state = get_state(ugc, item.id);
+                if item.force || state & (ITEM_STATE_INSTALLED | BUSY) == 0 {
+                    ask_again(item.id);
+                }
+            }
+            let sent = send_in_batches(
+                &to_send,
+                |fruitless| wait_before_batch(fruitless, Some(stop)),
+                |batch| {
+                    let replies = api.ask(batch);
+                    on_progress(SteamDownloadProgress {
+                        installed: 0,
+                        total,
+                        bytes_done: 0,
+                        bytes_total: 0,
+                        active: true,
+                    });
+                    replies
+                },
+            );
+            out.accepted.extend(&sent.done);
+            out.refused = sent.refused;
+            total -= out.refused.len();
+            for item in items.iter().filter(|i| i.force && sent.done.contains(&i.id)) {
+                ask_again(item.id);
+            }
+
+            // Right after the files were removed Steam may still call them installed.
+            let trust_installed_after = if items.iter().any(|i| i.force) {
                 std::time::Duration::from_secs(3)
             } else {
                 std::time::Duration::ZERO
             };
-
-            type GetStateFn = unsafe extern "C" fn(*mut std::ffi::c_void, u64) -> u32;
-            type GetDlInfoFn = unsafe extern "C" fn(*mut std::ffi::c_void, u64, *mut u64, *mut u64) -> bool;
-            let Ok(get_state) = lib.get::<GetStateFn>(b"SteamAPI_ISteamUGC_GetItemState\0") else {
-                return Ok((ids.len(), 0));
-            };
-            let get_dl_info = lib.get::<GetDlInfoFn>(b"SteamAPI_ISteamUGC_GetItemDownloadInfo\0").ok();
-            let run_callbacks = lib.get::<unsafe extern "C" fn()>(b"SteamAPI_RunCallbacks").ok();
-
             let started = std::time::Instant::now();
-            let mut last_installed = 0usize;
-            while started.elapsed() < std::time::Duration::from_secs(300) {
-                if stop_flag.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)) {
-                    break;
+            let mut seen = (0usize, 0u64);
+            let mut moved = started;
+            let mut pokes = 0;
+            while !out.accepted.is_empty() && !stop.load(Ordering::Relaxed) {
+                if let Some(run_callbacks) = run_callbacks {
+                    run_callbacks();
                 }
-                if let Some(ref cb) = run_callbacks {
-                    cb();
-                }
-                let mut installed = 0usize;
+                let mut installed = Vec::new();
                 let mut active = false;
                 let mut bytes_done = 0u64;
                 let mut bytes_total = 0u64;
-                for &id in &ids {
-                    let state = get_state(ugc_ptr, id);
-                    let busy_bits = ITEM_STATE_DOWNLOADING | ITEM_STATE_DOWNLOAD_PENDING | ITEM_STATE_NEEDS_UPDATE;
-                    if (state & ITEM_STATE_INSTALLED) != 0 && (state & busy_bits) == 0 {
-                        installed += 1;
-                    } else if (state & busy_bits) != 0 {
+                for &id in &out.accepted {
+                    let state = get_state(ugc, id);
+                    if (state & ITEM_STATE_INSTALLED) != 0 && (state & BUSY) == 0 {
+                        installed.push(id);
+                    } else if (state & BUSY) != 0 {
                         active = true;
-                        if let Some(ref dl_fn) = get_dl_info {
+                        if let Some(get_dl_info) = get_dl_info {
                             let (mut done, mut tot) = (0u64, 0u64);
-                            if dl_fn(ugc_ptr, id, &mut done, &mut tot) && tot > 0 {
+                            if get_dl_info(ugc, id, &mut done, &mut tot) && tot > 0 {
                                 bytes_done = bytes_done.saturating_add(done);
                                 bytes_total = bytes_total.saturating_add(tot);
                             }
                         }
                     }
                 }
-                last_installed = installed;
+                let all = installed.len() >= out.accepted.len();
                 on_progress(SteamDownloadProgress {
-                    installed,
-                    total: ids.len(),
+                    installed: installed.len(),
+                    total,
                     bytes_done,
                     bytes_total,
-                    active: installed < ids.len() && active,
+                    active: active && !all,
                 });
-                if installed >= ids.len() && started.elapsed() >= trust_installed_after {
+                let now = (installed.len(), bytes_done);
+                let trusted = started.elapsed() >= trust_installed_after;
+                if trusted {
+                    out.installed = installed;
+                }
+                if all && trusted {
                     break;
                 }
-                // Give the Steam client up to 5 seconds to start downloading; if nothing is queued, stop waiting.
-                if !active && started.elapsed() >= std::time::Duration::from_secs(5) {
-                    break;
+                if now != seen {
+                    seen = now;
+                    moved = std::time::Instant::now();
+                    pokes = 0;
+                }
+                if moved.elapsed() >= if active { STALL_ACTIVE } else { STALL_IDLE } {
+                    if pokes == STALL_POKES {
+                        break;
+                    }
+                    pokes += 1;
+                    moved = std::time::Instant::now();
+                    let missing: Vec<u64> = out
+                        .accepted
+                        .iter()
+                        .copied()
+                        .filter(|id| !out.installed.contains(id))
+                        .collect();
+                    missing.into_iter().for_each(ask_again);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(400));
             }
-            Ok((ids.len(), last_installed))
+            Ok(out)
         })
     }
 }
@@ -557,7 +872,7 @@ pub struct UgcPageQuery<'a> {
 }
 
 /// A Workshop item as the Steam client describes it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UgcItem {
     pub id: u64,
     pub title: String,
@@ -776,6 +1091,27 @@ pub fn ugc_query_pages(
     q: &UgcPageQuery,
     pages: std::ops::RangeInclusive<u32>,
 ) -> Result<Vec<UgcItem>, String> {
+    let _session = session_lock(Session::Query)?;
+    let job = helper::Job::QueryPages {
+        query_type: q.query_type,
+        matching: q.matching,
+        trend_days: q.trend_days,
+        text: q.text.to_string(),
+        required_tags: q.required_tags.iter().map(|t| (*t).to_string()).collect(),
+        first: *pages.start(),
+        last: *pages.end(),
+    };
+    match helper::run(dll_path, job)? {
+        helper::Answer::Items(items) => Ok(items),
+        _ => Err(no_answer()),
+    }
+}
+
+fn ugc_query_pages_here(
+    dll_path: &Path,
+    q: &UgcPageQuery,
+    pages: std::ops::RangeInclusive<u32>,
+) -> Result<Vec<UgcItem>, String> {
     let text = std::ffi::CString::new(q.text.trim()).unwrap_or_default();
     let tags: Vec<std::ffi::CString> = q
         .required_tags
@@ -816,6 +1152,14 @@ pub fn ugc_item_details(dll_path: &Path, ids: &[u64]) -> Result<Vec<UgcItem>, St
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    let _session = session_lock(Session::Query)?;
+    match helper::run(dll_path, helper::Job::Details { ids: ids.to_vec() })? {
+        helper::Answer::Items(items) => Ok(items),
+        _ => Err(no_answer()),
+    }
+}
+
+fn ugc_item_details_here(dll_path: &Path, ids: &[u64]) -> Result<Vec<UgcItem>, String> {
     unsafe {
         with_steam_ugc(dll_path, Session::Query, |ugc, lib| {
             let api = UgcQueryApi::load(ugc, lib)?;
@@ -916,10 +1260,70 @@ mod tests {
     }
 
     #[test]
-    fn subscribe_empty_items_returns_zero_immediately() {
-        let flag = Arc::new(AtomicBool::new(false));
-        let res = subscribe_workshop_items_with_progress(Path::new("dummy.dll"), &[], Some(flag), false, |_| {});
-        assert_eq!(res, Ok((0, 0)));
+    fn no_download_without_items() {
+        let stop = AtomicBool::new(false);
+        let res = download_workshop_items(Path::new("dummy.dll"), Vec::new(), &stop, |_| {});
+        assert_eq!(res, Ok(DownloadOutcome::default()));
+    }
+
+    /// Steam as it behaved on 30.11.2026: 100 requests at a time, the rest never answered.
+    #[test]
+    fn every_request_gets_to_steam_whatever_its_limit() {
+        let ids: Vec<u64> = (1..=524).collect();
+        let sent = send_in_batches(
+            &ids,
+            |_| true,
+            |batch| {
+                (0..batch.len())
+                    .map(|i| if i < 100 { Reply::Done } else { Reply::Later })
+                    .collect()
+            },
+        );
+        assert_eq!(sent.done, ids);
+        assert!(sent.refused.is_empty() && sent.left.is_empty());
+
+        // A tighter limit only takes more batches.
+        let sent = send_in_batches(
+            &ids,
+            |_| true,
+            |batch| {
+                (0..batch.len())
+                    .map(|i| if i < 7 { Reply::Done } else { Reply::Later })
+                    .collect()
+            },
+        );
+        assert_eq!(sent.done.len(), 524);
+        assert!(sent.left.is_empty());
+    }
+
+    #[test]
+    fn unanswered_and_refused_requests_are_told_apart() {
+        let mut batches = 0;
+        let sent = send_in_batches(
+            &[1, 2, 3],
+            |_| true,
+            |batch| {
+                batches += 1;
+                batch
+                    .iter()
+                    .map(|id| match id {
+                        1 => Reply::Done,
+                        2 => Reply::Refused,
+                        _ => Reply::Later,
+                    })
+                    .collect()
+            },
+        );
+        assert_eq!((sent.done, sent.refused, sent.left), (vec![1], vec![2], vec![3]));
+        assert_eq!(batches, 1 + FRUITLESS_BATCHES);
+
+        // Stopped before the first batch: nothing is sent, nothing is lost.
+        let sent = send_in_batches(&[1, 2], |_| false, |_| unreachable!());
+        assert_eq!(sent.left, [1, 2]);
+
+        assert_eq!(reply_of(1), Reply::Done);
+        assert_eq!(reply_of(9), Reply::Refused);
+        assert_eq!(reply_of(25), Reply::Later);
     }
 
     #[test]

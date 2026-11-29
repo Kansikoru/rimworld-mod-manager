@@ -108,6 +108,31 @@ pub fn tag(ui: &mut Ui, text: &str, color: Color32) -> Response {
     badge(ui, text, tint(color), color)
 }
 
+/// A clickable tag of the side bar: as wide as the "Play" button above it, its text in the
+/// middle (an arrow alone when the bar is narrow).
+pub fn side_nav_tag(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if response.hovered() {
+            tint(color).gamma_multiply(1.6)
+        } else {
+            tint(color)
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+        // A longer text (another language) is cut with "…", never past the edge.
+        // A lone sign is drawn as large as the icons around it.
+        let size = if text.chars().count() == 1 { 17.0 } else { 12.0 };
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(text.to_string(), egui::FontId::proportional(size), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 8.0);
+        let galley = ui.painter().layout_job(job);
+        // By the drawn glyphs: the line's own box has more room above them than under them.
+        let at = rect.center() - galley.mesh_bounds.center().to_vec2();
+        ui.painter().galley(at, galley, color);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 /// Height of a `badge` (and of an `icon_badge`) with the current font.
 pub fn badge_height(ui: &Ui) -> f32 {
     let galley = ui
@@ -703,6 +728,46 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
+/// Where the name of a `side_nav_item` starts, and the room kept after it.
+const SIDE_NAV_TEXT_LEFT: f32 = 42.0;
+const SIDE_NAV_TEXT_RIGHT: f32 = 8.0;
+
+/// Room the count of a `side_nav_item` takes, with the gap before it.
+fn side_nav_count_width(ui: &Ui, count: Option<(usize, bool)>) -> f32 {
+    count.map_or(0.0, |(n, _)| {
+        let w = ui
+            .painter()
+            .layout_no_wrap(n.to_string(), egui::FontId::proportional(11.0), Color32::WHITE)
+            .size()
+            .x;
+        (w + 12.0).max(22.0) + 14.0
+    })
+}
+
+/// Width of a side list whose items (name and count) are drawn in full with the current font
+/// and text size. `around` is the panel's margins on both sides; never narrower than `least`,
+/// nor (if that leaves more than `least`) wider than `share` of the room there is.
+pub fn side_nav_width<'a>(
+    ui: &Ui,
+    items: impl IntoIterator<Item = (&'a str, Option<(usize, bool)>)>,
+    around: f32,
+    least: f32,
+    share: f32,
+) -> f32 {
+    let widest = items
+        .into_iter()
+        .map(|(label, count)| {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(label.to_string(), egui::FontId::proportional(14.0), Color32::WHITE);
+            galley.size().x + side_nav_count_width(ui, count)
+        })
+        .fold(0.0, f32::max);
+    // A pixel more than the text: widths are rounded on the way.
+    let wanted = widest + SIDE_NAV_TEXT_LEFT + SIDE_NAV_TEXT_RIGHT + around + 1.0;
+    wanted.min(ui.available_width() * share).max(least).ceil()
+}
+
 /// An item of a side navigation list: icon and name, a count on the right, the chosen one on
 /// an accent-tinted pill with a bar at its left edge. `compact` leaves only the centered icon
 /// (name on hover, the count as a dot). An `alert` count is drawn in the accent color.
@@ -744,15 +809,8 @@ pub fn side_nav_item(
             }
         } else {
             // The name is cut with "…" before the count (or the right edge), never past it.
-            let count_w = count.map_or(0.0, |(n, _)| {
-                let w = ui
-                    .painter()
-                    .layout_no_wrap(n.to_string(), egui::FontId::proportional(11.0), Color32::WHITE)
-                    .size()
-                    .x;
-                (w + 12.0).max(22.0) + 14.0
-            });
-            let max_w = (rect.right() - 8.0 - count_w - (rect.left() + 42.0)).max(20.0);
+            let count_w = side_nav_count_width(ui, count);
+            let max_w = (rect.width() - SIDE_NAV_TEXT_RIGHT - count_w - SIDE_NAV_TEXT_LEFT).max(20.0);
             let mut job = egui::text::LayoutJob::simple_singleline(
                 label.to_string(),
                 egui::FontId::proportional(14.0),
@@ -761,9 +819,14 @@ pub fn side_nav_item(
             job.wrap.max_width = max_w;
             job.wrap.max_rows = 1;
             job.wrap.overflow_character = Some('…');
+            // As much of the name as fits, not only its whole words.
+            job.wrap.break_anywhere = true;
             let galley = ui.painter().layout_job(job);
             ui.painter().galley(
-                Pos2::new(rect.left() + 42.0, rect.center().y - galley.size().y / 2.0),
+                Pos2::new(
+                    rect.left() + SIDE_NAV_TEXT_LEFT,
+                    rect.center().y - galley.size().y / 2.0,
+                ),
                 galley,
                 THEME.text_primary,
             );

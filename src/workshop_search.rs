@@ -18,7 +18,7 @@ pub struct WorkshopItemResult {
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// A found item with its relevance to the query; translations are told by tag or title.
-fn found_item(
+pub(crate) fn found_item(
     id: String,
     title: String,
     preview_url: Option<String>,

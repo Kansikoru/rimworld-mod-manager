@@ -371,6 +371,31 @@ fn groups() -> [(&'static str, &'static [Section]); 4] {
     ]
 }
 
+/// Where an item's name starts, and the room kept after it.
+const NAV_TEXT_LEFT: f32 = 38.0;
+const NAV_TEXT_RIGHT: f32 = 10.0;
+
+fn nav_font() -> egui::FontId {
+    egui::FontId::proportional(13.5)
+}
+
+/// Width of the left list: room for its longest name in the current font and text size, but
+/// never more than a bit under half the window.
+fn nav_width(ui: &egui::Ui) -> f32 {
+    let longest = Section::ALL
+        .iter()
+        .map(|s| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(s.title().to_string(), nav_font(), THEME.text_primary);
+            galley.size().x
+        })
+        .fold(0.0, f32::max);
+    // The frame around the items: margins 10 + 10 inside, 12 outside right, a border.
+    let wanted = longest + NAV_TEXT_LEFT + NAV_TEXT_RIGHT + 34.0;
+    wanted.min(ui.available_width() * 0.45).max(244.0).ceil()
+}
+
 /// One item of the left list: icon and name; the chosen one on an accent-tinted pill.
 fn nav_item(ui: &mut Ui, section: Section, selected: bool) -> egui::Response {
     let size = Vec2::new(ui.available_width(), 32.0);
@@ -394,13 +419,13 @@ fn nav_item(ui: &mut Ui, section: Section, selected: bool) -> egui::Response {
         let icon_rect =
             egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), Vec2::splat(16.0));
         egui::Image::new(section.icon()).tint(color).paint_at(ui, icon_rect);
-        ui.painter().text(
-            egui::pos2(rect.left() + 38.0, rect.center().y),
-            egui::Align2::LEFT_CENTER,
-            section.title(),
-            egui::FontId::proportional(13.5),
-            color,
-        );
+        // The list is made as wide as its names; a window with no room for that cuts them
+        // with "…" at the pill's edge.
+        let mut job = egui::text::LayoutJob::simple_singleline(section.title().to_string(), nav_font(), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - NAV_TEXT_LEFT - NAV_TEXT_RIGHT);
+        let galley = ui.painter().layout_job(job);
+        let at = egui::pos2(rect.left() + NAV_TEXT_LEFT, rect.center().y - galley.size().y / 2.0);
+        ui.painter().galley(at, galley, color);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -426,10 +451,11 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
     let section_id = section_id();
     let mut section: Section = ui.data(|d| d.get_temp(section_id).unwrap_or_default());
 
+    let nav_w = nav_width(ui);
     egui::Panel::left("settings_nav")
         .resizable(false)
-        .default_size(244.0)
-        .size_range(244.0..=244.0)
+        .default_size(nav_w)
+        .size_range(nav_w..=nav_w)
         .show_separator_line(false)
         .frame(
             // Raised like the cards; the outer margin leaves room for its shadow (the panel
@@ -765,7 +791,7 @@ fn paths_section(app: &mut App, ui: &mut Ui) {
         if secondary_button_icon(ui, ICON_REFRESH, t.get(TranslationKey::SettingsAutoDetect)).clicked() {
             app.reset_paths_to_auto();
         }
-        let idle = app.steam_rx.is_none();
+        let idle = !app.steam_busy();
         if button_if(
             ui,
             idle,

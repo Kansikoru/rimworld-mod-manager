@@ -5,6 +5,7 @@
 //! Steam client.
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -60,13 +61,15 @@ pub enum Section {
     #[default]
     Mods,
     Collections,
+    /// The collections downloaded with the manager: kept on this computer, not browsed.
+    Downloaded,
 }
 
 impl Section {
     fn param(self) -> &'static str {
         match self {
             Section::Mods => "readytouseitems",
-            Section::Collections => "collections",
+            Section::Collections | Section::Downloaded => "collections",
         }
     }
 }
@@ -86,7 +89,8 @@ pub struct BrowseQuery {
 }
 
 /// A Workshop item as the tab shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkshopItem {
     pub id: String,
     pub title: String,
@@ -444,7 +448,7 @@ fn steam_query(q: &BrowseQuery) -> (steam::UgcPageQuery<'_>, std::ops::RangeIncl
     };
     let matching = match q.section {
         Section::Mods => steam::UGC_MATCHING_READY_TO_USE,
-        Section::Collections => steam::UGC_MATCHING_COLLECTIONS,
+        Section::Collections | Section::Downloaded => steam::UGC_MATCHING_COLLECTIONS,
     };
     let start = (q.page.max(1) as usize - 1) * PER_PAGE;
     let first = start / steam::UGC_PER_PAGE + 1;
@@ -525,7 +529,7 @@ pub fn fetch_page(q: &BrowseQuery) -> Result<Vec<WorkshopItem>, String> {
     })?;
     let ids = match q.section {
         Section::Mods => parse_browse_ids(&html),
-        Section::Collections => parse_collection_ids(&html),
+        Section::Collections | Section::Downloaded => parse_collection_ids(&html),
     };
     // The catalog's first page is never empty: this is some other page (an age check, say).
     if ids.is_empty() && q.text.trim().is_empty() && q.page <= 1 {
@@ -552,6 +556,34 @@ fn fetch_children(ids: &[String]) -> Result<std::collections::HashMap<String, Ve
     let pairs = steam_web::form_pairs(&form);
     let json = with_retries(|| attempt(steam_web::agent().post(steam_web::COLLECTION_URL).send_form(&pairs)))?;
     parse_collections(&json)
+}
+
+// ----- Collections downloaded with the manager -----
+
+/// How many are remembered, the newest first.
+const DOWNLOADED_MAX: usize = 100;
+
+pub fn downloaded_path() -> std::path::PathBuf {
+    crate::game_install::manager_data_dir().join("downloaded_collections.json")
+}
+
+pub fn load_downloaded(path: &Path) -> Vec<WorkshopItem> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_downloaded(path: &Path, list: &[WorkshopItem]) -> Result<(), String> {
+    let json = serde_json::to_string(list).map_err(|e| e.to_string())?;
+    crate::fs_util::write_atomic(path, json).map_err(|e| e.to_string())
+}
+
+/// Puts the collection first in the list, in place of what was known about it before.
+pub fn remember_downloaded(list: &mut Vec<WorkshopItem>, item: &WorkshopItem) {
+    list.retain(|i| i.id != item.id);
+    list.insert(0, item.clone());
+    list.truncate(DOWNLOADED_MAX);
 }
 
 /// Given items by their IDs (a mod opened from another tab).
@@ -641,6 +673,32 @@ pub fn short_count(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloaded_collections_are_kept_newest_first() {
+        let item = |id: &str, children: usize| WorkshopItem {
+            id: id.into(),
+            is_collection: true,
+            children: (0..children).map(|i| i.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut list = Vec::new();
+        remember_downloaded(&mut list, &item("a", 1));
+        remember_downloaded(&mut list, &item("b", 2));
+        // Again, with a mod more: one entry, the new one, first.
+        remember_downloaded(&mut list, &item("a", 3));
+        assert_eq!(list, [item("a", 3), item("b", 2)]);
+        for i in 0..DOWNLOADED_MAX {
+            remember_downloaded(&mut list, &item(&format!("c{i}"), 0));
+        }
+        assert_eq!(list.len(), DOWNLOADED_MAX);
+
+        let path = std::env::temp_dir().join(format!("rwmm_downloaded_{}.json", std::process::id()));
+        save_downloaded(&path, &list).unwrap();
+        assert_eq!(load_downloaded(&path), list);
+        let _ = std::fs::remove_file(&path);
+        assert!(load_downloaded(&path).is_empty());
+    }
 
     #[test]
     fn urls_for_catalog_and_search() {

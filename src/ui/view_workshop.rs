@@ -39,6 +39,11 @@ enum WsAction {
     Select(Option<String>),
     Download(String),
     DownloadMany(Vec<String>),
+    /// A collection and what is missing of it.
+    DownloadCollection(String, Vec<String>),
+    RememberCollection(String),
+    ForgetCollection(String),
+    DeleteCollection(String),
     DownloadWorkshopDb,
     Console,
 }
@@ -154,7 +159,7 @@ pub fn render_workshop_view(app: &mut App, ui: &mut Ui) {
                         None => {
                             let hint = match app.workshop.query.section {
                                 Section::Mods => TranslationKey::WsPickHint,
-                                Section::Collections => TranslationKey::WsPickCollectionHint,
+                                Section::Collections | Section::Downloaded => TranslationKey::WsPickCollectionHint,
                             };
                             card_container(ui, |ui| {
                                 ui.set_width(ui.available_width());
@@ -200,6 +205,12 @@ fn apply(app: &mut App, actions: Vec<WsAction>) {
             WsAction::Select(id) => app.workshop.selected = id,
             WsAction::Download(id) => app.download_workshop_item(&id),
             WsAction::DownloadMany(ids) => app.download_workshop_items(ids),
+            WsAction::DownloadCollection(id, missing) => app.download_collection(&id, missing),
+            WsAction::RememberCollection(id) => app.remember_collection(&id),
+            WsAction::ForgetCollection(id) => app.forget_downloaded_collection(&id),
+            WsAction::DeleteCollection(id) => {
+                app.request_pack_delete(crate::app::pack_delete::Pack::Collection(id));
+            }
             WsAction::DownloadWorkshopDb => app.download_workshop_index(),
             WsAction::Console => app.open_steamcmd_console(),
         }
@@ -213,23 +224,35 @@ fn render_toolbar(app: &mut App, ui: &mut Ui, actions: &mut Vec<WsAction>) {
         // Mods / Collections: the picked one is filled.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (section, key) in [
-                (Section::Mods, TranslationKey::WsSectionMods),
-                (Section::Collections, TranslationKey::WsSectionCollections),
+            let downloaded = crate::i18n::tr!("Скачанные", "Downloaded", "已下载");
+            for (section, name) in [
+                (Section::Mods, t.get(TranslationKey::WsSectionMods)),
+                (Section::Collections, t.get(TranslationKey::WsSectionCollections)),
+                (Section::Downloaded, downloaded),
             ] {
                 let style = if app.workshop.query.section == section {
                     ButtonStyle::Primary
                 } else {
                     ButtonStyle::Secondary
                 };
-                if styled_button(ui, None, t.get(key), style).clicked() {
+                let button = styled_button(ui, None, name, style);
+                let button = if section == Section::Downloaded {
+                    button.on_hover_text(crate::i18n::tr!(
+                        "Коллекции, которые вы скачивали через менеджер",
+                        "The collections you downloaded with the manager",
+                        "您通过管理器下载的合集"
+                    ))
+                } else {
+                    button
+                };
+                if button.clicked() {
                     actions.push(WsAction::Section(section));
                 }
             }
         });
         let placeholder = match app.workshop.query.section {
             Section::Mods => TranslationKey::WsSearch,
-            Section::Collections => TranslationKey::WsSearchCollections,
+            Section::Collections | Section::Downloaded => TranslationKey::WsSearchCollections,
         };
         let field_w = ui.available_width().clamp(180.0, 340.0);
         if search_input_width(ui, &mut app.workshop.search, t.get(placeholder), field_w) {
@@ -239,10 +262,26 @@ fn render_toolbar(app: &mut App, ui: &mut Ui, actions: &mut Vec<WsAction>) {
             actions.push(WsAction::Search);
         }
         // A search is sorted by relevance: the sort applies to the catalog.
-        ui.add_enabled_ui(app.workshop.query.text.is_empty(), |ui| {
+        let browsing = app.workshop.query.section != Section::Downloaded;
+        // As wide as its longest name; on the next line when that doesn't fit on this one (a
+        // row doesn't wrap a combo box by itself).
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let name_w = |sort| {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(sort_label(t, sort).to_string(), font.clone(), THEME.text_primary);
+            galley.size().x
+        };
+        let sort_w = BrowseSort::ALL.into_iter().map(name_w).fold(0.0, f32::max) + 40.0;
+        let sort_w = sort_w.max(200.0);
+        if ui.available_size_before_wrap().x < sort_w + 8.0 {
+            ui.end_row();
+        }
+        ui.add_enabled_ui(browsing && app.workshop.query.text.is_empty(), |ui| {
             egui::ComboBox::from_id_salt("ws_sort")
                 .selected_text(sort_label(t, app.workshop.query.sort))
-                .width(200.0)
+                .width(sort_w)
+                .wrap_mode(egui::TextWrapMode::Extend)
                 .show_ui(ui, |ui| {
                     for sort in BrowseSort::ALL {
                         if ui
@@ -339,14 +378,14 @@ fn on_disk(app: &App, installed: &HashSet<String>, id: &str) -> bool {
             .is_some_and(|pkg| app.find_mod(pkg).is_some())
 }
 
-/// A collection's items on disk and the ones neither on disk nor sent for download.
+/// A collection's items on disk and the ones neither on disk nor being downloaded now.
 fn collection_state(app: &App, installed: &HashSet<String>, item: &WorkshopItem) -> (usize, Vec<String>) {
     let mut have = 0;
     let mut missing = Vec::new();
     for id in &item.children {
         if on_disk(app, installed, id) {
             have += 1;
-        } else if !app.workshop.requested.contains(id) {
+        } else if !(app.steam_busy() && app.workshop.requested.contains(id)) {
             missing.push(id.clone());
         }
     }
@@ -417,7 +456,16 @@ fn render_grid(
     }
     if app.workshop.items.is_empty() {
         if !app.workshop_loading() {
-            ui.label(egui::RichText::new(t.get(TranslationKey::WsEmpty)).color(THEME.text_muted));
+            let text = if app.workshop.query.section == Section::Downloaded && app.workshop.query.text.is_empty() {
+                crate::i18n::tr!(
+                    "Здесь появятся коллекции, которые вы скачаете: их можно докачать, сохранить как сборку или открыть снова.",
+                    "The collections you download appear here: to download the rest, save as a modpack or open again.",
+                    "您下载的合集会显示在这里：可以继续下载、保存为模组列表或再次打开。"
+                )
+            } else {
+                t.get(TranslationKey::WsEmpty)
+            };
+            ui.add(egui::Label::new(egui::RichText::new(text).color(THEME.text_muted)).wrap());
         }
         return;
     }
@@ -426,7 +474,7 @@ fn render_grid(
     egui::ScrollArea::vertical()
         .id_salt((
             "ws_grid",
-            app.workshop.query.section == Section::Mods,
+            app.workshop.query.section as u8,
             app.workshop.query.page,
             &app.workshop.query.text,
         ))
@@ -455,6 +503,9 @@ fn render_grid(
             }
         });
 
+    if app.workshop.query.section == Section::Downloaded {
+        return;
+    }
     // Pages: Steam doesn't say how many there are, a full page means there's a next one.
     ui.add_space(6.0);
     ui.horizontal(|ui| {
@@ -855,7 +906,7 @@ fn render_collection_details(
                     .on_hover_text(format!("{}\n{via}", t.get(TranslationKey::WsCollectionMissingHint)))
                     .clicked()
                 {
-                    actions.push(WsAction::DownloadMany(missing.clone()));
+                    actions.push(WsAction::DownloadCollection(item.id.clone(), missing.clone()));
                 }
             } else if total > 0 && have_count >= total {
                 tag(ui, t.get(TranslationKey::WsInstalled), THEME.accent_emerald);
@@ -874,6 +925,48 @@ fn render_collection_details(
             }
             if secondary_button(ui, t.get(TranslationKey::NameSearchOpenSteam)).clicked() {
                 open_external(crate::steam::workshop_url(&item.id));
+            }
+            if app.workshop.query.section != Section::Downloaded {
+                if app.collection_remembered(&item.id) {
+                    tag(
+                        ui,
+                        crate::i18n::tr!("в скачанных", "in Downloaded", "在「已下载」中"),
+                        THEME.accent_cyan,
+                    );
+                } else {
+                    let text = crate::i18n::tr!("Добавить в скачанные", "Add to Downloaded", "添加到「已下载」");
+                    let hint = crate::i18n::tr!(
+                        "Коллекция появится в «Скачанных». Ничего не скачивается.",
+                        "The collection appears in \"Downloaded\". Nothing is downloaded.",
+                        "合集会出现在「已下载」中。不会下载任何内容。"
+                    );
+                    if secondary_button(ui, text).on_hover_text(hint).clicked() {
+                        actions.push(WsAction::RememberCollection(item.id.clone()));
+                    }
+                }
+            }
+            if app.workshop.query.section == Section::Downloaded {
+                let text = crate::i18n::tr!("Убрать из списка", "Remove from the list", "从列表中移除");
+                let hint = crate::i18n::tr!(
+                    "Убрать коллекцию из «Скачанных». Моды останутся.",
+                    "Takes the collection out of \"Downloaded\". Its mods stay.",
+                    "将合集从「已下载」中移除。模组会保留。"
+                );
+                if secondary_button(ui, text).on_hover_text(hint).clicked() {
+                    actions.push(WsAction::ForgetCollection(item.id.clone()));
+                }
+                let text = crate::i18n::tr!("Удалить вместе с модами…", "Delete with its mods…", "连同模组一起删除…");
+                let hint = crate::i18n::tr!(
+                    "Моды, которые есть в других сборках и коллекциях, останутся",
+                    "Mods that are in other modpacks and collections stay",
+                    "其他模组列表和合集中也有的模组会保留"
+                );
+                if button_if(ui, app.delete_rx.is_none(), None, text, ButtonStyle::Danger)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    actions.push(WsAction::DeleteCollection(item.id.clone()));
+                }
             }
             if app.steam_busy() || app.collection_busy() {
                 ui.spinner();

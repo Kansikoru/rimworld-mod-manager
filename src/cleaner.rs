@@ -1,6 +1,6 @@
 use crate::i18n::tr;
 use crate::models::{is_protected_package_id, ModInfo};
-use crate::steam::{unsubscribe_workshop_items_batch_native, SteamPaths};
+use crate::steam::{unsubscribe_workshop_items, SteamPaths, Unsubscribed};
 
 /// Moves a mod folder to the Windows Recycle Bin so the user can restore it.
 /// Never falls back to permanent deletion.
@@ -44,10 +44,12 @@ fn is_protected(m: &ModInfo) -> bool {
 }
 
 /// Unsubscribes Workshop items in one Steam API session. A Workshop mod is only deleted
-/// after this succeeds: otherwise Steam would simply download it again.
-fn unsubscribe(item_ids: &[&str], steam_paths: &SteamPaths) -> Result<usize, String> {
+/// after this succeeds: otherwise Steam would simply download it again. Steam removes the
+/// files itself once the returned hold is dropped: whoever moves them to the Recycle Bin
+/// does that first.
+fn unsubscribe(item_ids: &[&str], steam_paths: &SteamPaths) -> Result<Unsubscribed, String> {
     if item_ids.is_empty() {
-        return Ok(0);
+        return Ok(Unsubscribed::default());
     }
     let dll = steam_paths.steam_dll_path.as_ref().ok_or_else(|| {
         tr!(
@@ -57,7 +59,7 @@ fn unsubscribe(item_ids: &[&str], steam_paths: &SteamPaths) -> Result<usize, Str
             crate::platform::STEAM_API_LIB
         )
     })?;
-    unsubscribe_workshop_items_batch_native(dll, item_ids)
+    unsubscribe_workshop_items(dll, item_ids)
 }
 
 fn not_deleted_because(err: &str) -> String {
@@ -112,13 +114,13 @@ pub fn delete_mods(mods_to_delete: &[&ModInfo], steam_paths: &SteamPaths) -> Cle
 pub fn trash_mods(mods: &[&ModInfo]) -> CleanResult {
     let mut result = CleanResult::default();
     let allowed = without_protected(mods, &mut result);
-    trash_each(allowed, true, &mut result);
+    trash_each(allowed, |_| true, &mut result);
     result
 }
 
 /// Unsubscribes from the Workshop mods in one Steam session; Steam removes their files
-/// itself. Mods without a Workshop subscription are left alone.
-pub fn unsubscribe_mods(mods: &[&ModInfo], steam_paths: &SteamPaths) -> Result<usize, String> {
+/// itself once the result's hold is dropped. Mods without a Workshop subscription are left alone.
+pub fn unsubscribe_mods(mods: &[&ModInfo], steam_paths: &SteamPaths) -> Result<Unsubscribed, String> {
     let ids: Vec<&str> = mods
         .iter()
         .filter(|m| !is_protected(m))
@@ -149,23 +151,33 @@ fn without_protected<'a>(mods: &[&'a ModInfo], result: &mut CleanResult) -> Vec<
 /// A Workshop mod stays when the unsubscribe failed.
 fn delete_allowed(allowed: Vec<&ModInfo>, steam_paths: &SteamPaths, result: &mut CleanResult) {
     let steam_ids: Vec<&str> = allowed.iter().filter_map(|m| m.steam_item_id.as_deref()).collect();
-    let workshop_ok = match unsubscribe(&steam_ids, steam_paths) {
-        Ok(n) => {
-            result.unsubscribed_count = n;
-            true
-        }
-        Err(e) => {
-            result.errors.push(not_deleted_because(&e));
-            false
-        }
-    };
-    trash_each(allowed, workshop_ok, result);
+    let unsubscribed = unsubscribe(&steam_ids, steam_paths).unwrap_or_else(|e| {
+        result.errors.push(not_deleted_because(&e));
+        Unsubscribed::default()
+    });
+    result.unsubscribed_count = unsubscribed.done.len();
+    if !unsubscribed.left.is_empty() {
+        result.errors.push(not_deleted_because(&unanswered()));
+    }
+    trash_each(allowed, |m| unsubscribed_from(m, &unsubscribed), result);
 }
 
-/// Moves each folder to the Recycle Bin; Workshop mods only when `workshop_ok`.
-fn trash_each(allowed: Vec<&ModInfo>, workshop_ok: bool, result: &mut CleanResult) {
+/// The mod has no Workshop subscription, or Steam has taken the unsubscribe.
+fn unsubscribed_from(m: &ModInfo, unsubscribed: &Unsubscribed) -> bool {
+    let Some(id) = m.steam_item_id.as_deref() else {
+        return true;
+    };
+    id.trim().parse().is_ok_and(|id| unsubscribed.done.contains(&id))
+}
+
+fn unanswered() -> String {
+    tr!("Steam не ответил", "Steam did not answer", "Steam 没有响应").to_string()
+}
+
+/// Moves each folder to the Recycle Bin; only those `may_delete` allows.
+fn trash_each(allowed: Vec<&ModInfo>, may_delete: impl Fn(&ModInfo) -> bool, result: &mut CleanResult) {
     for m in allowed {
-        if m.steam_item_id.is_some() && !workshop_ok {
+        if !may_delete(m) {
             result.failed_count += 1;
             continue;
         }
@@ -193,8 +205,10 @@ pub fn unsubscribe_and_delete_single(m: &ModInfo, steam_paths: &SteamPaths) -> R
         ));
     }
 
-    if let Some(ref item_id) = m.steam_item_id {
-        unsubscribe(&[item_id.as_str()], steam_paths).map_err(|e| not_deleted_because(&e))?;
+    let item_id: Vec<&str> = m.steam_item_id.as_deref().into_iter().collect();
+    let unsubscribed = unsubscribe(&item_id, steam_paths).map_err(|e| not_deleted_because(&e))?;
+    if !unsubscribed_from(m, &unsubscribed) {
+        return Err(not_deleted_because(&unanswered()));
     }
 
     if m.dir_path.is_dir() {

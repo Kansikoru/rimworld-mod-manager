@@ -21,6 +21,7 @@ enum SetAction {
     SaveHere(String),
     Duplicate(String),
     Dialog(ModListDialog),
+    DeleteWithMods(String),
     OpenFolder,
     SubscribeMissing(String),
     /// D1: the set's missing mods with no link (or just this one) -> "find by name" window.
@@ -172,6 +173,7 @@ fn apply_actions(app: &mut App, actions: Vec<SetAction>) {
             SetAction::SaveHere(name) => app.overwrite_modlist(&name),
             SetAction::Duplicate(name) => app.duplicate_modlist(&name),
             SetAction::Dialog(dialog) => app.modpacks.dialog = Some(dialog),
+            SetAction::DeleteWithMods(name) => app.request_pack_delete(crate::app::pack_delete::Pack::Modpack(name)),
             SetAction::SubscribeMissing(name) => app.subscribe_modlist_missing(&name),
             SetAction::FindByName(name, only) => {
                 let wanted = app
@@ -802,6 +804,29 @@ fn render_details(app: &App, ui: &mut Ui, actions: &mut Vec<SetAction>, with_mod
                     .clicked()
                 {
                     actions.push(SetAction::Dialog(ModListDialog::Delete { name: name.clone() }));
+                    ui.close();
+                }
+                let with_mods =
+                    crate::i18n::tr!("Удалить вместе с модами…", "Delete with its mods…", "连同模组一起删除…");
+                if ui
+                    .add_sized(
+                        [ui.available_width(), 26.0],
+                        egui::Button::image_and_text(
+                            egui::Image::new(ICON_TRASH)
+                                .tint(THEME.accent_rose)
+                                .fit_to_exact_size(Vec2::splat(14.0)),
+                            egui::RichText::new(with_mods).color(THEME.accent_rose),
+                        )
+                        .frame(false),
+                    )
+                    .on_hover_text(crate::i18n::tr!(
+                        "Моды, которые есть в других сборках, останутся",
+                        "Mods that are in other modpacks stay",
+                        "其他模组列表中也有的模组会保留"
+                    ))
+                    .clicked()
+                {
+                    actions.push(SetAction::DeleteWithMods(name.clone()));
                     ui.close();
                 }
             });

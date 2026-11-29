@@ -358,7 +358,7 @@ impl App {
     /// F6: subscribes to every missing mod of the set that has a Workshop ID, in one
     /// Steam session in the background. Steam downloads them; then the user rescans.
     pub fn subscribe_modlist_missing(&mut self, name: &str) {
-        if self.steam_rx.is_some() {
+        if self.steam_busy() {
             return;
         }
         let Some(list) = self.modpacks.lists.iter().find(|l| l.name == name) else {
@@ -735,10 +735,21 @@ impl App {
             Ok(()) => {
                 self.refresh_modlists();
                 self.modpacks.selected = Some(name.clone());
-                self.status_message = fmt(
+                let mut msg = fmt(
                     t.get(TranslationKey::SetsImported),
                     &[&name, &entries.len().to_string()],
                 );
+                // A modpack is a list: saving it downloads nothing.
+                let missing = entries.iter().filter(|e| self.find_mod(&e.id).is_none()).count();
+                if missing > 0 {
+                    msg.push_str(&tr!(
+                        " (из них не скачано: {} — «Скачать недостающие» на вкладке «Сборки»)",
+                        " ({} of them not downloaded — \"Download missing\" on the Modpacks tab)",
+                        "（其中 {} 个未下载 — 在「模组列表」标签页点击「下载缺失项」）",
+                        missing
+                    ));
+                }
+                self.status_message = msg;
             }
             Err(e) => self.status_message = fmt(t.get(TranslationKey::SetsWriteError), &[&e.to_string()]),
         }
