@@ -2,7 +2,7 @@
 
 **English** | [Русский](README.ru.md)
 
-A mod and load order manager for RimWorld 1.6 (Unity) and 1.7 (Waylith). Written in Rust with an egui interface. Runs on Windows and Linux; a macOS version is in the works (experimental). The interface is available in English, Russian and Chinese — [help with translations](#help-with-translations) is welcome.
+A mod and load order manager for RimWorld 1.6 (Unity) and 1.7 (Waylith). Written in Rust with an egui interface. Runs on Windows, Linux and macOS (the macOS version is experimental). The interface is available in English, Russian and Chinese — [help with translations](#help-with-translations) is welcome.
 
 ![Main window](docs/screenshot.png)
 
