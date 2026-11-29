@@ -1,0 +1,71 @@
+name: macOS release
+
+# Builds the macOS version of a release tag and adds it to that GitHub release:
+# RimWorldModManager.app (one universal program for Apple Silicon and Intel, signed ad hoc)
+# in a .zip, with its SHA-256 (packaging/macos/package.sh). Nexus gets nothing from here.
+#
+# release.yml calls this after the Windows release is made. It can also be run by hand
+# (Actions > macOS release > Run workflow) for a tag whose macOS files are missing.
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Version tag with a GitHub release already made, e.g. v2.2.3"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.tag }}
+
+      # macos-latest is Apple Silicon; the Intel build is made next to it.
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Version
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
+        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      # The macOS code paths differ from the others: checked on their own before publishing.
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test
+
+      - name: Build (Apple Silicon and Intel)
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Pack
+        run: >-
+          sh packaging/macos/package.sh "${{ steps.version.outputs.version }}" dist
+          target/aarch64-apple-darwin/release/rimworld-mod-manager
+          target/x86_64-apple-darwin/release/rimworld-mod-manager
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          files: |
+            dist/RimWorldModManager-${{ steps.version.outputs.version }}-macos.zip
+            dist/RimWorldModManager-${{ steps.version.outputs.version }}-macos.sha256
+          fail_on_unmatched_files: true

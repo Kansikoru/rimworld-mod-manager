@@ -2,7 +2,7 @@
 
 **English** | [Русский](README.ru.md)
 
-A mod and load order manager for RimWorld 1.6 (Unity) and 1.7 (Waylith). Written in Rust with an egui interface. Runs on Windows and Linux. The interface is available in English, Russian and Chinese — [help with translations](#help-with-translations) is welcome.
+A mod and load order manager for RimWorld 1.6 (Unity) and 1.7 (Waylith). Written in Rust with an egui interface. Runs on Windows and Linux; a macOS version is in the works (experimental). The interface is available in English, Russian and Chinese — [help with translations](#help-with-translations) is welcome.
 
 ![Main window](docs/screenshot.png)
 
@@ -14,6 +14,10 @@ The ready-to-run program is in the **[Releases](https://github.com/Kansikoru/rim
 - **Linux** (from version 2.2.2): download `rimworld-mod-manager-<version>-x86_64.AppImage`, make it executable (`chmod +x`, or "Allow executing" in the file's properties) and run it. There is also `rimworld-mod-manager-<version>-linux-x86_64.tar.gz` with the program, its icon and a `.desktop` file. Supports the native Linux RimWorld and the Windows one under Proton; Steam from the package manager, Flatpak or Snap is found.
 
 > **The Linux version is new.** So far it has only been tested on Windows through WSL (CachyOS), not yet on a real Linux machine or a Steam Deck. If something doesn't work, please [report it](https://github.com/Kansikoru/rimworld-mod-manager/issues/new?template=bug_report.yml). SteamCMD on Linux needs the 32-bit libraries — the program says which package to install.
+
+- **macOS** (experimental, from the next release on): `RimWorldModManager-<version>-macos.zip` with `RimWorldModManager.app` — one program for Apple Silicon and Intel Macs.
+
+> **The macOS version is experimental.** It is built and tested only in GitHub Actions; nobody has run it on a real Mac yet. It isn't signed with an Apple Developer certificate, so macOS blocks its first start. On macOS 15 (Sequoia) and newer "right-click → Open" no longer helps: try to open the app, close the warning, then open **System Settings → Privacy & Security** and press **Open Anyway**. Or in Terminal: `xattr -cr /path/to/RimWorldModManager.app`. On Apple Silicon, SteamCMD needs Rosetta 2 (`softwareupdate --install-rosetta`); the program says so when it's missing.
 
 ## Features
 
@@ -34,7 +38,7 @@ The ready-to-run program is in the **[Releases](https://github.com/Kansikoru/rim
 - **New versions.** Once a day the program checks GitHub for a new release and shows a badge next to the version. It never downloads anything by itself; the check can be turned off in Settings.
 - **Your own layout.** Tabs are in a side bar of icons (names on hover, or next to the icons if you turn them on). Any tab but Settings can be hidden; a first start shows only Mods and Workshop. Ctrl+K (or the magnifier) searches the whole app: tabs, settings, modpacks, saves and actions. Four themes and six accent colours; the window's title bar follows the theme. The window shrinks down to 640×480: buttons turn into icons and columns stack.
 
-Settings, cache and backups are kept in `%LOCALAPPDATA%\RimWorldModManager` on Windows and in `~/.local/share/RimWorldModManager` on Linux.
+Settings, cache and backups are kept in `%LOCALAPPDATA%\RimWorldModManager` on Windows, in `~/.local/share/RimWorldModManager` on Linux and in `~/Library/Application Support/RimWorldModManager` on macOS.
 
 ## Found a bug?
 
@@ -67,7 +71,7 @@ Requires [Rust](https://rustup.rs/) 1.95 or newer.
 cargo build --release
 ```
 
-The program: `target/release/rimworld-mod-manager.exe` on Windows, `target/release/rimworld-mod-manager` on Linux.
+The program: `target/release/rimworld-mod-manager.exe` on Windows, `target/release/rimworld-mod-manager` on Linux and macOS.
 
 On Linux the build needs a C compiler and the window libraries, e.g. on Debian or Ubuntu:
 

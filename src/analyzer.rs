@@ -254,10 +254,20 @@ pub fn summary_for(report: &LogReport, lang: Language) -> String {
 /// Finds Player.log files, newest first.
 /// RimWorld 1.7+ writes them to `<user data>\Logs\`, 1.6 and older to `<user data>\`.
 pub fn detect_rimworld_log_paths() -> Vec<(String, PathBuf)> {
-    let Some(base) = crate::game_install::user_data_dir() else {
-        return Vec::new();
+    // The data folder, and where else this system's game writes its log (macOS 1.6:
+    // ~/Library/Logs/...). Newest first across all of them.
+    let mut found: Vec<(String, PathBuf)> = crate::game_install::user_data_dir()
+        .into_iter()
+        .chain(crate::platform::extra_log_dirs())
+        .flat_map(|base| log_paths_in(&base))
+        .collect();
+    let modified = |p: &Path| {
+        fs::metadata(p)
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
     };
-    log_paths_in(&base)
+    found.sort_by_key(|(_, p)| std::cmp::Reverse(modified(p)));
+    found
 }
 
 fn log_paths_in(base: &Path) -> Vec<(String, PathBuf)> {

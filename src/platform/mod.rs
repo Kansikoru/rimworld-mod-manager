@@ -19,7 +19,13 @@
 //!   (empty when it is that folder itself);
 //! - `steamcmd_missing_requirement()`: what the system lacks to run SteamCMD, if anything;
 //! - `CASE_INSENSITIVE_PATHS`: whether `C:\Mods` and `c:\mods` are the same folder;
-//! - `reap_when_done(child)`: what to do with a started program the app doesn't wait for.
+//! - `reap_when_done(child)`: what to do with a started program the app doesn't wait for;
+//! - `game_dir_from_choice(path)`: the game folder for a folder the user picked (on macOS
+//!   the bundle `RimWorldMac.app` may be picked instead of its folder);
+//! - `game_content_dirs(game_dir)`: where the game's `Data`, `Mods` and `Version.txt` may be
+//!   (inside the bundle too on macOS), most likely first;
+//! - `bundled_game_executable(game_dir)`: the game's program inside its bundle (macOS);
+//! - `extra_log_dirs()`: folders besides the data folder where the game writes `Player.log`.
 
 #[cfg(windows)]
 mod windows;
@@ -31,8 +37,13 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 
-#[cfg(not(any(windows, target_os = "linux")))]
-compile_error!("This port builds for Windows and Linux; macOS is done in its own port (3.3-macos).");
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+compile_error!("Builds for Windows, Linux and macOS only.");
 
 use std::path::PathBuf;
 

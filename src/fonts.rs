@@ -77,15 +77,27 @@ pub fn setup_custom_fonts(ctx: &egui::Context, prefs: &UiPrefs) {
                 "wqy-microhei.ttc",
                 "wqy-zenhei.ttc",
                 "DroidSansFallbackFull.ttf",
+                "PingFang.ttc",
+                "Hiragino Sans GB.ttc",
             ][..],
         ),
         (
             "CJK_Japanese",
-            &["meiryo.ttc", "NotoSansCJK-Regular.ttc", "NotoSansCJKjp-Regular.otf"][..],
+            &[
+                "meiryo.ttc",
+                "NotoSansCJK-Regular.ttc",
+                "NotoSansCJKjp-Regular.otf",
+                "ヒラギノ角ゴシック W3.ttc",
+            ][..],
         ),
         (
             "CJK_Korean",
-            &["malgun.ttf", "NotoSansCJK-Regular.ttc", "NotoSansCJKkr-Regular.otf"][..],
+            &[
+                "malgun.ttf",
+                "NotoSansCJK-Regular.ttc",
+                "NotoSansCJKkr-Regular.otf",
+                "AppleSDGothicNeo.ttc",
+            ][..],
         ),
     ] {
         let mut found = None;

@@ -32,7 +32,9 @@ zip = { version = "2.2", default-features = false, features = ["deflate"] }
 # Linux: the window through X11 and Wayland both (eframe's default features are off above).
 [target.'cfg(target_os = "linux")'.dependencies]
 eframe = { version = "0.37", default-features = false, features = ["x11", "wayland"] }
-# Valve's SteamCMD for Linux comes as a .tar.gz.
+
+# Valve's SteamCMD for Linux and macOS comes as a .tar.gz.
+[target.'cfg(unix)'.dependencies]
 tar = "0.4"
 
 [target.'cfg(windows)'.dependencies]

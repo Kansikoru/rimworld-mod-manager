@@ -175,3 +175,10 @@ jobs:
     uses: ./.github/workflows/linux-release.yml
     with:
       tag: ${{ github.ref_name }}
+
+  # The macOS build (.app in a .zip), added the same way; see macos-release.yml.
+  macos:
+    needs: release
+    uses: ./.github/workflows/macos-release.yml
+    with:
+      tag: ${{ github.ref_name }}

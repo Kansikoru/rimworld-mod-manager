@@ -15,6 +15,26 @@ pub fn reap_when_done(child: std::process::Child) {
     drop(child);
 }
 
+/// The folder picked is the game folder.
+pub fn game_dir_from_choice(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// `Data`, `Mods` and `Version.txt` are in the game folder itself.
+pub fn game_content_dirs(game_dir: &Path) -> Vec<PathBuf> {
+    vec![game_dir.to_path_buf()]
+}
+
+/// The game's program is right in its folder (see `UNITY_EXE`, `WAYLITH_EXE`).
+pub fn bundled_game_executable(_game_dir: &Path) -> Option<PathBuf> {
+    None
+}
+
+/// `Player.log` is in the data folder only.
+pub fn extra_log_dirs() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 pub const STEAMCMD_INSTALLER_URL: &str = "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip";
 pub const STEAMCMD_EXE: &str = "steamcmd.exe";
 /// SteamCMD keeps `steamapps` right in its folder.

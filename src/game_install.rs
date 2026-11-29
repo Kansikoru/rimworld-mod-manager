@@ -49,6 +49,18 @@ pub fn detect_engine(game_dir: &Path) -> GameEngine {
     }
 }
 
+/// The engine by the game version: Waylith from 1.7 on, Unity before; `Unknown` without one.
+pub fn engine_of_version(version: Option<&str>) -> GameEngine {
+    let Some(mm) = version.and_then(major_minor) else {
+        return GameEngine::Unknown;
+    };
+    let mut parts = mm.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    match (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) {
+        (major, minor) if (major, minor) >= (1, 7) => GameEngine::Waylith,
+        _ => GameEngine::Unity,
+    }
+}
+
 /// Reads `Version.txt`, e.g. "1.7.4985 rev1269".
 pub fn read_game_version(game_dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(game_dir.join("Version.txt")).ok()?;
@@ -366,6 +378,14 @@ mod tests {
         assert_eq!(stats.responsive, Some(true));
         // The test process has no window.
         assert_eq!(process_stats(std::process::id()).unwrap().responsive, None);
+    }
+
+    #[test]
+    fn engine_from_the_version() {
+        assert_eq!(engine_of_version(Some("1.7.5021 rev1365")), GameEngine::Waylith);
+        assert_eq!(engine_of_version(Some("1.6.4633 rev1261")), GameEngine::Unity);
+        assert_eq!(engine_of_version(Some("1.10.1 rev1")), GameEngine::Waylith);
+        assert_eq!(engine_of_version(None), GameEngine::Unknown);
     }
 
     #[test]

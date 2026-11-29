@@ -25,14 +25,22 @@ pub struct SteamPaths {
 impl SteamPaths {
     /// Recomputes everything that depends on the game folder (Mods, Data, exe, Steam DLL, engine).
     pub fn set_game_dir(&mut self, game: PathBuf) {
-        let local_mods = game.join("Mods");
-        self.local_mods_path = local_mods.is_dir().then_some(local_mods);
-        let game_data = game.join("Data");
-        self.game_data_path = game_data.is_dir().then_some(game_data);
+        // On macOS the bundle may be picked instead of its folder, and Data, Mods and
+        // Version.txt may be inside it: each is taken from the first place that has it.
+        let game = crate::platform::game_dir_from_choice(game);
+        let content = crate::platform::game_content_dirs(&game);
+        let first_dir = |name: &str| content.iter().map(|d| d.join(name)).find(|p| p.is_dir());
+        self.local_mods_path = first_dir("Mods");
+        self.game_data_path = first_dir("Data");
 
-        self.engine = game_install::detect_engine(&game);
-        self.game_version = game_install::read_game_version(&game);
-        self.exe_path = game_install::game_exe_path(&game, self.engine);
+        self.game_version = content.iter().find_map(|d| game_install::read_game_version(d));
+        self.engine = match game_install::detect_engine(&game) {
+            // No engine files at the top (macOS bundle): the version tells it.
+            GameEngine::Unknown => game_install::engine_of_version(self.game_version.as_deref()),
+            engine => engine,
+        };
+        self.exe_path =
+            game_install::game_exe_path(&game, self.engine).or_else(|| crate::platform::bundled_game_executable(&game));
         self.steam_dll_path = game_install::game_steam_dll_path(&game).or_else(fallback_steam_dll);
         self.game_path = Some(game);
     }
