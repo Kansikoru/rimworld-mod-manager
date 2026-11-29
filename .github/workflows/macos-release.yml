@@ -5,19 +5,31 @@ name: macOS release
 # in a .zip, with its SHA-256 (packaging/macos/package.sh). Nexus gets nothing from here.
 #
 # release.yml calls this after the Windows release is made. It can also be run by hand
-# (Actions > macOS release > Run workflow) for a tag whose macOS files are missing.
+# (Actions > macOS release > Run workflow) for a tag whose macOS files are missing. By hand,
+# "ref" can name newer code to build (a release made before macOS was supported): the app
+# still carries the tag's version, and the release notes get a line saying which commit the
+# macOS file was built from.
 on:
   workflow_call:
     inputs:
       tag:
         required: true
         type: string
+      ref:
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag with a GitHub release already made, e.g. v2.2.3"
+        description: "Version tag with a GitHub release already made, e.g. v2.2.2"
         required: true
         type: string
+      ref:
+        description: "Code to build, if not the tag's own (e.g. main)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -28,7 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.ref || inputs.tag }}
 
       # macos-latest is Apple Silicon; the Intel build is made next to it.
       - uses: dtolnay/rust-toolchain@stable
@@ -69,3 +81,20 @@ jobs:
             dist/RimWorldModManager-${{ steps.version.outputs.version }}-macos.zip
             dist/RimWorldModManager-${{ steps.version.outputs.version }}-macos.sha256
           fail_on_unmatched_files: true
+
+      # Built from other code than the tag's: said in the release notes, which keep the rest.
+      - name: Note the commit in the release notes
+        if: ${{ inputs.ref != '' }}
+        id: note
+        run: |
+          sha=$(git rev-parse --short HEAD)
+          echo "text=**macOS (experimental)** was added to this release later, built from commit $sha (${{ inputs.ref }}); it is not tested on a real Mac yet." >> "$GITHUB_OUTPUT"
+
+      - uses: softprops/action-gh-release@v2
+        if: ${{ inputs.ref != '' }}
+        with:
+          tag_name: ${{ inputs.tag }}
+          append_body: true
+          body: |
+
+            ${{ steps.note.outputs.text }}

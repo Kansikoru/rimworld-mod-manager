@@ -15,7 +15,7 @@
 
 > **Версия для Linux новая.** Пока она проверялась только на Windows через WSL (CachyOS), на настоящем Linux и на Steam Deck — ещё нет. Если что-то не работает, пожалуйста, [сообщите](https://github.com/Kansikoru/rimworld-mod-manager/issues/new?template=bug_report.yml). SteamCMD на Linux нужны 32-битные библиотеки — программа сама скажет, какой пакет поставить.
 
-- **macOS** (экспериментально, со следующего релиза): `RimWorldModManager-<версия>-macos.zip` с `RimWorldModManager.app` — одна программа для Mac на Apple Silicon и на Intel.
+- **macOS** (экспериментально, с версии 2.2.2): `RimWorldModManager-<версия>-macos.zip` с `RimWorldModManager.app` — одна программа для Mac на Apple Silicon и на Intel.
 
 > **Версия для macOS экспериментальная.** Она собирается и проверяется только в GitHub Actions; на настоящем Mac её ещё никто не запускал. Она не подписана сертификатом Apple Developer, поэтому macOS не даст запустить её с первого раза. В macOS 15 (Sequoia) и новее «правый клик → Открыть» больше не помогает: попробуйте открыть программу, закройте предупреждение, затем откройте **Системные настройки → Конфиденциальность и безопасность** и нажмите **«Всё равно открыть»**. Или в Терминале: `xattr -cr /путь/к/RimWorldModManager.app`. На Apple Silicon для SteamCMD нужна Rosetta 2 (`softwareupdate --install-rosetta`) — программа скажет, если её нет.
 
