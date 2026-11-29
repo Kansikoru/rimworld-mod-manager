@@ -638,13 +638,14 @@ mod tests {
         std::fs::create_dir_all(&data).unwrap();
         let mods = dir.join("Mods");
         std::fs::create_dir_all(&mods).unwrap();
-        // Same folder, written differently, as on a game without Steam: other case and a
-        // trailing slash on Windows, a trailing slash on Linux (where case makes another folder).
-        let spelled = if crate::platform::CASE_INSENSITIVE_PATHS {
-            format!("{}\\", mods.display().to_string().to_uppercase())
-        } else {
-            format!("{}/", mods.display())
-        };
+        // Same folder, written differently, as on a game without Steam: a trailing separator
+        // of the system (`\` on Windows, `/` elsewhere), and other case where case doesn't
+        // make another folder (Windows, macOS).
+        let mut spelled = mods.display().to_string();
+        if crate::platform::CASE_INSENSITIVE_PATHS {
+            spelled = spelled.to_uppercase();
+        }
+        spelled.push(std::path::MAIN_SEPARATOR);
         let mods_other_spelling = std::path::PathBuf::from(spelled);
 
         let sources = source_dirs(Some(&mods_other_spelling), Some(&mods), Some(&data));
