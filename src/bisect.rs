@@ -11,6 +11,9 @@
 //!   just because a dependency is off.
 //! - "No" for one half → the other half is tried. "No" for both → two mods break only
 //!   together: one half stays on while the other is searched, then the other way round.
+//! - A half that brings suspects of the other half along (it requires them) proves nothing
+//!   about itself alone: they stay under suspicion. When that is all of them, the other half
+//!   stays on, this one is searched, and then whether the other one is needed at all.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -23,6 +26,8 @@ pub enum TestKind {
     First,
     /// The other half, after "no" for the first one.
     Second,
+    /// None of the suspects: whether the group found so far breaks without any of them.
+    Without,
 }
 
 /// One game launch: which suspects are on.
@@ -53,6 +58,12 @@ pub struct Stage {
     pub found: Vec<String>,
     /// Groups still to search (they stay on meanwhile).
     pub pending: Vec<Vec<String>>,
+    /// The problem is known not to show up without the suspects (what is found and pending
+    /// alone doesn't have it); the same for each pending group once its turn comes.
+    #[serde(default)]
+    pub needed: bool,
+    #[serde(default)]
+    pub pending_needed: Vec<bool>,
     pub test: Option<Test>,
     pub outcome: Option<Outcome>,
     /// Answers given so far (= game launches).
@@ -105,6 +116,8 @@ impl Bisect {
                 candidates: Vec::new(),
                 found: Vec::new(),
                 pending: Vec::new(),
+                needed: false,
+                pending_needed: Vec::new(),
                 test: None,
                 outcome: None,
                 answers: 0,
@@ -196,7 +209,7 @@ impl Bisect {
         };
         let base = usize::from(matches!(
             self.stage.test.as_ref().map(|t| t.kind),
-            Some(TestKind::BaseOnly)
+            Some(TestKind::BaseOnly | TestKind::Without)
         ));
         base + halvings(self.stage.candidates.len())
             + self.stage.pending.iter().map(|p| halvings(p.len())).sum::<usize>()
@@ -208,14 +221,43 @@ impl Bisect {
         self.history.push(self.stage.clone());
         self.stage.answers += 1;
         self.applied = false;
+        self.stage.pending_needed.resize(self.stage.pending.len(), false);
         match (test.kind, problem) {
             (TestKind::BaseOnly, true) => {
                 self.stage.test = None;
                 self.stage.outcome = Some(Outcome::InBase);
             }
-            (TestKind::BaseOnly, false) => self.settle(),
-            (_, true) => {
-                self.stage.candidates = test.part;
+            (TestKind::BaseOnly, false) => {
+                self.stage.needed = true;
+                self.settle();
+            }
+            (TestKind::Without, true) => {
+                self.stage.candidates.clear();
+                self.settle();
+            }
+            (TestKind::Without, false) => {
+                self.stage.needed = true;
+                self.settle();
+            }
+            (TestKind::First | TestKind::Second, true) => {
+                // The suspects that were really on: the part, and those it requires.
+                let on = self.closure(&test.part);
+                let actual: Vec<String> = self
+                    .stage
+                    .candidates
+                    .iter()
+                    .filter(|id| on.contains(*id))
+                    .cloned()
+                    .collect();
+                if actual.len() < self.stage.candidates.len() {
+                    self.stage.candidates = actual;
+                } else {
+                    // All of them were. The first half alone is innocent: it stays on.
+                    self.stage.pending.push(test.other);
+                    self.stage.pending_needed.push(false);
+                    self.stage.candidates = test.part;
+                    self.stage.needed = true;
+                }
                 self.settle();
             }
             (TestKind::First, false) => {
@@ -229,7 +271,9 @@ impl Bisect {
                 // Neither half alone: a mod from each half is needed. Keep this half on
                 // and search the other one first.
                 self.stage.pending.push(test.part);
+                self.stage.pending_needed.push(true);
                 self.stage.candidates = test.other;
+                self.stage.needed = true;
                 self.settle();
             }
         }
@@ -247,10 +291,36 @@ impl Bisect {
         }
     }
 
+    /// Suspects that are on in every test of this round tell nothing: those the base or a found
+    /// mod requires are out of it, those a waiting group requires wait with that group.
+    fn set_aside(&mut self) {
+        let always = self.closure(self.base.iter().chain(&self.stage.found));
+        let groups: Vec<HashSet<String>> = self.stage.pending.iter().map(|g| self.closure(g)).collect();
+        for id in std::mem::take(&mut self.stage.candidates) {
+            if always.contains(&id) {
+                continue;
+            }
+            match groups.iter().rposition(|g| g.contains(&id)) {
+                Some(i) if self.stage.pending[i].contains(&id) => {}
+                Some(i) => self.stage.pending[i].push(id),
+                None => self.stage.candidates.push(id),
+            }
+        }
+    }
+
     /// After the suspects changed: record a found mod, move on to a waiting group, or
     /// prepare the next test.
     fn settle(&mut self) {
         loop {
+            self.set_aside();
+            if !self.stage.candidates.is_empty() && !self.stage.needed {
+                self.stage.test = Some(Test {
+                    kind: TestKind::Without,
+                    part: Vec::new(),
+                    other: self.stage.candidates.clone(),
+                });
+                return;
+            }
             if self.stage.candidates.len() == 1 {
                 let id = self.stage.candidates.remove(0);
                 self.stage.found.push(id);
@@ -258,6 +328,7 @@ impl Bisect {
             if self.stage.candidates.is_empty() {
                 if let Some(next) = self.stage.pending.pop() {
                     self.stage.candidates = next;
+                    self.stage.needed = self.stage.pending_needed.pop().unwrap_or(false);
                     continue;
                 }
                 self.stage.test = None;
@@ -462,6 +533,101 @@ mod tests {
         };
         found.sort();
         assert_eq!(found, ["mod.02", "mod.06"]);
+    }
+
+    /// d needs a, a and b break together. The half [b, d] has the problem, but only because d
+    /// brings a along: a must stay under suspicion, d is innocent.
+    #[test]
+    fn what_a_half_brings_along_stays_under_suspicion() {
+        let all: Vec<String> = ["a", "b", "d"].map(String::from).into();
+        let mut search = Bisect::new(&all, &[], &reqs(&[("d", &["a"])]));
+        let outcome = run(&mut search, |on| {
+            on.contains(&"a".to_string()) && on.contains(&"b".to_string())
+        });
+        let Outcome::Found(mut found) = outcome else {
+            panic!("not found")
+        };
+        found.sort();
+        assert_eq!(found, ["a", "b"]);
+
+        // And a half that only needs the other one doesn't drag it into the answer.
+        let mut search = Bisect::new(&all, &[], &reqs(&[("b", &["a"]), ("d", &["a"])]));
+        let outcome = run(&mut search, |on| on.contains(&"d".to_string()));
+        assert_eq!(outcome, Outcome::Found(vec!["d".into()]));
+    }
+
+    /// Random requirements (circles too), base and groups that break together. What is found
+    /// breaks the game, and nothing in it can be left out.
+    #[test]
+    fn what_is_found_is_enough_and_has_nothing_to_spare() {
+        let mut seed = 20261201u64;
+        let mut random = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for round in 0..4000 {
+            let n = 2 + random(11);
+            let all = ids(n);
+            let mut requires: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for _ in 0..random(2 * n) {
+                let (x, y) = (random(n), random(n));
+                // Mostly on mods above; now and then the other way, which makes circles.
+                let (x, y) = if x < y && random(5) > 0 { (y, x) } else { (x, y) };
+                requires.entry(all[x].clone()).or_default().push(all[y].clone());
+            }
+            let keep: Vec<String> = (0..random(3)).map(|_| all[random(n)].clone()).collect();
+            // One or two groups, each of which breaks the game.
+            let groups: Vec<Vec<String>> = (0..1 + random(2))
+                .map(|_| (0..1 + random(3)).map(|_| all[random(n)].clone()).collect())
+                .collect();
+            let breaks = |on: &[String]| groups.iter().any(|g| g.iter().all(|id| on.contains(id)));
+
+            let mut search = Bisect::new(&all, &keep, &requires);
+            let with = |search: &Bisect, extra: &[String]| -> Vec<String> {
+                search.closure(search.base.iter().chain(extra)).into_iter().collect()
+            };
+            let context = format!("round {round}: {requires:?}, keep {keep:?}, groups {groups:?}");
+            let outcome = run(&mut search, breaks);
+            assert!(
+                search.stage.answers <= 6 * n,
+                "{context}: {} launches",
+                search.stage.answers
+            );
+            match outcome {
+                Outcome::InBase => assert!(breaks(&with(&search, &[])) || search.base.len() == n, "{context}"),
+                Outcome::Found(found) => {
+                    assert!(breaks(&with(&search, &found)), "{context}: {found:?}");
+                    for id in &found {
+                        let rest: Vec<String> = found.iter().filter(|f| *f != id).cloned().collect();
+                        let on = with(&search, &rest);
+                        // Mods that need each other can only be named together.
+                        assert!(on.contains(id) || !breaks(&on), "{context}: {found:?} without {id}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_search_saved_by_an_older_version_goes_on() {
+        let all = ids(9);
+        let pair = |on: &[String]| on.contains(&all[1]) && on.contains(&all[7]);
+        let mut search = Bisect::new(&all, &[], &BTreeMap::new());
+        for _ in 0..3 {
+            let problem = pair(&search.enabled());
+            search.answer(problem);
+        }
+        assert!(search.searching_group());
+        let mut json = serde_json::to_value(&search).unwrap();
+        let stage = json["stage"].as_object_mut().unwrap();
+        stage.remove("needed");
+        stage.remove("pending_needed");
+        let mut old: Bisect = serde_json::from_value(json).unwrap();
+        let Outcome::Found(mut found) = run(&mut old, pair) else {
+            panic!("not found")
+        };
+        found.sort();
+        assert_eq!(found, [all[1].clone(), all[7].clone()]);
     }
 
     #[test]

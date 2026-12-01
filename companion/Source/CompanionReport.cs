@@ -2,10 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Text;
 using RimWorld;
 using Verse;
 
@@ -15,7 +13,7 @@ namespace RimWorldModManagerCompanion
     /// After loading, writes what only the game knows for RimWorld Mod Manager:
     /// texture memory per mod (1.6), defs one mod replaced in another, and methods that
     /// several mods patch with Harmony. Only reads the game; changes nothing.
-    /// File: %LOCALAPPDATA%\RimWorldModManager\companion_report.json.
+    /// File: companion_report.json in the folder shared with the manager (Exchange).
     /// </summary>
     internal static class CompanionReport
     {
@@ -32,14 +30,7 @@ namespace RimWorldModManagerCompanion
 
         public static void Write(double loadSecs)
         {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RimWorldModManager");
-            Directory.CreateDirectory(dir);
-            string path = Path.Combine(dir, "companion_report.json");
-            // Through a temporary file: the manager never reads half a report.
-            string tmp = path + ".tmp";
-            File.WriteAllText(tmp, Build(loadSecs), new UTF8Encoding(false));
-            if (File.Exists(path)) File.Delete(path);
-            File.Move(tmp, path);
+            Exchange.Write("companion_report.json", Build(loadSecs));
         }
 
         public static string Build(double loadSecs)

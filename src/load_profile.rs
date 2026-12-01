@@ -263,8 +263,16 @@ fn verbose_marker_path() -> std::path::PathBuf {
 /// Before a measured launch: verbose logging on for this one game start. If the player had it
 /// on already, it is left alone and stays on afterwards.
 pub fn start_measured_launch(config_dir: &std::path::Path) -> Result<(), String> {
+    start_at(&verbose_marker_path(), config_dir)
+}
+
+fn start_at(marker: &std::path::Path, config_dir: &std::path::Path) -> Result<(), String> {
     if set_log_verbose(config_dir, true)? {
-        std::fs::write(verbose_marker_path(), config_dir.to_string_lossy().as_bytes()).map_err(|e| e.to_string())?;
+        if let Err(e) = std::fs::write(marker, config_dir.to_string_lossy().as_bytes()) {
+            // Without the note nobody would turn it off again.
+            let _ = set_log_verbose(config_dir, false);
+            return Err(e.to_string());
+        }
     }
     Ok(())
 }
@@ -273,11 +281,17 @@ pub fn start_measured_launch(config_dir: &std::path::Path) -> Result<(), String>
 /// logging off again, if the manager turned it on. The game writes Prefs.xml on exit, so this
 /// must not run while it is open.
 pub fn finish_measured_launch() {
-    let marker = verbose_marker_path();
-    let Ok(dir) = std::fs::read_to_string(&marker) else {
+    finish_at(&verbose_marker_path());
+}
+
+fn finish_at(marker: &std::path::Path) {
+    let Ok(dir) = std::fs::read_to_string(marker) else {
         return;
     };
-    if set_log_verbose(std::path::Path::new(dir.trim()), false).is_ok() {
+    let dir = std::path::Path::new(dir.trim());
+    // No Prefs.xml any more: nothing to turn off, the game makes a new one with it off.
+    let gone = matches!(std::fs::metadata(dir.join("Prefs.xml")), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if gone || set_log_verbose(dir, false).is_ok() {
         let _ = std::fs::remove_file(marker);
     }
 }
@@ -368,6 +382,37 @@ mod version_tests {
         let written = std::fs::read(dir.join("Prefs.xml")).unwrap();
         assert!(written.starts_with(&[0xEF, 0xBB, 0xBF]));
         assert!(String::from_utf8_lossy(&written).contains("<logVerbose>True</logVerbose>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_measured_launch_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("rwmm_measured_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (marker, prefs) = (dir.join("marker.txt"), dir.join("Prefs.xml"));
+        let off = "<PrefsData><logVerbose>False</logVerbose></PrefsData>";
+        std::fs::write(&prefs, off).unwrap();
+        super::start_at(&marker, &dir).unwrap();
+        assert!(marker.exists());
+        super::finish_at(&marker);
+        assert!(!marker.exists());
+        assert_eq!(std::fs::read_to_string(&prefs).unwrap(), off);
+
+        // The marker can't be written: verbose logging doesn't stay on.
+        assert!(super::start_at(&dir.join("no folder").join("marker.txt"), &dir).is_err());
+        assert_eq!(std::fs::read_to_string(&prefs).unwrap(), off);
+
+        // Prefs.xml can't be read now: tried again later.
+        super::start_at(&marker, &dir).unwrap();
+        std::fs::remove_file(&prefs).unwrap();
+        std::fs::create_dir_all(&prefs).unwrap();
+        super::finish_at(&marker);
+        assert!(marker.exists());
+        // It is gone: the marker too, or every start would try again for nothing.
+        std::fs::remove_dir_all(&prefs).unwrap();
+        super::finish_at(&marker);
+        assert!(!marker.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

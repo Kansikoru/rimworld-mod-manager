@@ -38,17 +38,79 @@ pub fn get_default_mods_config_path() -> Option<PathBuf> {
         .find(|p| p.exists())
 }
 
-pub fn load_active_mods(config_path: &Path) -> Vec<String> {
-    if !config_path.exists() {
-        return Vec::new();
+/// The active mods of a ModsConfig.xml. An error when nobody can tell which those are: the file
+/// can't be read, is cut off (the game is just writing it) or is something else. Not an empty
+/// list, which would stand for "every mod is off".
+pub fn read_active_mods(config_path: &Path) -> Result<Vec<String>, String> {
+    let content = std::fs::read_to_string(config_path).map_err(|e| unreadable(&e))?;
+    if !is_whole_config(&content) {
+        return Err(damaged());
     }
+    Ok(parse_active_mods(&content))
+}
 
-    let content = match std::fs::read_to_string(config_path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
-    };
+/// The active mods of any list that has `activeMods` (a backup, a list of the game): whatever can
+/// be read of it.
+pub fn load_active_mods(config_path: &Path) -> Vec<String> {
+    std::fs::read_to_string(config_path)
+        .map(|content| parse_active_mods(&content))
+        .unwrap_or_default()
+}
 
-    let mut reader = Reader::from_str(&content);
+fn unreadable(e: &std::io::Error) -> String {
+    tr!(
+        "Ошибка чтения ModsConfig.xml: {}",
+        "Could not read ModsConfig.xml: {}",
+        "无法读取 ModsConfig.xml：{}",
+        e
+    )
+}
+
+fn damaged() -> String {
+    tr!(
+        "ModsConfig.xml пуст или повреждён (нет блока ModsConfigData)",
+        "ModsConfig.xml is empty or damaged (missing ModsConfigData)",
+        "ModsConfig.xml 为空或已损坏（缺少 ModsConfigData）"
+    )
+    .to_string()
+}
+
+/// One finished `ModsConfigData` and nothing around it. The reader itself takes a file that is
+/// cut off between two tags for a finished one.
+fn is_whole_config(content: &str) -> bool {
+    let mut reader = Reader::from_str(content);
+    let mut depth = 0usize;
+    let mut roots = 0usize;
+    let is_root = |name: &[u8]| name.eq_ignore_ascii_case(b"modsconfigdata");
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                if depth == 0 {
+                    roots += 1;
+                    if !is_root(e.name().as_ref()) {
+                        return false;
+                    }
+                }
+                depth += 1;
+            }
+            Ok(Event::Empty(e)) => {
+                if depth == 0 {
+                    roots += 1;
+                    if !is_root(e.name().as_ref()) {
+                        return false;
+                    }
+                }
+            }
+            Ok(Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(Event::Eof) => return depth == 0 && roots == 1,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+}
+
+fn parse_active_mods(content: &str) -> Vec<String> {
+    let mut reader = Reader::from_str(content);
     reader.config_mut().trim_text(true);
 
     let mut active_mods = Vec::new();
@@ -217,6 +279,7 @@ pub fn save_active_mods_with_backup(
             config_path.display()
         ));
     }
+    require_core(active_mods)?;
 
     backup_config(config_path, backup_dir, MAX_CONFIG_BACKUPS).map_err(|e| {
         tr!(
@@ -228,6 +291,44 @@ pub fn save_active_mods_with_backup(
         )
     })?;
     write_active_mods(config_path, active_mods)
+}
+
+/// The game doesn't run without Core. A list without it is one that wasn't read (or a mistake),
+/// and it would take the place of the real one.
+pub(crate) fn require_core(active_mods: &[String]) -> Result<(), String> {
+    if active_mods
+        .iter()
+        .any(|m| m.trim().eq_ignore_ascii_case("ludeon.rimworld"))
+    {
+        return Ok(());
+    }
+    Err(tr!(
+        "в списке включённых модов нет Core, без него игра не запустится",
+        "the list of enabled mods has no Core, and the game can't start without it",
+        "启用的模组列表中没有 Core，缺少它游戏无法启动"
+    )
+    .to_string())
+}
+
+fn write_active_mods_block(writer: &mut Writer<Cursor<Vec<u8>>>, active_mods: &[String]) -> Result<(), String> {
+    writer
+        .write_event(Event::Start(BytesStart::new("activeMods")))
+        .map_err(|e| e.to_string())?;
+    for m in active_mods {
+        writer
+            .write_event(Event::Start(BytesStart::new("li")))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::Text(BytesText::new(m)))
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_event(Event::End(BytesEnd::new("li")))
+            .map_err(|e| e.to_string())?;
+    }
+    writer
+        .write_event(Event::End(BytesEnd::new("activeMods")))
+        .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Writes the active list without a backup copy. For the broken-mod search: one backup
@@ -250,15 +351,9 @@ pub fn write_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(
         }
     }
     let active_mods: &[String] = &unique;
+    require_core(active_mods)?;
 
-    let content = std::fs::read_to_string(config_path).map_err(|e| {
-        tr!(
-            "Ошибка чтения ModsConfig.xml: {}",
-            "Could not read ModsConfig.xml: {}",
-            "无法读取 ModsConfig.xml：{}",
-            e
-        )
-    })?;
+    let content = std::fs::read_to_string(config_path).map_err(|e| unreadable(&e))?;
 
     let mut reader = Reader::from_str(&content);
     let mut writer = Writer::new(Cursor::new(Vec::new()));
@@ -266,79 +361,61 @@ pub fn write_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(
 
     let mut in_active_mods = false;
     let mut found_active_mods = false;
+    // Open tags: the reader itself takes a file that is cut off for a finished one. The list
+    // is only the `activeMods` right inside the root, and the root is one `ModsConfigData`.
+    let mut depth = 0usize;
+    let mut root_seen = false;
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if tag.eq_ignore_ascii_case("activemods") {
+                depth += 1;
+                if depth == 1 {
+                    if root_seen || !tag.eq_ignore_ascii_case("modsconfigdata") {
+                        return Err(damaged());
+                    }
+                    root_seen = true;
+                }
+                if depth == 2 && tag.eq_ignore_ascii_case("activemods") {
                     in_active_mods = true;
-                    found_active_mods = true;
-                    // Write new activeMods block
-                    let start = BytesStart::new("activeMods");
-                    writer
-                        .write_event(Event::Start(start.borrow()))
-                        .map_err(|e| e.to_string())?;
-
-                    for m in active_mods {
-                        writer
-                            .write_event(Event::Start(BytesStart::new("li")))
-                            .map_err(|e| e.to_string())?;
-                        writer
-                            .write_event(Event::Text(BytesText::new(m)))
-                            .map_err(|e| e.to_string())?;
-                        writer
-                            .write_event(Event::End(BytesEnd::new("li")))
-                            .map_err(|e| e.to_string())?;
+                    if !found_active_mods {
+                        found_active_mods = true;
+                        write_active_mods_block(&mut writer, active_mods)?;
                     }
                 } else if !in_active_mods {
                     writer.write_event(Event::Start(e.clone())).map_err(|e| e.to_string())?;
                 }
             }
             Ok(Event::End(ref e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if tag.eq_ignore_ascii_case("activemods") {
+                if depth == 2 && in_active_mods {
                     in_active_mods = false;
-                    writer
-                        .write_event(Event::End(BytesEnd::new("activeMods")))
-                        .map_err(|e| e.to_string())?;
                 } else if !in_active_mods {
-                    if tag.eq_ignore_ascii_case("modsconfigdata") && !found_active_mods {
-                        // Inject activeMods before closing root tag
-                        let start = BytesStart::new("activeMods");
-                        writer.write_event(Event::Start(start.borrow())).unwrap();
-                        for m in active_mods {
-                            writer.write_event(Event::Start(BytesStart::new("li"))).unwrap();
-                            writer.write_event(Event::Text(BytesText::new(m))).unwrap();
-                            writer.write_event(Event::End(BytesEnd::new("li"))).unwrap();
-                        }
-                        writer.write_event(Event::End(BytesEnd::new("activeMods"))).unwrap();
+                    if depth == 1 && !found_active_mods {
+                        found_active_mods = true;
+                        write_active_mods_block(&mut writer, active_mods)?;
                     }
                     writer.write_event(Event::End(e.clone())).map_err(|e| e.to_string())?;
                 }
+                depth = depth.saturating_sub(1);
             }
             Ok(Event::Empty(ref e)) => {
                 let tag = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if tag.eq_ignore_ascii_case("activemods") {
-                    found_active_mods = true;
-                    let start = BytesStart::new("activeMods");
-                    writer
-                        .write_event(Event::Start(start.borrow()))
-                        .map_err(|e| e.to_string())?;
-
-                    for m in active_mods {
-                        writer
-                            .write_event(Event::Start(BytesStart::new("li")))
-                            .map_err(|e| e.to_string())?;
-                        writer
-                            .write_event(Event::Text(BytesText::new(m)))
-                            .map_err(|e| e.to_string())?;
-                        writer
-                            .write_event(Event::End(BytesEnd::new("li")))
-                            .map_err(|e| e.to_string())?;
+                if depth == 1 && tag.eq_ignore_ascii_case("activemods") {
+                    if !found_active_mods {
+                        found_active_mods = true;
+                        write_active_mods_block(&mut writer, active_mods)?;
                     }
+                } else if depth == 0 {
+                    if root_seen || !tag.eq_ignore_ascii_case("modsconfigdata") {
+                        return Err(damaged());
+                    }
+                    root_seen = true;
+                    found_active_mods = true;
+                    writer.write_event(Event::Start(e.clone())).map_err(|e| e.to_string())?;
+                    write_active_mods_block(&mut writer, active_mods)?;
                     writer
-                        .write_event(Event::End(BytesEnd::new("activeMods")))
+                        .write_event(Event::End(BytesEnd::new(tag.as_str())))
                         .map_err(|e| e.to_string())?;
                 } else if !in_active_mods {
                     writer.write_event(Event::Empty(e.clone())).map_err(|e| e.to_string())?;
@@ -355,18 +432,12 @@ pub fn write_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(
         buf.clear();
     }
 
+    if !found_active_mods || depth != 0 {
+        return Err(damaged());
+    }
+
     let result_bytes = writer.into_inner().into_inner();
-    let tmp_path = config_path.with_extension("xml.tmp");
-    std::fs::write(&tmp_path, result_bytes).map_err(|e| {
-        tr!(
-            "Ошибка записи ModsConfig.xml: {}",
-            "Could not write ModsConfig.xml: {}",
-            "无法写入 ModsConfig.xml：{}",
-            e
-        )
-    })?;
-    std::fs::rename(&tmp_path, config_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
+    crate::fs_util::write_atomic(config_path, result_bytes).map_err(|e| {
         tr!(
             "Ошибка записи ModsConfig.xml: {}",
             "Could not write ModsConfig.xml: {}",
@@ -512,6 +583,47 @@ mod tests {
     }
 
     #[test]
+    fn what_cannot_be_read_is_no_empty_list() {
+        let dir = temp_dir("read");
+        let cfg = dir.join("ModsConfig.xml");
+        assert!(read_active_mods(&cfg).is_err(), "no file");
+        assert!(read_active_mods(&dir).is_err(), "a folder");
+        // Not UTF-8: a file of another program, or zeros after a power cut.
+        for bytes in [&b"<ModsConfigData>\xff\xfe</ModsConfigData>"[..], &[0u8; 64][..]] {
+            std::fs::write(&cfg, bytes).unwrap();
+            assert!(read_active_mods(&cfg).is_err());
+        }
+        // Really empty: the one the manager makes for a game that was never started.
+        std::fs::remove_file(&cfg).unwrap();
+        create_config(&cfg, None).unwrap();
+        assert_eq!(read_active_mods(&cfg), Ok(Vec::new()));
+        std::fs::write(&cfg, format!("\u{feff}{SAMPLE}")).unwrap();
+        assert_eq!(
+            read_active_mods(&cfg).unwrap(),
+            ["brrainz.harmony", "ludeon.rimworld", "someone.notinstalled"],
+            "with a byte order mark"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_list_without_core_is_not_written() {
+        let dir = temp_dir("no_core");
+        let cfg = dir.join("ModsConfig.xml");
+        let backups = dir.join("backups");
+        std::fs::write(&cfg, SAMPLE).unwrap();
+        for list in [vec![], vec!["brrainz.harmony".to_string()]] {
+            assert!(write_active_mods(&cfg, &list).is_err());
+            assert!(save_active_mods_with_backup(&cfg, &list, &backups).is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), SAMPLE);
+        assert!(!backups.exists(), "a refused list pushes no real backup out");
+        write_active_mods(&cfg, &["Ludeon.RimWorld".to_string()]).unwrap();
+        assert_eq!(read_active_mods(&cfg).unwrap(), ["ludeon.rimworld"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn backups_are_rotated() {
         let dir = temp_dir("backup");
         let cfg = dir.join("ModsConfig.xml");
@@ -609,5 +721,55 @@ mod tests {
                 reordered: true
             }
         );
+    }
+
+    #[test]
+    fn write_active_mods_rejects_empty_or_truncated_and_expands_empty_root() {
+        let dir = temp_dir("empty_cfg");
+        let cfg = dir.join("ModsConfig.xml");
+        let mods = vec!["ludeon.rimworld".to_string(), "brrainz.harmony".to_string()];
+
+        // 0-byte file must return Err instead of silently succeeding with an empty file.
+        std::fs::write(&cfg, "").unwrap();
+        assert!(write_active_mods(&cfg, &mods).is_err());
+
+        // Truncated file with unclosed <activeMods> must return Err and keep original bytes.
+        let broken = "<ModsConfigData><activeMods><li>ludeon.rimworld</li>";
+        std::fs::write(&cfg, broken).unwrap();
+        assert!(write_active_mods(&cfg, &mods).is_err());
+        assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken);
+
+        // Cut off anywhere, a second root, or the list outside the root: an error, the file stays.
+        let full = "<ModsConfigData><activeMods><li>a.b</li></activeMods><knownExpansions><li>x.y</li></knownExpansions></ModsConfigData>";
+        let cuts = (0..full.len()).map(|n| full[..n].to_string());
+        let wrong = [
+            "<activeMods></activeMods>".to_string(),
+            "<activeMods/>".to_string(),
+            "<other><ModsConfigData/></other>".to_string(),
+            format!("{full}{full}"),
+            format!("{full}<ModsConfigData/>"),
+        ];
+        for text in cuts.chain(wrong) {
+            std::fs::write(&cfg, &text).unwrap();
+            assert!(read_active_mods(&cfg).is_err(), "{text}");
+            assert!(write_active_mods(&cfg, &mods).is_err(), "{text}");
+            assert_eq!(std::fs::read_to_string(&cfg).unwrap(), text);
+        }
+        std::fs::write(&cfg, full).unwrap();
+        assert_eq!(read_active_mods(&cfg).unwrap(), ["a.b"]);
+        write_active_mods(&cfg, &mods).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("<li>x.y</li>") && !text.contains("a.b"));
+
+        // The closing tag is spelled like the opening one.
+        std::fs::write(&cfg, "<modsconfigdata/>").unwrap();
+        write_active_mods(&cfg, &mods).unwrap();
+        assert!(std::fs::read_to_string(&cfg).unwrap().ends_with("</modsconfigdata>"));
+
+        // Self-closing <ModsConfigData/> expands cleanly.
+        std::fs::write(&cfg, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ModsConfigData/>").unwrap();
+        write_active_mods(&cfg, &mods).unwrap();
+        assert_eq!(load_active_mods(&cfg), mods);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

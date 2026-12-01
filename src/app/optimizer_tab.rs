@@ -37,6 +37,19 @@ pub struct OptimizerState {
     pub(super) launch_after_vram_check: bool,
 }
 
+/// The end of a status line: DDS removed because their pictures stay PNG now.
+fn outdated_text(n: usize) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    tr!(
+        " | удалено устаревших DDS: {}",
+        " | outdated DDS removed: {}",
+        " | 已删除过时的 DDS：{}",
+        n
+    )
+}
+
 impl App {
     pub fn toggle_optimizer_ignore(&mut self, package_id: &str) {
         let lower = package_id.to_lowercase();
@@ -81,6 +94,9 @@ impl App {
     }
 
     pub fn start_texture_optimization(&mut self) {
+        if self.optimizer_busy() {
+            return;
+        }
         let dirs = self.optimizer_target_dirs();
 
         if dirs.is_empty() {
@@ -188,7 +204,8 @@ impl App {
     pub(super) fn poll_orientation_fix(&mut self) {
         let Some(rx) = &self.optimizer.orient_rx else { return };
         let mut finished = None;
-        while let Ok(msg) = rx.try_recv() {
+        let (messages, lost) = drain(rx);
+        for msg in messages {
             match msg {
                 crate::optimizer::OrientationMsg::Progress {
                     done,
@@ -215,7 +232,80 @@ impl App {
                 self.i18n.get(key),
                 &[&s.fixed.to_string(), &s.already_ok.to_string(), &s.errors.to_string()],
             );
+            self.status_message.push_str(&outdated_text(s.outdated));
             self.rescan_mods_keep_status();
+        } else if lost {
+            self.optimizer.orient_rx = None;
+            self.optimizer.is_running = false;
+            self.status_message = task_lost();
+            self.rescan_mods_keep_status();
+        }
+    }
+
+    /// Messages of a conversion run.
+    pub(super) fn poll_optimizer_run(&mut self) {
+        let Some(rx) = &self.optimizer.rx else { return };
+        let (messages, lost) = drain(rx);
+        let mut ended = false;
+        for msg in messages {
+            match msg {
+                OptimizationMsg::Progress {
+                    done,
+                    total,
+                    current_file,
+                    ..
+                } => {
+                    self.optimizer.done = done;
+                    self.optimizer.total = total;
+                    self.optimizer.current_file = current_file;
+                }
+                OptimizationMsg::FileError(_) => self.optimizer.errors += 1,
+                OptimizationMsg::Done(s) => {
+                    let mut msg = tr!(
+                        "Готово: BC7 {}, BC1 {} | оставлено PNG (размер): {} | уже актуально: {} | ошибок: {}",
+                        "Done: BC7 {}, BC1 {} | kept as PNG (size): {} | up to date: {} | errors: {}",
+                        "完成：BC7 {}，BC1 {} | 保留为 PNG（尺寸原因）：{} | 已是最新：{} | 错误：{}",
+                        s.bc7,
+                        s.bc1,
+                        s.skipped,
+                        s.up_to_date,
+                        s.errors
+                    );
+                    if s.sources_backed_up > 0 {
+                        msg.push_str(&tr!(
+                            " | исходников в бэкапе: {}",
+                            " | sources backed up: {}",
+                            " | 已备份源文件：{}",
+                            s.sources_backed_up
+                        ));
+                    }
+                    if s.foreign_dds > 0 {
+                        msg.push_str(&tr!(
+                            " | чужих DDS не тронуто: {}",
+                            " | author DDS left alone: {}",
+                            " | 未处理作者自带 DDS：{}",
+                            s.foreign_dds
+                        ));
+                    }
+                    msg.push_str(&outdated_text(s.outdated));
+                    self.status_message = msg;
+                    ended = true;
+                    self.trigger_vram_check();
+                }
+                OptimizationMsg::Cancelled => {
+                    self.status_message =
+                        tr!("Оптимизация остановлена", "Optimization stopped", "优化已停止").to_string();
+                    ended = true;
+                }
+            }
+        }
+        if lost && !ended {
+            self.status_message = task_lost();
+            ended = true;
+        }
+        if ended {
+            self.optimizer.rx = None;
+            self.optimizer.is_running = false;
         }
     }
 
@@ -297,8 +387,8 @@ impl App {
 
     pub(super) fn poll_optimizer_tasks(&mut self) {
         self.poll_orientation_fix();
-        if let Some(rx) = &self.optimizer.scan_rx {
-            if let Ok(s) = rx.try_recv() {
+        match take_finished(&mut self.optimizer.scan_rx) {
+            Some(Ok(s)) => {
                 self.status_message = tr!(
                     "Будет сконвертировано: {} | уже готово: {} | чужих DDS (не трогаются): {}",
                     "To convert: {} | already done: {} | author DDS (left alone): {}",
@@ -330,11 +420,12 @@ impl App {
                             .push_str(&fmt(self.i18n.get(TranslationKey::OptVramSavedByLimit), &[&mb(saved)]));
                     }
                 }
-                self.optimizer.scan_rx = None;
             }
+            Some(Err(TaskLost)) => self.status_message = task_lost(),
+            None => {}
         }
-        if let Some(rx) = &self.optimizer.rollback_rx {
-            if let Ok(res) = rx.try_recv() {
+        match take_finished(&mut self.optimizer.rollback_rx) {
+            Some(Ok(res)) => {
                 self.status_message = tr!(
                     "Откат: удалено .dds: {} | восстановлено исходников из бэкапа: {} | ошибок: {}",
                     "Rollback: .dds removed: {} | sources restored from backup: {} | errors: {}",
@@ -343,7 +434,6 @@ impl App {
                     res.restored,
                     res.errors
                 );
-                self.optimizer.rollback_rx = None;
                 // Count again what is left on disk (normally nothing).
                 self.rescan_mods_keep_status();
                 self.trigger_vram_check();
@@ -351,6 +441,11 @@ impl App {
                     self.pending_question = Some(PendingQuestion::LegacyDds(res.unlogged));
                 }
             }
+            Some(Err(TaskLost)) => {
+                self.status_message = task_lost();
+                self.rescan_mods_keep_status();
+            }
+            None => {}
         }
         self.poll_vram_check();
     }
@@ -492,5 +587,43 @@ impl App {
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.fail_vram_check(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_that_ended_is_not_running() {
+        let mut app = App::build(None);
+        let ends = [
+            Some(OptimizationMsg::Done(Default::default())),
+            Some(OptimizationMsg::Cancelled),
+            None,
+        ];
+        for end in ends {
+            let (tx, rx) = channel();
+            app.optimizer.rx = Some(rx);
+            app.optimizer.is_running = true;
+            app.poll_optimizer_run();
+            assert!(app.optimizer.rx.is_some() && app.optimizer_busy(), "still running");
+            // The sender outlives the last message, or goes without one.
+            let tx = end.and_then(|msg| tx.send(msg).ok().map(|()| tx));
+            app.poll_optimizer_run();
+            assert!(app.optimizer.rx.is_none() && !app.optimizer_busy());
+            drop(tx);
+        }
+    }
+
+    #[test]
+    fn broken_optimizer_jobs_are_over() {
+        let mut app = App::build(None);
+        app.optimizer.is_running = true;
+        app.optimizer.orient_rx = Some(channel().1);
+        app.optimizer.scan_rx = Some(channel().1);
+        app.optimizer.rollback_rx = Some(channel().1);
+        app.poll_optimizer_tasks();
+        assert!(app.optimizer.orient_rx.is_none() && !app.optimizer_busy());
     }
 }

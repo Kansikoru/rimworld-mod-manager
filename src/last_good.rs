@@ -156,6 +156,7 @@ pub fn collect_mod_timestamps(
     steamcmd_dir: Option<&Path>,
 ) -> HashMap<String, u64> {
     let mut acf_map = HashMap::new();
+    let mut steamcmd_map = HashMap::new();
 
     if let Some(ws) = workshop_dir {
         if let Some(acf) = crate::mod_updates::acf_path(ws) {
@@ -169,7 +170,7 @@ pub fn collect_mod_timestamps(
         let scmd_acf = scmd.join("steamapps").join("workshop").join("appworkshop_294100.acf");
         if scmd_acf.is_file() {
             if let Ok(text) = std::fs::read_to_string(&scmd_acf) {
-                acf_map.extend(crate::mod_updates::parse_acf_installed(&text));
+                steamcmd_map = crate::mod_updates::parse_acf_installed(&text);
             }
         }
     }
@@ -178,12 +179,12 @@ pub fn collect_mod_timestamps(
     for id in active_mods {
         let key = id.to_lowercase();
         if let Some(m) = all_mods.iter().find(|m| m.package_id.eq_ignore_ascii_case(id)) {
-            let mut time = None;
-            if let Some(ref ws_id) = m.steam_item_id {
-                if let Some(&t) = acf_map.get(ws_id) {
-                    time = Some(t);
-                }
-            }
+            // A copy in the Mods folder is SteamCMD's: the Steam client's record of the same item
+            // is about another folder.
+            let mut time = crate::app::workshop_id_of(m).and_then(|ws_id| {
+                let by_steam = m.steam_item_id.is_some().then(|| acf_map.get(&ws_id)).flatten();
+                steamcmd_map.get(&ws_id).or(by_steam).copied()
+            });
             if time.is_none() {
                 time = crate::mod_updates::newest_file_time(&m.dir_path).or_else(|| {
                     std::fs::metadata(&m.dir_path)

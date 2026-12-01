@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{home_dir, GAME_COMPANY, GAME_DATA_NAME};
+use super::{home_dir, parse};
 
 pub const UNITY_EXE: &str = "RimWorldLinux";
 /// Not confirmed yet: the name of the 1.7 executable on Linux.
@@ -123,45 +123,26 @@ pub fn steam_install_dir() -> Option<PathBuf> {
     steam_dirs().into_iter().find(|d| d.join("steamapps").is_dir())
 }
 
-/// Unity's `$XDG_CONFIG_HOME/unity3d/<company>/<product>`, the same inside the Flatpak Steam
-/// sandbox (a game started from Flatpak Steam keeps its data there), and the Windows build's
-/// `AppData\LocalLow` inside its Proton prefix (`steamapps/compatdata/294100`).
+/// The Steam folders and their libraries on other disks.
+fn steam_libraries() -> Vec<PathBuf> {
+    parse::steam_libraries(&steam_dirs(), &|path| std::fs::read_to_string(path).ok())
+}
+
+/// Unity's `$XDG_CONFIG_HOME/unity3d/<company>/<product>`, the same inside the Flatpak and Snap
+/// Steam sandboxes (a game started from there keeps its data there), and the Windows build's
+/// `AppData\LocalLow` inside its Proton prefix (`steamapps/compatdata/294100` of any library).
 pub fn game_data_dirs() -> Vec<PathBuf> {
-    let in_config = |config: PathBuf| config.join("unity3d").join(GAME_COMPANY).join(GAME_DATA_NAME);
-    let mut dirs = Vec::new();
-    if let Some(config) = xdg_dir("XDG_CONFIG_HOME", ".config") {
-        dirs.push(in_config(config));
-    }
-    if let Some(home) = home_dir() {
-        let plain = in_config(home.join(".config"));
-        if !dirs.contains(&plain) {
-            dirs.push(plain);
-        }
-        dirs.push(in_config(
-            home.join(".var")
-                .join("app")
-                .join("com.valvesoftware.Steam")
-                .join(".config"),
-        ));
-    }
-    for steam in steam_dirs() {
-        let proton = steam
-            .join("steamapps")
-            .join("compatdata")
-            .join("294100")
-            .join("pfx")
-            .join("drive_c")
-            .join("users")
-            .join("steamuser")
-            .join("AppData")
-            .join("LocalLow")
-            .join(GAME_COMPANY)
-            .join(GAME_DATA_NAME);
-        if !dirs.contains(&proton) {
-            dirs.push(proton);
-        }
-    }
-    dirs
+    let config = xdg_dir("XDG_CONFIG_HOME", ".config");
+    parse::linux_game_data_dirs(config.as_deref(), home_dir().as_deref(), &steam_libraries())
+}
+
+/// `LocalApplicationData` of the game, native, from a sandbox or under Proton.
+pub fn game_local_data_dirs() -> Vec<PathBuf> {
+    parse::linux_local_data_dirs(
+        manager_data_base().as_deref(),
+        home_dir().as_deref(),
+        &steam_libraries(),
+    )
 }
 
 /// `$XDG_DATA_HOME`, else `~/.local/share`.
@@ -174,14 +155,17 @@ pub fn desktop_dir() -> Option<PathBuf> {
     xdg_dir("XDG_DESKTOP_DIR", "Desktop")
 }
 
-/// The running game, from the process names in `/proc/<pid>/comm`. A process that has
-/// already ended but not been waited for (a zombie) is not the game running.
+/// The running game, from the process names in `/proc/<pid>/comm`, or the Windows build under
+/// Proton from `/proc/<pid>/cmdline`. A process that has already ended but not been waited for
+/// (a zombie) is not the game running.
 pub fn game_pid() -> Option<u32> {
     let entries = std::fs::read_dir("/proc").ok()?;
     entries.flatten().find_map(|entry| {
         let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
         let comm = std::fs::read_to_string(entry.path().join("comm")).ok()?;
-        if !is_game_process(&comm) {
+        let under_proton =
+            || std::fs::read(entry.path().join("cmdline")).is_ok_and(|cmdline| parse::is_proton_game(&cmdline));
+        if !is_game_process(&comm) && !under_proton() {
             return None;
         }
         let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
@@ -237,10 +221,10 @@ fn proc_field(text: &str, name: &str) -> Option<u64> {
         .find_map(|line| line.strip_prefix(name)?.split_whitespace().next()?.parse().ok())
 }
 
-/// Dedicated video memory in bytes: what the `amdgpu` driver reports for each card, else
-/// `nvidia-smi`; 0 when neither knows (Intel graphics, or a virtual machine).
+/// Dedicated video memory in bytes: the largest of what the `amdgpu` driver reports for each
+/// card and `nvidia-smi` for its own; 0 when neither knows (Intel graphics, or a virtual machine).
 pub fn dedicated_vram() -> u64 {
-    let amd = std::fs::read_dir("/sys/class/drm")
+    let amd: Vec<u64> = std::fs::read_dir("/sys/class/drm")
         .into_iter()
         .flatten()
         .flatten()
@@ -256,12 +240,8 @@ pub fn dedicated_vram() -> u64 {
                 .parse::<u64>()
                 .ok()
         })
-        .max()
-        .unwrap_or(0);
-    if amd > 0 {
-        return amd;
-    }
-    nvidia_vram().unwrap_or(0)
+        .collect();
+    parse::largest_vram(&amd, nvidia_vram())
 }
 
 /// `nvidia-smi` gives each card's memory in MiB, one per line.
@@ -275,11 +255,7 @@ fn nvidia_vram() -> Option<u64> {
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|l| l.trim().parse::<u64>().ok())
-        .max()
-        .map(|mib| mib * 1024 * 1024)
+    parse::vram_from_nvidia_smi(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Starts a game through the Steam client (`steam -applaunch <id> <args>`; the Flatpak client

@@ -53,20 +53,15 @@ pub fn modlists_dir(mods_config: &Path) -> Option<PathBuf> {
 
 /// The trimmed name, or why it can't be a file name on Windows.
 pub fn check_name(name: &str) -> Result<String, NameProblem> {
-    let name = name.trim().trim_end_matches('.').trim();
-    if name.is_empty() {
-        return Err(NameProblem::Empty);
-    }
-    if name.chars().count() > 80 {
+    let clean = crate::fs_util::safe_component(name).map_err(|p| match p {
+        crate::fs_util::ComponentProblem::Empty => NameProblem::Empty,
+        crate::fs_util::ComponentProblem::BadCharacters => NameProblem::BadCharacters,
+    })?;
+    // A file name has at most 255 bytes on Linux; ".rml.tmp" must fit too.
+    if clean.chars().count() > 80 || clean.len() > 240 {
         return Err(NameProblem::TooLong);
     }
-    if name
-        .chars()
-        .any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control())
-    {
-        return Err(NameProblem::BadCharacters);
-    }
-    Ok(name.to_string())
+    Ok(clean)
 }
 
 pub fn path_for(dir: &Path, name: &str) -> PathBuf {
@@ -624,6 +619,8 @@ mod tests {
         assert_eq!(check_name("a/b"), Err(NameProblem::BadCharacters));
         assert_eq!(check_name("what?"), Err(NameProblem::BadCharacters));
         assert_eq!(check_name(&"x".repeat(81)), Err(NameProblem::TooLong));
+        assert_eq!(check_name(&"🚀".repeat(80)), Err(NameProblem::TooLong));
+        assert!(check_name(&"模".repeat(80)).is_ok());
         assert_eq!(check_name("ends with dots..."), Ok("ends with dots".into()));
     }
 

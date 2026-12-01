@@ -27,6 +27,12 @@ pub struct ModpacksState {
     pub compare: Option<SetCompare>,
 }
 
+/// "workshop.<ID>": a mod of a collection that wasn't on disk when the modpack was made.
+fn is_placeholder(id: &str) -> bool {
+    const PREFIX: &str = "workshop.";
+    id.get(..PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(PREFIX))
+}
+
 impl App {
     /// The game's ModLists folder (next to the Config folder with ModsConfig.xml), or in the
     /// game's data folder before its first start (no ModsConfig.xml yet).
@@ -199,7 +205,7 @@ impl App {
                 let m = self.find_mod(id);
                 // A mod not on disk keeps the Workshop ID a set remembers for it,
                 // so "subscribe to missing" still works for the new file.
-                let steam_id = m.and_then(|m| m.steam_item_id.clone()).or_else(|| {
+                let steam_id = m.and_then(workshop_id_of).or_else(|| {
                     self.modpacks
                         .lists
                         .iter()
@@ -288,18 +294,25 @@ impl App {
 
     pub fn rename_modlist(&mut self, from: &str, raw_name: &str) -> Result<(), String> {
         let name = crate::modlists::check_name(raw_name).map_err(|p| self.name_problem_text(p))?;
+        if name == from {
+            return Ok(());
+        }
         let dir = self
             .modlists_folder()
             .ok_or_else(|| self.i18n.get(TranslationKey::SetsNoFolder).to_string())?;
         let target = crate::modlists::path_for(&dir, &name);
-        // Changing only the letter case is fine; another existing set is not.
-        if target.exists() && !name.eq_ignore_ascii_case(from) {
+        let source = crate::modlists::path_for(&dir, from);
+        // Changing only the letter case is fine where both are one file; another existing set is not.
+        if crate::fs_util::name_taken(&source, &target) {
             return Err(self.i18n.get(TranslationKey::SetsNameExists).to_string());
         }
-        std::fs::rename(crate::modlists::path_for(&dir, from), &target)
+        std::fs::rename(source, &target)
             .map_err(|e| fmt(self.i18n.get(TranslationKey::SetsWriteError), &[&e.to_string()]))?;
         if self.modpacks.current.as_deref() == Some(from) {
             self.modpacks.current = Some(name.clone());
+        }
+        if self.modpacks.selected.as_deref() == Some(from) {
+            self.modpacks.selected = Some(name.clone());
         }
         crate::modlist_images::rename_image(&crate::modlist_images::images_dir(), from, &name);
         self.modpacks.pictures.remove(from);
@@ -332,7 +345,26 @@ impl App {
 
     /// How the set differs from what the game loads now (ModsConfig.xml on disk).
     pub fn modlist_diff(&self, list: &crate::modlists::ModList) -> crate::mods_config::ListDiff {
-        crate::mods_config::diff_lists(&self.saved_active_mods, &list.ids)
+        crate::mods_config::diff_lists(&self.saved_active_mods, &self.real_ids(&list.ids))
+    }
+
+    /// The IDs the game knows the mods by: "workshop.<ID>" (a collection's mod that wasn't on
+    /// disk yet) becomes the mod's own one once it is downloaded, as in `load_modlist`.
+    fn real_ids<'a>(&self, ids: &'a [String]) -> std::borrow::Cow<'a, [String]> {
+        // Asked for every modpack in every frame, and most have none.
+        if !ids.iter().any(|id| is_placeholder(id)) {
+            return ids.into();
+        }
+        let mut seen = HashSet::new();
+        ids.iter()
+            .map(|id| self.real_id(id))
+            .filter(|id| seen.insert(id.to_lowercase()))
+            .collect()
+    }
+
+    fn real_id(&self, id: &str) -> String {
+        let found = is_placeholder(id).then(|| self.find_mod(id)).flatten();
+        found.map_or_else(|| id.to_string(), |m| m.package_id.clone())
     }
 
     /// Mods of the set that are not on disk.
@@ -358,7 +390,7 @@ impl App {
     /// F6: subscribes to every missing mod of the set that has a Workshop ID, in one
     /// Steam session in the background. Steam downloads them; then the user rescans.
     pub fn subscribe_modlist_missing(&mut self, name: &str) {
-        if self.steam_rx.is_some() {
+        if self.steam_busy() {
             return;
         }
         let Some(list) = self.modpacks.lists.iter().find(|l| l.name == name) else {
@@ -454,7 +486,10 @@ impl App {
         if let Some(config) = self.game_config_dir() {
             let kept = crate::modlist_settings::root();
             for other in live.iter().filter(|l| self.modpacks.settings.contains_key(*l)) {
-                let _ = crate::modlist_settings::save(&kept, other, &config);
+                // Not saved: putting the other copy over these settings would lose them.
+                if let Err(e) = crate::modlist_settings::save(&kept, other, &config) {
+                    return Some(fmt(self.i18n.get(TranslationKey::SetsSettingsError), &[&e]));
+                }
             }
         }
         let msg = self.restore_modlist_settings_text(name);
@@ -499,12 +534,12 @@ impl App {
                     .map(|m| m.name.clone())
                     .or_else(|| known.get(i).filter(|n| !n.trim().is_empty()).cloned())
                     .unwrap_or_else(|| id.clone());
-                names.entry(id.to_lowercase()).or_insert(name);
+                names.entry(self.real_id(id).to_lowercase()).or_insert(name);
             }
         }
         self.modpacks.compare = Some(SetCompare {
             first: name.to_string(),
-            result: crate::modlists::compare(&list.ids, &ids),
+            result: crate::modlists::compare(&self.real_ids(&list.ids), &self.real_ids(&ids)),
             with,
             names,
         });
@@ -559,7 +594,7 @@ impl App {
                     steam_id: list
                         .steam_id(id)
                         .map(str::to_string)
-                        .or_else(|| m.and_then(|m| m.steam_item_id.clone())),
+                        .or_else(|| m.and_then(workshop_id_of)),
                 }
             })
             .collect();
@@ -705,13 +740,10 @@ impl App {
             .items
             .iter()
             .map(|(ws_id, ws_title)| {
-                let installed = self.all_mods.iter().find(|m| {
-                    m.steam_item_id.as_deref() == Some(ws_id.as_str())
-                        || m.dir_path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n == ws_id)
-                });
+                let installed = self
+                    .all_mods
+                    .iter()
+                    .find(|m| workshop_id_of(m).as_deref() == Some(ws_id.as_str()));
                 let idx = self.workshop_index.as_ref();
                 let id = installed
                     .map(|m| m.package_id.to_lowercase())
@@ -735,10 +767,21 @@ impl App {
             Ok(()) => {
                 self.refresh_modlists();
                 self.modpacks.selected = Some(name.clone());
-                self.status_message = fmt(
+                let mut msg = fmt(
                     t.get(TranslationKey::SetsImported),
                     &[&name, &entries.len().to_string()],
                 );
+                // A modpack is a list: saving it downloads nothing.
+                let missing = entries.iter().filter(|e| self.find_mod(&e.id).is_none()).count();
+                if missing > 0 {
+                    msg.push_str(&tr!(
+                        " (из них не скачано: {} — «Скачать недостающие» на вкладке «Сборки»)",
+                        " ({} of them not downloaded — \"Download missing\" on the Modpacks tab)",
+                        "（其中 {} 个未下载 — 在「模组列表」标签页点击「下载缺失项」）",
+                        missing
+                    ));
+                }
+                self.status_message = msg;
             }
             Err(e) => self.status_message = fmt(t.get(TranslationKey::SetsWriteError), &[&e.to_string()]),
         }
@@ -763,7 +806,7 @@ impl App {
                 let steam = list
                     .steam_id(id)
                     .map(str::to_string)
-                    .or_else(|| m.and_then(|m| m.steam_item_id.clone()));
+                    .or_else(|| m.and_then(workshop_id_of));
                 (name, steam)
             })
             .collect();
@@ -897,5 +940,99 @@ impl App {
         } else {
             self.modpacks.dialog = Some(dialog);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An app whose game data folder is a temporary one, with these modpacks in it.
+    fn app_with(name: &str, lists: &[&str]) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rwmm_modpacks_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ModLists")).unwrap();
+        for list in lists {
+            std::fs::write(crate::modlists::path_for(&dir.join("ModLists"), list), list).unwrap();
+        }
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        app.mods_config_path = Some(dir.join("Config").join("ModsConfig.xml"));
+        (app, dir)
+    }
+
+    #[test]
+    fn a_renamed_modpack_replaces_no_other() {
+        let (mut app, dir) = app_with("rename", &["Pack", "Other"]);
+        let folder = dir.join("ModLists");
+        let text = |name: &str| std::fs::read_to_string(crate::modlists::path_for(&folder, name)).ok();
+        assert!(app.rename_modlist("Pack", "Other").is_err());
+        assert_eq!(text("Other").as_deref(), Some("Other"));
+
+        // Two files whose names differ only in case are two modpacks (Linux); where they are one
+        // file, changing the case is a plain rename.
+        let lower = crate::modlists::path_for(&folder, "pack");
+        if lower.exists() {
+            app.rename_modlist("Pack", "pack").unwrap();
+        } else {
+            std::fs::write(&lower, "pack").unwrap();
+            assert!(app.rename_modlist("Pack", "pack").is_err());
+            assert_eq!(text("Pack").as_deref(), Some("Pack"));
+            assert_eq!(text("pack").as_deref(), Some("pack"));
+        }
+        app.rename_modlist("Other", "New").unwrap();
+        assert_eq!((text("New").as_deref(), text("Other")), (Some("Other"), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SteamCMD's mods have no subscription, only the Workshop ID as their folder's name.
+    #[test]
+    fn a_collection_knows_the_mods_of_steamcmd() {
+        let (mut app, dir) = app_with("collection", &[]);
+        app.workshop_index = None;
+        app.all_mods = vec![ModInfo {
+            package_id: "Some.Mod".into(),
+            name: "Some mod".into(),
+            dir_path: PathBuf::from("Mods/818773962"),
+            ..Default::default()
+        }];
+        app.rebuild_mod_index();
+        app.finish_collection_import(Ok(crate::mod_updates::RemoteCollection {
+            title: "From the Workshop".into(),
+            items: vec![
+                ("818773962".into(), "Some mod".into()),
+                ("77".into(), "Not here".into()),
+            ],
+        }));
+        let list = app.modpacks.lists.iter().find(|l| l.name == "From the Workshop");
+        let ids = &list.expect("saved").ids;
+        assert!(ids.iter().any(|id| id == "some.mod"), "{ids:?}");
+        assert!(ids.iter().any(|id| id == "workshop.77"), "{ids:?}");
+        assert!(!ids.iter().any(|id| id.contains("818773962")), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_renamed_save_replaces_no_other() {
+        let (mut app, dir) = app_with("saves", &[]);
+        let saves = dir.join("Saves");
+        std::fs::create_dir_all(&saves).unwrap();
+        for name in ["Colony", "Other"] {
+            std::fs::write(crate::saves::path_for(&saves, name), name).unwrap();
+        }
+        app.saves.list.clear();
+        let text = |name: &str| std::fs::read_to_string(crate::saves::path_for(&saves, name)).ok();
+        assert!(app.rename_save("Colony", "Other").is_err());
+        assert_eq!(text("Other").as_deref(), Some("Other"));
+        let lower = crate::saves::path_for(&saves, "colony");
+        if !lower.exists() {
+            std::fs::write(&lower, "colony").unwrap();
+            assert!(app.rename_save("Colony", "colony").is_err());
+            assert_eq!(text("colony").as_deref(), Some("colony"));
+        }
+        app.rename_save("Colony", "New").unwrap();
+        assert_eq!((text("New").as_deref(), text("Colony")), (Some("Colony"), None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

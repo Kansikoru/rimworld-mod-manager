@@ -133,13 +133,29 @@ pub fn freeze(m: &ModInfo, workshop_id: Option<String>, mods_dir: Option<&Path>)
 
 /// The Workshop's own folder of a frozen copy, when the subscription is still there.
 fn original_dir(frozen: &Frozen, workshop_dir: Option<&Path>) -> Option<PathBuf> {
-    let dir = workshop_dir?.join(frozen.workshop_id.as_deref()?);
+    let id = frozen
+        .workshop_id
+        .as_deref()
+        .filter(|id| crate::modlists::is_workshop_id(id))?;
+    let dir = workshop_dir?.join(id);
     dir.join("About").join("About.xml").is_file().then_some(dir)
 }
 
-/// Unfreezing removes a copy only when the mod stays installed without it.
-fn removes_copy(frozen: &Frozen, workshop_dir: Option<&Path>) -> bool {
-    frozen.copy && original_dir(frozen, workshop_dir).is_some()
+/// The packageId in a mod's About.xml, lowercase.
+fn package_id(dir: &Path) -> Option<String> {
+    let xml = std::fs::read(dir.join("About").join("About.xml")).ok()?;
+    let meta = crate::scanner::parse_about_xml(&String::from_utf8_lossy(&xml))?;
+    Some(meta.package_id.trim().to_lowercase()).filter(|id| !id.is_empty())
+}
+
+/// Unfreezing removes a copy only when the same mod stays installed in a different folder
+/// (the mark may have come with someone else's files).
+fn removes_copy(dir: &Path, frozen: &Frozen, workshop_dir: Option<&Path>) -> bool {
+    frozen.copy
+        && original_dir(frozen, workshop_dir).is_some_and(|orig| {
+            !crate::fs_util::same_path(&orig, dir)
+                && package_id(&orig).is_some_and(|id| package_id(dir).as_ref() == Some(&id))
+        })
 }
 
 /// Unfreezes a mod: a copy made by freezing goes to the Recycle Bin and the Workshop
@@ -147,7 +163,7 @@ fn removes_copy(frozen: &Frozen, workshop_dir: Option<&Path>) -> bool {
 /// the folder stays and just loses the mark. Returns whether the copy was removed.
 pub fn unfreeze(dir: &Path, workshop_dir: Option<&Path>) -> Result<bool, String> {
     let frozen = read(dir).unwrap_or_default();
-    if removes_copy(&frozen, workshop_dir) {
+    if removes_copy(dir, &frozen, workshop_dir) {
         crate::cleaner::move_mod_dir_to_trash(dir)?;
         return Ok(true);
     }
@@ -170,7 +186,8 @@ mod tests {
     fn mod_in(dir: &Path, origin: ModOrigin) -> ModInfo {
         std::fs::create_dir_all(dir.join("About")).unwrap();
         std::fs::create_dir_all(dir.join("Defs").join("Things")).unwrap();
-        std::fs::write(dir.join("About").join("About.xml"), "<ModMetaData/>").unwrap();
+        let about = "<ModMetaData><packageId>Author.Mod</packageId><name>Mod</name></ModMetaData>";
+        std::fs::write(dir.join("About").join("About.xml"), about).unwrap();
         std::fs::write(dir.join("Defs").join("Things").join("a.xml"), "<Defs/>").unwrap();
         ModInfo {
             package_id: "author.mod".into(),
@@ -200,9 +217,9 @@ mod tests {
 
         // While subscribed, unfreezing removes the copy; unsubscribed, the copy is all
         // there is, so it stays as a plain local mod.
-        assert!(removes_copy(&frozen, Some(&workshop)));
+        assert!(removes_copy(&dest, &frozen, Some(&workshop)));
         std::fs::remove_dir_all(&workshop).unwrap();
-        assert!(!removes_copy(&frozen, Some(&workshop)));
+        assert!(!removes_copy(&dest, &frozen, Some(&workshop)));
         assert_eq!(unfreeze(&dest, Some(&workshop)), Ok(false));
         assert!(dest.is_dir() && !is_frozen(&dest));
 
@@ -219,9 +236,65 @@ mod tests {
         assert_eq!(freeze(&m, Some("123".into()), None).unwrap(), m.dir_path);
         let frozen = read(&m.dir_path).unwrap();
         assert!(!frozen.copy);
-        assert!(!removes_copy(&frozen, Some(&root.join("Mods"))));
+        assert!(!removes_copy(&m.dir_path, &frozen, Some(&root.join("Mods"))));
         assert_eq!(unfreeze(&m.dir_path, None), Ok(false));
         assert!(m.dir_path.join("About").join("About.xml").is_file() && !is_frozen(&m.dir_path));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unfreeze_rejects_malformed_or_self_referencing_workshop_id() {
+        let root = temp("bad_ws_id");
+        let workshop = root.join("workshop");
+        let mod_dir = root.join("Mods").join("MyMod");
+        std::fs::create_dir_all(&workshop).unwrap();
+        let _ = mod_in(&mod_dir, ModOrigin::Local);
+
+        // Absolute path pointing at itself must never be treated as a separate Workshop copy.
+        let abs = Frozen {
+            copy: true,
+            workshop_id: Some(mod_dir.display().to_string()),
+            frozen_at: 1,
+        };
+        assert!(!removes_copy(&mod_dir, &abs, Some(&workshop)));
+
+        // Nor a path to the same mod somewhere else: what is there may go at any time.
+        let elsewhere = root.join("elsewhere").join("copy");
+        let _ = mod_in(&elsewhere, ModOrigin::Local);
+        for id in [elsewhere.display().to_string(), "../elsewhere/copy".to_string()] {
+            let f = Frozen {
+                copy: true,
+                workshop_id: Some(id.clone()),
+                frozen_at: 1,
+            };
+            assert!(!removes_copy(&mod_dir, &f, Some(&workshop)), "{id}");
+        }
+
+        // A valid ID, but of another mod: the copy is all there is.
+        let other = workshop.join("555").join("About");
+        std::fs::create_dir_all(&other).unwrap();
+        let foreign = Frozen {
+            copy: true,
+            workshop_id: Some("555".into()),
+            frozen_at: 1,
+        };
+        for about in [
+            "<ModMetaData><packageId>other.mod</packageId></ModMetaData>",
+            "<ModMetaData/>",
+        ] {
+            std::fs::write(other.join("About.xml"), about).unwrap();
+            assert!(!removes_copy(&mod_dir, &foreign, Some(&workshop)), "{about}");
+        }
+
+        // Traversal / empty IDs must also be rejected.
+        for bad in ["", "..", "../Mods/MyMod"] {
+            let f = Frozen {
+                copy: true,
+                workshop_id: Some(bad.into()),
+                frozen_at: 1,
+            };
+            assert!(!removes_copy(&mod_dir, &f, Some(&workshop)), "bad id: {bad}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

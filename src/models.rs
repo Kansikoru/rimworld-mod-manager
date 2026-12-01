@@ -51,6 +51,9 @@ pub struct ModInfo {
     pub origin: ModOrigin,
     pub languages: Vec<String>,
     pub is_translation_mod: bool,
+    /// A translation, or close to one: for the category only (`matcher::reads_like_translation`).
+    #[serde(default)]
+    pub translation_like: bool,
     pub parent_package_id: Option<String>,
     pub steam_item_id: Option<String>,
     pub has_defs: bool,

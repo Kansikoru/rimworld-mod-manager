@@ -111,6 +111,11 @@ pub fn manager_data_base() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The manager's and the game's are the same.
+pub fn game_local_data_dirs() -> Vec<PathBuf> {
+    manager_data_base().into_iter().collect()
+}
+
 pub fn desktop_dir() -> Option<PathBuf> {
     home_dir().map(|h| h.join("Desktop"))
 }

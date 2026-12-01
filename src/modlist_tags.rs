@@ -40,11 +40,16 @@ pub fn clean(raw: &str) -> Option<String> {
     (!tag.is_empty()).then_some(tag)
 }
 
+/// The same tag: letter case doesn't matter, in any alphabet.
+pub fn same(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
+}
+
 /// Turns `tag` on or off for a set; letter case does not matter. A set without tags
 /// leaves the map.
 pub fn toggle(tags: &mut Tags, set: &str, tag: &str) {
     let list = tags.entry(set.to_string()).or_default();
-    if let Some(pos) = list.iter().position(|t| t.eq_ignore_ascii_case(tag)) {
+    if let Some(pos) = list.iter().position(|t| same(t, tag)) {
         list.remove(pos);
     } else {
         list.push(tag.to_string());
@@ -55,8 +60,7 @@ pub fn toggle(tags: &mut Tags, set: &str, tag: &str) {
 }
 
 pub fn has(tags: &Tags, set: &str, tag: &str) -> bool {
-    tags.get(set)
-        .is_some_and(|l| l.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+    tags.get(set).is_some_and(|l| l.iter().any(|t| same(t, tag)))
 }
 
 /// Every tag in use with the number of sets, built-in ones first, then own ones by name.
@@ -65,13 +69,13 @@ pub fn in_use<'a>(tags: &Tags, sets: impl Iterator<Item = &'a str>) -> Vec<(Stri
     let mut counts: Vec<(String, usize)> = Vec::new();
     for set in sets {
         for tag in tags.get(set).into_iter().flatten() {
-            match counts.iter_mut().find(|(t, _)| t.eq_ignore_ascii_case(tag)) {
+            match counts.iter_mut().find(|(t, _)| same(t, tag)) {
                 Some((_, n)) => *n += 1,
                 None => counts.push((tag.clone(), 1)),
             }
         }
     }
-    let rank = |t: &str| BUILT_IN.iter().position(|b| *b == t).unwrap_or(BUILT_IN.len());
+    let rank = |t: &str| BUILT_IN.iter().position(|b| same(b, t)).unwrap_or(BUILT_IN.len());
     counts.sort_by(|(a, _), (b, _)| {
         rank(a)
             .cmp(&rank(b))
@@ -129,6 +133,25 @@ mod tests {
         toggle(&mut tags, "Trial", "test");
         toggle(&mut tags, "Trial", "medieval");
         assert!(!tags.contains_key("Trial"), "a set without tags leaves the map");
+    }
+
+    #[test]
+    fn letter_case_does_not_matter_in_any_alphabet() {
+        let mut tags = Tags::new();
+        toggle(&mut tags, "A", "Средневековье");
+        toggle(&mut tags, "B", "СРЕДНЕВЕКОВЬЕ");
+        // The filter of the Modpacks tab asks in lower case.
+        assert!(has(&tags, "A", &"Средневековье".to_lowercase()));
+        assert_eq!(
+            in_use(&tags, ["A", "B"].into_iter()),
+            [("Средневековье".to_string(), 2)]
+        );
+        toggle(&mut tags, "A", "средневековье");
+        assert!(!tags.contains_key("A"), "off, not a second tag");
+        assert!(same("Größe", "GRÖßE") && !same("Средние", "Средневековье"));
+        // A built-in tag typed by hand is still the built-in one.
+        toggle(&mut tags, "B", "Stable");
+        assert_eq!(in_use(&tags, ["B"].into_iter())[0].0, "Stable");
     }
 
     #[test]

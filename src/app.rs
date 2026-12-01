@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 
 use eframe::egui::{self, CornerRadius};
@@ -15,7 +15,7 @@ use crate::game_install::known_launch_flags;
 use crate::i18n::{fmt, tr, I18n, Language, TranslationKey};
 use crate::matcher::{classify_and_link_translations, filter_and_rank_workshop_translations};
 use crate::models::{is_optimizer_blacklisted, is_protected_package_id, ModInfo, TranslationTargetLang};
-use crate::mods_config::{get_default_mods_config_path, load_active_mods, save_active_mods};
+use crate::mods_config::{get_default_mods_config_path, read_active_mods, save_active_mods};
 use crate::optimizer::{
     default_cpu_threads, dirs_from_mods, rollback_dds_async, run_optimization, texture_summary_async,
     total_system_threads, ConvertOptions, OptimizationMsg, OptimizeScope, RollbackResult, TextureSummary,
@@ -31,6 +31,7 @@ mod analyzer_tab;
 mod bisect_tab;
 mod modpacks_tab;
 mod optimizer_tab;
+pub mod pack_delete;
 mod saves_tab;
 mod steamcmd_tab;
 mod translations_tab;
@@ -76,6 +77,61 @@ fn save_ignored_duplicates(path: &Path, ignored: &HashMap<String, Vec<PathBuf>>)
     }
     let text = serde_json::to_string_pretty(ignored).map_err(std::io::Error::other)?;
     crate::fs_util::write_atomic(path, text)
+}
+
+/// Runs its function when dropped: at the end of a job, however it ends (a panic too).
+struct OnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Wakes the window up when a background job ends. Must outlive the job's `Sender`, or the
+/// window would look before the channel is closed.
+fn repaint_on_drop(ctx: Option<egui::Context>) -> OnDrop<impl FnMut()> {
+    OnDrop(move || {
+        if let Some(ctx) = &ctx {
+            ctx.request_repaint();
+        }
+    })
+}
+
+/// A background job that ended without a result: it panicked.
+#[derive(Debug, PartialEq, Eq)]
+struct TaskLost;
+
+fn task_lost() -> String {
+    tr!(
+        "фоновая задача прервалась из-за внутренней ошибки",
+        "the background task was cut short by an internal error",
+        "后台任务因内部错误而中断"
+    )
+    .to_string()
+}
+
+/// The result of a job with one, once it has ended; `rx` is empty from then on, also when the
+/// job broke down (a receiver kept after that would keep its feature "busy" for good).
+fn take_finished<T>(rx: &mut Option<Receiver<T>>) -> Option<Result<T, TaskLost>> {
+    let result = match rx.as_ref()?.try_recv() {
+        Ok(value) => Ok(value),
+        Err(TryRecvError::Empty) => return None,
+        Err(TryRecvError::Disconnected) => Err(TaskLost),
+    };
+    *rx = None;
+    Some(result)
+}
+
+/// What a job has sent so far, and whether its channel is closed.
+fn drain<T>(rx: &Receiver<T>) -> (Vec<T>, bool) {
+    let mut messages = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(message) => messages.push(message),
+            Err(e) => return (messages, e == TryRecvError::Disconnected),
+        }
+    }
 }
 
 /// Finds an installed mod by package ID: case-insensitive, and understands the `_steam`
@@ -268,11 +324,14 @@ pub enum DeleteKind {
 type DeleteTarget = (String, PathBuf, Option<String>);
 
 /// What a finished background deletion reports back.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct DeleteDone {
     pub message: String,
     /// The Steam step worked (for `Unsubscribe`: the mods are unsubscribed).
     pub steam_ok: bool,
+    /// Workshop IDs Steam unsubscribed from, and those it didn't answer about (`Unsubscribe`).
+    pub unsubscribed: Vec<String>,
+    pub not_yet: Vec<String>,
 }
 
 /// A Workshop collection's ID and its mods (or why they didn't load).
@@ -288,6 +347,11 @@ pub fn workshop_id_of(m: &ModInfo) -> Option<String> {
             .filter(|n| crate::modlists::is_workshop_id(n))
             .map(str::to_string)
     })
+}
+
+/// The Workshop items that are installed, by subscription or by SteamCMD.
+pub fn workshop_ids_of(mods: &[ModInfo]) -> HashSet<String> {
+    mods.iter().filter_map(workshop_id_of).collect()
 }
 
 /// Workshop ID to read a mod's change notes by: `workshop_id_of`, and for a frozen copy
@@ -312,6 +376,10 @@ pub struct PendingDelete {
     pub kind: DeleteKind,
     pub ids: Vec<String>,
     pub names: Vec<String>,
+    /// Set-aside copies of these mods, which no package ID leads to.
+    pub copies: Vec<ModInfo>,
+    /// The modpack or collection that goes with its mods.
+    pub pack: Option<pack_delete::Pack>,
 }
 
 /// Question shown in a modal window.
@@ -417,6 +485,8 @@ pub struct ModTranslations {
     pub package_id: String,
     pub mod_name: String,
     pub items: Vec<WorkshopItemResult>,
+    /// The mod has a translation on disk already.
+    pub has_installed: bool,
 }
 
 /// Messages from the modpack-wide translation search.
@@ -573,9 +643,16 @@ pub struct App {
     pub steam_rx: Option<Receiver<String>>,
     /// Progress of the running Steam client download (`GetItemDownloadInfo`).
     pub steam_progress: Option<crate::steam::SteamDownloadProgress>,
-    steam_progress_rx: Option<Receiver<crate::steam::SteamDownloadProgress>>,
-    /// Flag to cancel waiting for Steam client download early (S1).
-    pub steam_stop_flag: Arc<AtomicBool>,
+    /// Notices mods that come and go on disk; the folders as they were when the mods were read
+    /// last, when that was, how long it took.
+    mod_watch: crate::mod_watch::ModWatch,
+    scanned_mods: Option<Arc<crate::mod_watch::Snapshot>>,
+    scan_started: std::time::Instant,
+    scan_took: std::time::Duration,
+    /// The status line shows the mods count: a rescan in the background renews it.
+    status_is_count: bool,
+    /// Workshop downloads and removals that go on by themselves until they're done.
+    pub steam_queue: crate::steam_queue::SteamQueue,
     /// History of game loading times and changes (F11).
     pub load_time_history: crate::load_time::LoadTimeHistory,
     /// Wall-clock timestamp when RimWorld was launched from the manager, used to verify
@@ -595,12 +672,19 @@ pub struct App {
     /// The next rescan reads the active list from disk even with unsaved changes
     /// (another ModsConfig.xml was picked).
     reload_active_from_disk: bool,
+    /// ModsConfig.xml could not be read: when to try again, and how many times are left.
+    config_unread: Option<(std::time::Instant, u8)>,
     /// Question shown in a modal window.
     pub pending_question: Option<PendingQuestion>,
     /// Closing the window was confirmed: don't ask again.
     allow_close: bool,
     /// Background delete (Steam unsubscribe + Recycle Bin); yields the status message.
     pub delete_rx: Option<Receiver<DeleteDone>>,
+    /// The window about deleting a modpack with its mods, and the one being deleted.
+    pub pack_delete: Option<pack_delete::PackDelete>,
+    deleting_pack: Option<pack_delete::Pack>,
+    /// RWMM_TAB=workshop-delete: the window for the first downloaded collection (screenshots).
+    pack_delete_after_scan: bool,
     /// What the running deletion does, and to which mods (ID, folder, Workshop ID).
     delete_job: Option<(DeleteKind, Vec<DeleteTarget>)>,
     /// Background reset of the 1.7 game cache.
@@ -766,6 +850,16 @@ impl App {
         }
         let custom_config_path = s.mods_config_path.clone().filter(|p| p.is_file());
         let mods_config_path = custom_config_path.clone().or_else(get_default_mods_config_path);
+        // The tests must not know the game on this computer: its lists and saves are next to it.
+        #[cfg(test)]
+        let (mods_config_path, steam_paths) = {
+            let _ = (mods_config_path, steam_paths);
+            let config = crate::game_install::manager_data_dir()
+                .join("game")
+                .join("Config")
+                .join("ModsConfig.xml");
+            (Some(config), SteamPaths::default())
+        };
         let max_system_threads = total_system_threads();
         let default_threads = s
             .opt_threads
@@ -809,7 +903,10 @@ impl App {
         let icon_repaint = repaint_ctx.clone();
         std::thread::spawn(move || {
             while let Ok((pkg_id, path)) = icon_thread_rx.recv() {
-                if let Some(img) = crate::icon_cache::load_or_cache_image(&cache_clone, &path, 64) {
+                // One broken picture must not end the thread: no icon would load after it.
+                let load = || crate::icon_cache::load_or_cache_image(&cache_clone, &path, 64);
+                let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(load));
+                if let Some(img) = img.ok().flatten() {
                     if icon_thread_tx.send((pkg_id, img)).is_err() {
                         break;
                     }
@@ -826,7 +923,7 @@ impl App {
         let start_tab = match start_view.as_str() {
             "sets" => AppTab::Sets,
             "saves" | "saves-findname" => AppTab::Saves,
-            "workshop" => AppTab::Workshop,
+            "workshop" | "workshop-downloaded" | "workshop-delete" => AppTab::Workshop,
             "translations" | "translations-batch" => AppTab::Translations,
             "bisect" => AppTab::Analyzer,
             "optimizer" => AppTab::Optimizer,
@@ -871,6 +968,7 @@ impl App {
                 batch_skipped: 0,
                 batch_checked: std::collections::HashSet::new(),
                 batch_subscribed: std::collections::HashSet::new(),
+                batch_rejected: std::collections::HashSet::new(),
                 show_batch_results: false,
                 batch_search_after_scan: false,
             },
@@ -886,8 +984,8 @@ impl App {
             },
             analyzer: AnalyzerState {
                 report: None,
-                companion_report: crate::companion_report::load(),
-                tick_profile: crate::tick_profile::load(),
+                companion_report: crate::companion_report::load(mods_config_path.as_deref()),
+                tick_profile: crate::tick_profile::load(mods_config_path.as_deref()),
                 measure_next_launch: false,
                 odd_textures: HashMap::new(),
                 odd_textures_rx: None,
@@ -950,8 +1048,23 @@ impl App {
             rules_rx: None,
             steam_rx: None,
             steam_progress: None,
-            steam_progress_rx: None,
-            steam_stop_flag: Arc::new(AtomicBool::new(false)),
+            mod_watch: match repaint_ctx.clone() {
+                Some(ctx) => crate::mod_watch::ModWatch::start(move || ctx.request_repaint()),
+                None => crate::mod_watch::ModWatch::default(),
+            },
+            scanned_mods: None,
+            scan_started: std::time::Instant::now(),
+            scan_took: std::time::Duration::ZERO,
+            status_is_count: false,
+            steam_queue: match repaint_ctx.clone() {
+                // Not in the tests, nor for a screenshot.
+                Some(ctx) if std::env::var_os("RWMM_SCREENSHOT").is_none_or(|p| p.is_empty()) => {
+                    crate::steam_queue::SteamQueue::start(crate::steam_queue::queue_path(), move || {
+                        ctx.request_repaint()
+                    })
+                }
+                _ => crate::steam_queue::SteamQueue::idle(),
+            },
             load_time_history: crate::load_time::LoadTimeHistory::load(),
             game_launch_time: None,
             game_launch_active_mods: Vec::new(),
@@ -961,9 +1074,13 @@ impl App {
             pending_delete: None,
             saved_active_mods: Vec::new(),
             reload_active_from_disk: true,
+            config_unread: None,
             pending_question: None,
             allow_close: false,
             delete_rx: None,
+            pack_delete: None,
+            pack_delete_after_scan: start_view == "workshop-delete",
+            deleting_pack: None,
             delete_job: None,
             cache_rx: None,
             legacy_rx: None,
@@ -1035,7 +1152,7 @@ impl App {
                 custom_dir: custom_steamcmd_dir,
                 job: None,
                 rx: None,
-                kill: Arc::new(std::sync::Mutex::new(None)),
+                kill: crate::steamcmd::KillSwitch::default(),
                 window: false,
                 fresh_install: false,
                 console: false,
@@ -1044,6 +1161,11 @@ impl App {
             workshop: WorkshopTabState {
                 query: crate::workshop_browse::BrowseQuery {
                     page: 1,
+                    section: if matches!(start_view.as_str(), "workshop-downloaded" | "workshop-delete") {
+                        crate::workshop_browse::Section::Downloaded
+                    } else {
+                        Default::default()
+                    },
                     ..Default::default()
                 },
                 search: String::new(),
@@ -1056,6 +1178,7 @@ impl App {
                 collection: None,
                 collection_rx: None,
                 requested: std::collections::HashSet::new(),
+                downloaded: Vec::new(),
                 previews: std::collections::HashMap::new(),
                 preview_tx: None,
                 preview_rx: None,
@@ -1085,7 +1208,10 @@ impl App {
         };
 
         // Scans in the background: the window opens at once and fills in when the scan is done.
-        app.rescan_mods();
+        // The tests bring their own mods: reading the ones of this computer would only be slow.
+        if cfg!(not(test)) {
+            app.rescan_mods();
+        }
         app.start_update_check();
         if start_view == "history" {
             app.open_history();
@@ -1105,7 +1231,11 @@ impl App {
         // The Workshop ID index downloaded earlier (a few MB): read in the background.
         app.workshop_index_rx = Some(app.spawn_task(|| (false, crate::workshop_db::load().ok_or_else(String::new))));
         // A measured launch whose game closed after the manager did: verbose logging off now.
-        if crate::load_profile::measured_launch_pending() && crate::game_install::game_pid().is_none() {
+        // (Not in the tests: they start many of these, and share one note about the launch.)
+        if cfg!(not(test))
+            && crate::load_profile::measured_launch_pending()
+            && crate::game_install::game_pid().is_none()
+        {
             crate::load_profile::finish_measured_launch();
         }
         // The start tab is hidden (Mods can be): open the first one shown instead.
@@ -1135,59 +1265,51 @@ impl App {
         let (tx, rx) = channel();
         let ctx = self.repaint_ctx.clone();
         std::thread::spawn(move || {
+            let _repaint = repaint_on_drop(ctx);
+            // Dropped before `_repaint` (locals go in reverse order; a captured one would go last).
+            let tx = tx;
             let _ = tx.send(job());
-            if let Some(ctx) = ctx {
-                ctx.request_repaint();
-            }
         });
         rx
     }
 
     /// Picks up finished background tasks (called every frame).
     fn poll_background_tasks(&mut self) {
+        self.poll_config_unread();
         // Data for the order of the available mods: what failed sorts as missing.
-        if let Some(rx) = &self.workshop_stats_rx {
-            if let Ok(result) = rx.try_recv() {
-                self.workshop_stats_rx = None;
-                match result {
-                    Ok(stats) => self.workshop_stats = Some(stats),
-                    Err(e) => {
-                        self.status_message = fmt(self.i18n.get(TranslationKey::SortWorkshopError), &[&e]);
-                        self.workshop_stats = Some(HashMap::new());
-                    }
+        if let Some(result) = take_finished(&mut self.workshop_stats_rx) {
+            match result.unwrap_or_else(|TaskLost| Err(task_lost())) {
+                Ok(stats) => self.workshop_stats = Some(stats),
+                Err(e) => {
+                    self.status_message = fmt(self.i18n.get(TranslationKey::SortWorkshopError), &[&e]);
+                    self.workshop_stats = Some(HashMap::new());
                 }
             }
         }
-        if let Some(rx) = &self.mod_sizes_rx {
-            if let Ok(sizes) = rx.try_recv() {
-                self.mod_sizes_rx = None;
-                self.mod_sizes = Some(sizes);
-            }
+        if let Some(sizes) = take_finished(&mut self.mod_sizes_rx) {
+            self.mod_sizes = Some(sizes.unwrap_or_default());
         }
         // Previous versions saved before an update: one line, errors after it.
-        if let Some(rx) = &self.mod_versions_rx {
-            if let Ok((saved, errors)) = rx.try_recv() {
-                self.mod_versions_rx = None;
-                self.mod_versions = crate::mod_versions::list(&crate::mod_versions::versions_dir());
-                let t = self.i18n;
-                if !saved.is_empty() {
-                    let bytes: u64 = saved.iter().map(|v| v.size).sum();
-                    self.status_message.push_str(" | ");
-                    self.status_message.push_str(&fmt(
-                        t.get(TranslationKey::VersionsSaved),
-                        &[&saved.len().to_string(), &crate::workshop_browse::human_size(bytes)],
-                    ));
-                }
-                if !errors.is_empty() {
-                    self.status_message.push_str(" | ");
-                    self.status_message
-                        .push_str(&fmt(t.get(TranslationKey::VersionsSaveFailed), &[&errors.join("; ")]));
-                }
+        if let Some(result) = take_finished(&mut self.mod_versions_rx) {
+            let (saved, errors) = result.unwrap_or_else(|TaskLost| (Vec::new(), vec![task_lost()]));
+            self.mod_versions = crate::mod_versions::list(&crate::mod_versions::versions_dir());
+            let t = self.i18n;
+            if !saved.is_empty() {
+                let bytes: u64 = saved.iter().map(|v| v.size).sum();
+                self.status_message.push_str(" | ");
+                self.status_message.push_str(&fmt(
+                    t.get(TranslationKey::VersionsSaved),
+                    &[&saved.len().to_string(), &crate::workshop_browse::human_size(bytes)],
+                ));
+            }
+            if !errors.is_empty() {
+                self.status_message.push_str(" | ");
+                self.status_message
+                    .push_str(&fmt(t.get(TranslationKey::VersionsSaveFailed), &[&errors.join("; ")]));
             }
         }
-        if let Some(rx) = &self.mod_restore_rx {
-            if let Ok((name, result)) = rx.try_recv() {
-                self.mod_restore_rx = None;
+        match take_finished(&mut self.mod_restore_rx) {
+            Some(Ok((name, result))) => {
                 let t = self.i18n;
                 match result {
                     Ok(dir) => {
@@ -1200,176 +1322,142 @@ impl App {
                     Err(e) => self.status_message = fmt(t.get(TranslationKey::VersionsRestoreFailed), &[&name, &e]),
                 }
             }
+            // What it got done is only known from the disk.
+            Some(Err(TaskLost)) => {
+                self.status_message = task_lost();
+                self.rescan_mods_keep_status();
+            }
+            None => {}
         }
-        if let Some(rx) = &self.ws_item_rx {
-            if let Ok((asked, result)) = rx.try_recv() {
-                self.ws_item_rx = None;
-                match result {
-                    Ok(items) => {
-                        for item in items {
-                            self.ws_item_titles.insert(item.id, item.title);
-                        }
-                    }
-                    // No answer at all (offline): ask again next time, mark nothing as removed.
-                    Err(_) => {
-                        for id in &asked {
-                            self.ws_item_checked.remove(id);
-                        }
-                    }
+        match take_finished(&mut self.ws_item_rx) {
+            Some(Ok((_, Ok(items)))) => {
+                for item in items {
+                    self.ws_item_titles.insert(item.id, item.title);
                 }
             }
-        }
-        if let Some(rx) = &self.workshop_index_rx {
-            if let Ok((downloaded, result)) = rx.try_recv() {
-                self.workshop_index_rx = None;
-                let t = self.i18n;
-                match result {
-                    Ok(index) => {
-                        if downloaded {
-                            self.status_message =
-                                fmt(t.get(TranslationKey::WorkshopDbReady), &[&index.len().to_string()]);
-                        }
-                        self.workshop_index = Some(std::sync::Arc::new(index));
-                    }
-                    // Nothing saved yet is not an error; a failed download is.
-                    Err(e) if downloaded => {
-                        self.status_message = fmt(t.get(TranslationKey::WorkshopDbError), &[&e]);
-                    }
-                    Err(_) => {}
+            // No answer at all (offline): ask again next time, mark nothing as removed.
+            Some(Ok((asked, Err(_)))) => {
+                for id in &asked {
+                    self.ws_item_checked.remove(id);
                 }
             }
+            // Which ones it asked about is lost with it.
+            Some(Err(TaskLost)) => {
+                let titles = &self.ws_item_titles;
+                self.ws_item_checked.retain(|id| titles.contains_key(id));
+            }
+            None => {}
         }
-        if let Some(rx) = &self.mod_updates_rx {
-            if let Ok(result) = rx.try_recv() {
-                self.mod_updates_rx = None;
-                let t = self.i18n;
-                match result {
-                    Ok(report) => {
-                        let n = report.outdated_count();
-                        self.status_message = if n == 0 {
-                            fmt(t.get(TranslationKey::UpdatesNone), &[&report.checked.to_string()])
-                        } else {
-                            fmt(
-                                t.get(TranslationKey::UpdatesFound),
-                                &[&n.to_string(), &report.checked.to_string()],
-                            )
-                        };
-                        if n == 0 {
-                            self.filter_updates = false;
-                        }
-                        if !report.gone.is_empty() {
-                            self.status_message.push_str(" | ");
-                            self.status_message.push_str(&fmt(
-                                t.get(TranslationKey::UpdatesGone),
-                                &[&report.gone.len().to_string()],
-                            ));
-                        }
-                        self.save_previous_versions(&report);
-                        self.mod_updates = Some(report);
+        if let Some(result) = take_finished(&mut self.workshop_index_rx) {
+            let (downloaded, result) = result.unwrap_or_else(|TaskLost| (true, Err(task_lost())));
+            let t = self.i18n;
+            match result {
+                Ok(index) => {
+                    if downloaded {
+                        self.status_message = fmt(t.get(TranslationKey::WorkshopDbReady), &[&index.len().to_string()]);
                     }
-                    Err(e) => self.status_message = fmt(t.get(TranslationKey::UpdatesError), &[&e]),
+                    self.workshop_index = Some(std::sync::Arc::new(index));
                 }
+                // Nothing saved yet is not an error; a failed download is.
+                Err(e) if downloaded => {
+                    self.status_message = fmt(t.get(TranslationKey::WorkshopDbError), &[&e]);
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(result) = take_finished(&mut self.mod_updates_rx) {
+            let t = self.i18n;
+            match result.unwrap_or_else(|TaskLost| Err(task_lost())) {
+                Ok(report) => {
+                    let n = report.outdated_count();
+                    self.status_message = if n == 0 {
+                        fmt(t.get(TranslationKey::UpdatesNone), &[&report.checked.to_string()])
+                    } else {
+                        fmt(
+                            t.get(TranslationKey::UpdatesFound),
+                            &[&n.to_string(), &report.checked.to_string()],
+                        )
+                    };
+                    if n == 0 {
+                        self.filter_updates = false;
+                    }
+                    if !report.gone.is_empty() {
+                        self.status_message.push_str(" | ");
+                        self.status_message.push_str(&fmt(
+                            t.get(TranslationKey::UpdatesGone),
+                            &[&report.gone.len().to_string()],
+                        ));
+                    }
+                    self.save_previous_versions(&report);
+                    self.mod_updates = Some(report);
+                }
+                Err(e) => self.status_message = fmt(t.get(TranslationKey::UpdatesError), &[&e]),
             }
         }
         self.poll_saves();
-        if let Some(rx) = &self.rescan_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.rescan_rx = None;
-                self.apply_rescan(res);
+        match take_finished(&mut self.rescan_rx) {
+            Some(Ok(res)) => self.apply_rescan(res),
+            // The mods read before stay. Not read again by itself, or it would never end.
+            Some(Err(TaskLost)) => {
+                self.scan_took = self.scan_started.elapsed();
+                self.status_is_count = false;
+                self.rescan_keep_status = false;
+                self.status_message = task_lost();
+                if std::mem::take(&mut self.rescan_again) {
+                    self.rescan_mods();
+                }
             }
+            None => {}
         }
         self.poll_translation_search();
-        if let Some(rx) = &self.steam_progress_rx {
-            let t = self.i18n;
-            while let Ok(prog) = rx.try_recv() {
-                self.status_message = if prog.bytes_total > 0 || prog.installed > 0 {
-                    fmt(
-                        t.get(TranslationKey::SteamDownloadProgress),
-                        &[
-                            &prog.installed.to_string(),
-                            &prog.total.to_string(),
-                            &prog.percent().to_string(),
-                        ],
-                    )
-                } else {
-                    fmt(
-                        t.get(TranslationKey::SteamDownloadProgressNoPct),
-                        &[&prog.installed.to_string(), &prog.total.to_string()],
-                    )
-                };
-                self.steam_progress = Some(prog);
-            }
+        // Before the queue is told whether mods are being deleted.
+        self.poll_delete_job();
+        self.poll_steam_queue();
+        self.poll_mod_watch();
+        if let Some(msg) = take_finished(&mut self.steam_rx) {
+            self.status_message = msg.unwrap_or_else(|TaskLost| task_lost());
         }
-        if let Some(rx) = &self.steam_rx {
-            if let Ok(msg) = rx.try_recv() {
-                self.steam_rx = None;
-                self.steam_progress_rx = None;
-                let installed = self.steam_progress.take().map_or(0, |p| p.installed);
-                self.status_message = msg;
-                if installed > 0 {
-                    self.rescan_mods_keep_status();
-                }
-            }
+        if let Some(res) = take_finished(&mut self.rules_rx) {
+            self.finish_rules_update(res.unwrap_or_else(|TaskLost| Err(task_lost())));
         }
-        if let Some(rx) = &self.rules_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.rules_rx = None;
-                self.finish_rules_update(res);
-            }
-        }
-        if let Some(rx) = &self.analyzer.rx {
-            if let Ok(report) = rx.try_recv() {
-                self.analyzer.rx = None;
-                // F9 / F11 are recorded only from the launch watcher, once the game has
-                // closed: a log analyzed by hand may be of a game still loading.
-                if !std::mem::take(&mut self.analyzer.silent) {
-                    self.status_message = self.crash_summary_text(&report);
-                }
-                self.analyzer.report = Some(report);
-                self.analyzer.companion_report = crate::companion_report::load();
-                self.analyzer.tick_profile = crate::tick_profile::load();
-            }
-        }
-        if let Some(rx) = &self.launch_watch_rx {
-            if let Ok(opt_report) = rx.try_recv() {
-                self.launch_watch_rx = None;
-                if let Some(report) = opt_report {
-                    self.handle_verified_launch_report(&report);
-                    self.status_message = self.crash_summary_text(&report);
+        if let Some(result) = take_finished(&mut self.analyzer.rx) {
+            // F9 / F11 are recorded only from the launch watcher, once the game has
+            // closed: a log analyzed by hand may be of a game still loading.
+            let silent = std::mem::take(&mut self.analyzer.silent);
+            match result {
+                Ok(report) => {
+                    if !silent {
+                        self.status_message = self.crash_summary_text(&report);
+                    }
                     self.analyzer.report = Some(report);
-                    self.analyzer.companion_report = crate::companion_report::load();
-                    self.analyzer.tick_profile = crate::tick_profile::load();
+                    self.analyzer.reload_companion_files(self.mods_config_path.as_deref());
                 }
+                Err(TaskLost) if !silent => self.status_message = task_lost(),
+                Err(TaskLost) => {}
             }
+        }
+        match take_finished(&mut self.launch_watch_rx) {
+            Some(Ok(Some(report))) => {
+                self.handle_verified_launch_report(&report);
+                self.status_message = self.crash_summary_text(&report);
+                self.analyzer.report = Some(report);
+                self.analyzer.reload_companion_files(self.mods_config_path.as_deref());
+            }
+            Some(Err(TaskLost)) => {
+                self.game_launch_time = None;
+                self.status_message = task_lost();
+            }
+            Some(Ok(None)) | None => {}
         }
         self.poll_bisect_watch();
-        if let Some(rx) = &self.delete_rx {
-            if let Ok(done) = rx.try_recv() {
-                self.delete_rx = None;
-                self.status_message = done.message;
-                if let Some((kind, targets)) = self.delete_job.take() {
-                    self.finish_delete_job(kind, targets, done.steam_ok);
-                }
-                self.rescan_mods_keep_status();
-            }
+        if let Some(msg) = take_finished(&mut self.cache_rx) {
+            self.status_message = msg.unwrap_or_else(|TaskLost| task_lost());
         }
-        if let Some(rx) = &self.cache_rx {
-            if let Ok(msg) = rx.try_recv() {
-                self.cache_rx = None;
-                self.status_message = msg;
-            }
+        if let Some(msg) = take_finished(&mut self.legacy_rx) {
+            self.status_message = msg.unwrap_or_else(|TaskLost| task_lost());
         }
-        if let Some(rx) = &self.legacy_rx {
-            if let Ok(msg) = rx.try_recv() {
-                self.legacy_rx = None;
-                self.status_message = msg;
-            }
-        }
-        if let Some(rx) = &self.modpacks.collection_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.modpacks.collection_rx = None;
-                self.finish_collection_import(res);
-            }
+        if let Some(res) = take_finished(&mut self.modpacks.collection_rx) {
+            self.finish_collection_import(res.unwrap_or_else(|TaskLost| Err(task_lost())));
         }
         self.poll_batch_search();
         self.poll_name_search();
@@ -1394,16 +1482,34 @@ impl App {
         self.poll_last_good_diff();
         self.poll_last_good_save();
         self.poll_save_backup();
-        if let Some(rx) = &self.update_rx {
-            if let Ok(res) = rx.try_recv() {
-                self.update_rx = None;
-                // Offline (None): keep what the cache said.
-                if let Some(latest) = res {
-                    let newer = crate::update_check::is_newer(&latest.tag, crate::update_check::current_version());
-                    self.update_available = (newer && self.check_updates).then_some(latest);
-                }
-            }
+        // Offline (None): keep what the cache said.
+        if let Some(Ok(Some(latest))) = take_finished(&mut self.update_rx) {
+            let newer = crate::update_check::is_newer(&latest.tag, crate::update_check::current_version());
+            self.update_available = (newer && self.check_updates).then_some(latest);
         }
+    }
+
+    fn poll_delete_job(&mut self) {
+        let Some(result) = take_finished(&mut self.delete_rx) else {
+            return;
+        };
+        self.steam_queue.hold(false);
+        // Broken down half-way: what is gone from the disk is gone, nothing more is assumed.
+        let done = result.unwrap_or_else(|TaskLost| DeleteDone {
+            message: task_lost(),
+            steam_ok: false,
+            ..Default::default()
+        });
+        self.status_message.clone_from(&done.message);
+        if let Some((kind, targets)) = self.delete_job.take() {
+            self.finish_delete_job(kind, targets, &done);
+        }
+        // Steam did not take it: the modpack stays too, to try again.
+        if let Some(pack) = self.deleting_pack.take().filter(|_| done.steam_ok) {
+            self.forget_pack(&pack);
+            self.status_message.clone_from(&done.message);
+        }
+        self.rescan_mods_keep_status();
     }
 
     /// The load order differs from ModsConfig.xml on disk.
@@ -1432,13 +1538,7 @@ impl App {
             .map(|(i, m)| (m.package_id.to_lowercase(), i))
             .collect();
         for (i, m) in self.all_mods.iter().enumerate() {
-            if let Some(ws_id) = m.steam_item_id.clone().or_else(|| {
-                m.dir_path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .filter(|n| crate::modlists::is_workshop_id(n))
-                    .map(str::to_string)
-            }) {
+            if let Some(ws_id) = workshop_id_of(m) {
                 self.mod_index.entry(format!("workshop.{ws_id}")).or_insert(i);
             }
         }
@@ -1537,6 +1637,21 @@ pub fn lookup_mod<'a>(
         .or_else(|| lower.strip_suffix("_steam").and_then(|base| index.get(base)))
         .and_then(|&i| mods.get(i))
 }
+
+/// Half-second looks for a game that was just started.
+const GAME_START_TRIES: u32 = if cfg!(test) { 1 } else { 40 };
+
+/// Verbose logging off again after a measured launch, unless the game runs: it would overwrite
+/// Prefs.xml (then the manager's next start does it).
+fn end_measured_launch() {
+    if crate::game_install::game_pid().is_none() {
+        crate::load_profile::finish_measured_launch();
+    }
+}
+
+/// How often and how long a ModsConfig.xml that can't be read is tried again.
+const CONFIG_READ_TRIES: u8 = 5;
+const CONFIG_READ_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Active list after a rescan: an unsaved load order survives (rescan button, mod deleted, …);
 /// without unsaved changes, or when another ModsConfig.xml was picked, the file wins, so
@@ -1737,18 +1852,35 @@ impl App {
     pub fn set_game_path(&mut self, folder: PathBuf) {
         self.custom_game_path = Some(folder.clone());
         self.steam_paths.set_game_dir(folder);
+        self.forget_saves_and_history();
         self.rescan_mods();
+    }
+
+    /// Another folder: its saves are other ones, and "undo" must not bring back a list of the
+    /// old one.
+    fn forget_saves_and_history(&mut self) {
+        self.saves.list.clear();
+        // A list of the old folder may still be on its way.
+        self.saves.rx = None;
+        self.saves.loaded_at = None;
+        self.saves.selected = None;
+        self.saves.dialog = None;
+        self.active_history = ActiveHistory::default();
+        // Otherwise the list that comes with the new folder would count as an edit.
+        self.active_history.settle(&self.active_mods);
     }
 
     pub fn set_workshop_path(&mut self, folder: PathBuf) {
         self.custom_workshop_path = Some(folder.clone());
         self.steam_paths.workshop_path = Some(folder);
+        self.forget_saves_and_history();
         self.rescan_mods();
     }
 
     pub fn set_mods_config_path(&mut self, file: PathBuf) {
         self.custom_config_path = Some(file.clone());
         self.mods_config_path = Some(file);
+        self.forget_saves_and_history();
         self.reload_active_from_disk = true;
         self.rescan_mods();
     }
@@ -1760,6 +1892,7 @@ impl App {
         self.custom_config_path = None;
         self.steam_paths = detect_steam_paths();
         self.mods_config_path = get_default_mods_config_path();
+        self.forget_saves_and_history();
         self.reload_active_from_disk = true;
         self.rescan_mods();
     }
@@ -1852,6 +1985,9 @@ impl App {
             .to_string();
         }
 
+        self.watch_mod_folders();
+        self.scanned_mods = self.mod_watch.seen().map(|(mods, _)| mods);
+        self.scan_started = std::time::Instant::now();
         let workshop = self.steam_paths.workshop_path.clone();
         let local = self.steam_paths.local_mods_path.clone();
         let data = self.steam_paths.game_data_path.clone();
@@ -1876,10 +2012,101 @@ impl App {
         }));
     }
 
+    fn watch_mod_folders(&self) {
+        let dirs = [&self.steam_paths.workshop_path, &self.steam_paths.local_mods_path];
+        self.mod_watch.set_dirs(dirs.map(|d| d.as_deref()));
+    }
+
+    /// Reads the mods again when they changed on disk by themselves (a download, a removal,
+    /// anything outside the manager): soon after it's over, now and then while it goes on.
+    fn poll_mod_watch(&mut self) {
+        self.watch_mod_folders();
+        if self.rescan_rx.is_some() {
+            return;
+        }
+        let Some((mods, changed)) = self.mod_watch.seen() else {
+            return;
+        };
+        let Some(scanned) = &self.scanned_mods else {
+            // The first look: the mods were read just before it.
+            self.scanned_mods = Some(mods);
+            return;
+        };
+        if Arc::ptr_eq(scanned, &mods) || *scanned == mods {
+            return;
+        }
+        // Not under the user's hand, nor under a job on the mods' files.
+        let dragging = self.repaint_ctx.as_ref().is_some_and(|c| c.dragged_id().is_some());
+        let busy = dragging || self.delete_rx.is_some() || self.optimizer_busy();
+        // These orders measure every mod's folder after each reading: once, at the end.
+        let costly = matches!(self.inactive_sort, InactiveSort::Size | InactiveSort::Added);
+        let wait_for_end = costly && changed < std::time::Duration::from_secs(10);
+        if !busy && !wait_for_end && crate::mod_watch::rescan_due(changed, self.scan_started.elapsed(), self.scan_took)
+        {
+            self.status_is_count = self.status_message == self.mods_count_status();
+            self.rescan_mods_keep_status();
+        } else if let Some(ctx) = &self.repaint_ctx {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// Reads the enabled mods from ModsConfig.xml. When it can't be read, the list stays as it
+    /// was and the file is read again a little later (the game may be writing it right now).
+    fn read_config(&mut self, tries_left: u8) -> Result<(), String> {
+        let Some(config_p) = self.mods_config_path.clone() else {
+            self.config_unread = None;
+            return Ok(());
+        };
+        // Keep IDs that were not found on disk: they stay in ModsConfig.xml on save
+        // and are shown as "not on disk" instead of being silently dropped.
+        let on_disk = match read_active_mods(&config_p) {
+            Ok(on_disk) => on_disk,
+            Err(e) => {
+                self.config_unread = Some((std::time::Instant::now() + CONFIG_READ_PAUSE, tries_left));
+                return Err(e);
+            }
+        };
+        self.config_unread = None;
+        if let Some(list) = active_after_rescan(self.has_unsaved_changes(), self.reload_active_from_disk, &on_disk) {
+            // Read from disk, not an edit: nothing to undo.
+            self.active_history.settle(&list);
+            self.active_mods = list;
+        }
+        self.reload_active_from_disk = false;
+        self.remember_saved_order(&on_disk);
+        Ok(())
+    }
+
+    /// Another try at a ModsConfig.xml that could not be read.
+    fn poll_config_unread(&mut self) {
+        let Some((at, tries_left)) = self.config_unread else {
+            return;
+        };
+        // A running scan reads it at its end.
+        if tries_left == 0 || self.rescan_rx.is_some() {
+            return;
+        }
+        if std::time::Instant::now() < at {
+            if let Some(ctx) = &self.repaint_ctx {
+                ctx.request_repaint_after(CONFIG_READ_PAUSE);
+            }
+            return;
+        }
+        match self.read_config(tries_left - 1) {
+            Ok(()) => {
+                self.validate_deps();
+                self.status_message = self.mods_count_status();
+            }
+            Err(e) => self.status_message = e,
+        }
+    }
+
     fn apply_rescan(&mut self, res: RescanResult) {
+        self.scan_took = self.scan_started.elapsed();
         // Overrides may have changed while scanning: apply the current ones.
         let mut mods = res.mods;
         crate::categories::assign_categories(&mut mods, &self.category_overrides);
+        let before = workshop_ids_of(&self.all_mods);
         self.all_mods = mods;
         // Sizes and dates of the old folders: loaded again for the chosen order.
         self.mod_sizes = None;
@@ -1902,24 +2129,20 @@ impl App {
                 .cleanup_unreferenced(&previews);
         });
 
-        if let Some(config_p) = self.mods_config_path.clone() {
-            // Keep IDs that were not found on disk: they stay in ModsConfig.xml on save
-            // and are shown as "not on disk" instead of being silently dropped.
-            let on_disk = load_active_mods(&config_p);
-            if let Some(list) = active_after_rescan(self.has_unsaved_changes(), self.reload_active_from_disk, &on_disk)
-            {
-                // Read from disk, not an edit: nothing to undo.
-                self.active_history.settle(&list);
-                self.active_mods = list;
-            }
-            self.reload_active_from_disk = false;
-            self.remember_saved_order(&on_disk);
-        }
+        let config_error = self.read_config(CONFIG_READ_TRIES).err();
+        self.forget_gone_mods(&before);
 
         self.update_companion_if_outdated();
         self.validate_deps();
         if std::mem::take(&mut self.translations.batch_search_after_scan) {
             self.start_batch_translation_search();
+        }
+        if std::mem::take(&mut self.pack_delete_after_scan) {
+            self.load_downloaded_collections();
+            if let Some(id) = self.workshop.downloaded.first().map(|i| i.id.clone()) {
+                self.workshop.selected = Some(id.clone());
+                self.request_pack_delete(pack_delete::Pack::Collection(id));
+            }
         }
         if std::mem::take(&mut self.bisect.open_after_scan) {
             self.open_bisect();
@@ -1941,16 +2164,55 @@ impl App {
             }
         }
         self.name_search_when_ready();
-        if self.rescan_keep_status {
-            self.rescan_keep_status = false;
-        } else {
+        let renew_count = std::mem::take(&mut self.status_is_count);
+        if !std::mem::take(&mut self.rescan_keep_status) || renew_count {
             self.status_message = self.mods_count_status();
+        }
+        if let Some(e) = config_error {
+            self.status_message = e;
         }
 
         if self.rescan_again {
             self.rescan_again = false;
             self.rescan_mods();
         }
+    }
+
+    /// After a rescan: nothing is kept about mods that are gone. `before`: the Workshop IDs on
+    /// disk until now.
+    fn forget_gone_mods(&mut self, before: &HashSet<String>) {
+        let items: HashSet<String> = self.all_mods.iter().filter_map(workshop_id_of).collect();
+        if items.is_subset(before) {
+            if let Some(stats) = self.workshop_stats.as_mut() {
+                stats.retain(|id, _| items.contains(id));
+            }
+        } else {
+            // New mods: asked about with the others. An answer still on its way lacks them.
+            self.workshop_stats = None;
+            self.workshop_stats_rx = None;
+            if self.inactive_sort.needs_workshop() {
+                self.set_inactive_sort(self.inactive_sort);
+            }
+        }
+
+        let installed: HashSet<String> = self.all_mods.iter().map(|m| m.package_id.to_lowercase()).collect();
+        if let Some(report) = self.mod_updates.as_mut() {
+            report.mods.retain(|id, _| installed.contains(id));
+            report.gone.retain(|id, _| installed.contains(id));
+            report.not_for_game.retain(|id, _| installed.contains(id));
+            if report.outdated_count() == 0 {
+                self.filter_updates = false;
+            }
+        }
+
+        // A mod that is enabled has its row also when it isn't on disk.
+        let active: HashSet<String> = self.active_mods.iter().map(|id| id.to_lowercase()).collect();
+        let has_row = |id: &String| {
+            let id = id.to_lowercase();
+            installed.contains(&id) || active.contains(&id)
+        };
+        self.selected_mod_ids.retain(has_row);
+        self.selected_mod_id = self.selected_mod_id.take().filter(has_row);
     }
 
     pub fn validate_deps(&mut self) {
@@ -2076,6 +2338,16 @@ impl App {
             .to_string();
             return false;
         };
+        // The list on the screen isn't the one of this file, so it must not replace it.
+        if self.config_unread.is_some() && self.reload_active_from_disk {
+            self.status_message = match self.read_config(0) {
+                // The list has just changed to the one of the file: there is nothing to save yet.
+                Ok(()) => self.mods_count_status(),
+                Err(e) => e,
+            };
+            self.validate_deps();
+            return false;
+        }
         match save_active_mods(&config_p, &self.active_mods) {
             Ok(_) => {
                 let saved = self.active_mods.clone();
@@ -2201,11 +2473,17 @@ impl App {
     }
 
     fn poll_changelog(&mut self) {
-        let Some(rx) = &self.changelog_rx else { return };
-        let Ok((id, installed, notes)) = rx.try_recv() else {
-            return;
+        let (id, installed, notes) = match take_finished(&mut self.changelog_rx) {
+            Some(Ok(loaded)) => loaded,
+            // The job of the window that is open: an older one's receiver was replaced.
+            Some(Err(TaskLost)) => {
+                if let Some(window) = self.changelog.as_mut() {
+                    window.notes = Some(Err(task_lost()));
+                }
+                return;
+            }
+            None => return,
         };
-        self.changelog_rx = None;
         if let Some(window) = self.changelog.as_mut().filter(|w| w.workshop_id == id) {
             window.installed = installed;
             window.notes = Some(notes);
@@ -2281,63 +2559,175 @@ impl App {
             return;
         }
         let t = self.i18n;
-        let Some(dll) = self.steam_paths.steam_dll_path.clone() else {
+        if self.steam_paths.steam_dll_path.is_none() {
             self.status_message = fmt(t.get(TranslationKey::SetsNoSteamDll), &[crate::platform::STEAM_API_LIB]);
             return;
-        };
+        }
         self.status_message = fmt(t.get(TranslationKey::SetsSubscribing), &[&ids.len().to_string()]);
-        self.start_steam_client_download(dll, ids, reinstall);
+        self.start_steam_client_download(ids, reinstall);
     }
 
-    fn start_steam_client_download(&mut self, dll: PathBuf, ids: Vec<String>, force_download: bool) {
-        let t = self.i18n;
-        // A flag of its own: a wait stopped just before keeps its "stop" even if it has not
-        // looked at it yet.
-        self.steam_stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_flag = self.steam_stop_flag.clone();
-        let (prog_tx, prog_rx) = channel();
+    /// Hands the items to the background queue (`steam_queue`), which downloads them through
+    /// the Steam client and sees the download through.
+    fn start_steam_client_download(&mut self, ids: Vec<String>, force_download: bool) {
         self.steam_progress = Some(crate::steam::SteamDownloadProgress {
-            installed: 0,
             total: ids.len(),
-            bytes_done: 0,
-            bytes_total: 0,
             active: true,
+            ..Default::default()
         });
-        self.steam_progress_rx = Some(prog_rx);
-        let ctx = self.repaint_ctx.clone();
-        self.steam_rx = Some(self.spawn_task(move || {
-            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-            let mut on_prog = |prog: crate::steam::SteamDownloadProgress| {
-                let _ = prog_tx.send(prog);
-                if let Some(ctx) = &ctx {
-                    ctx.request_repaint();
-                }
-            };
-            match crate::steam::subscribe_workshop_items_with_progress(
-                &dll,
-                &refs,
-                Some(stop_flag),
-                force_download,
-                &mut on_prog,
-            ) {
-                Ok((_accepted, installed)) if installed > 0 => fmt(
-                    t.get(TranslationKey::SteamDownloadFinished),
-                    &[&installed.to_string(), &ids.len().to_string()],
-                ),
-                Ok((accepted, _)) => fmt(t.get(TranslationKey::SetsSubscribed), &[&accepted.to_string()]),
-                Err(e) => fmt(t.get(TranslationKey::SetsSubscribeError), &[&e]),
-            }
-        }));
+        self.workshop.requested.extend(ids.iter().cloned());
+        self.steam_queue.set_dll(self.steam_queue_dll().as_deref());
+        self.steam_queue.download(&ids, force_download);
     }
 
-    /// S1: Stops waiting for Steam client downloads to finish, releasing the Steam API session.
+    /// The library the queue may reach Steam through: none while SteamCMD does the downloads.
+    fn steam_queue_dll(&self) -> Option<PathBuf> {
+        (!self.steamcmd_active())
+            .then(|| self.steam_paths.steam_dll_path.clone())
+            .flatten()
+    }
+
+    /// Stops the download for good: what Steam has taken, it still downloads by itself.
     pub fn stop_steam_wait(&mut self) {
-        self.steam_stop_flag.store(true, Ordering::Relaxed);
+        self.steam_queue.cancel_downloads();
+        self.workshop.requested.clear();
         self.steam_rx = None;
-        self.steam_progress_rx = None;
         self.steam_progress = None;
         self.status_message = self.i18n.get(TranslationKey::SteamStoppedWaiting).to_string();
         self.rescan_mods_keep_status();
+    }
+
+    /// What the background queue has to say (called every frame).
+    fn poll_steam_queue(&mut self) {
+        use crate::steam_queue::Event;
+        let dll = self.steam_queue_dll();
+        self.steam_queue.set_dll(dll.as_deref());
+        self.steam_queue.hold(self.delete_rx.is_some());
+        let t = self.i18n;
+        while let Some(event) = self.steam_queue.next_event() {
+            match event {
+                Event::Progress(prog) => {
+                    self.status_message = if prog.bytes_total > 0 || prog.installed > 0 {
+                        fmt(
+                            t.get(TranslationKey::SteamDownloadProgress),
+                            &[
+                                &prog.installed.to_string(),
+                                &prog.total.to_string(),
+                                &prog.percent().to_string(),
+                            ],
+                        )
+                    } else {
+                        fmt(
+                            t.get(TranslationKey::SteamDownloadProgressNoPct),
+                            &[&prog.installed.to_string(), &prog.total.to_string()],
+                        )
+                    };
+                    self.steam_progress = Some(prog);
+                }
+                Event::Session {
+                    installed,
+                    refused,
+                    left,
+                    goes_on,
+                    error,
+                } => {
+                    self.steam_progress = None;
+                    self.workshop.requested = self.steam_queue.download_ids();
+                    let mut msg = if left == 0 {
+                        tr!(
+                            "Загрузка в Steam завершена, установлено модов: {}",
+                            "Steam download finished, mods installed: {}",
+                            "Steam 下载完成，已安装模组：{}",
+                            installed
+                        )
+                    } else if goes_on {
+                        tr!(
+                            "Осталось скачать модов: {} — загрузка продолжится сама",
+                            "Mods left to download: {} — the download goes on by itself",
+                            "剩余待下载模组：{} — 将自动继续下载",
+                            left
+                        )
+                    } else {
+                        tr!(
+                            "Осталось скачать модов: {}. Steam не отвечает: загрузка продолжится при следующем запуске менеджера",
+                            "Mods left to download: {}. Steam does not answer: the download goes on at the manager's next start",
+                            "剩余待下载模组：{}。Steam 没有响应：下次启动管理器时继续下载",
+                            left
+                        )
+                    };
+                    if refused > 0 {
+                        msg.push_str(&tr!(
+                            " | Удалены или скрыты в Workshop: {}",
+                            " | Deleted or hidden on the Workshop: {}",
+                            " | 在创意工坊中已删除或隐藏：{}",
+                            refused
+                        ));
+                    }
+                    if let Some(e) = error {
+                        msg = format!("{} | {msg}", fmt(t.get(TranslationKey::SetsSubscribeError), &[&e]));
+                    }
+                    self.status_message = msg;
+                    if installed > 0 {
+                        self.rescan_mods_keep_status();
+                    }
+                }
+                Event::Cancelled => {
+                    self.steam_progress = None;
+                    self.rescan_mods_keep_status();
+                }
+                Event::WaitsForRemoval { left, taken } if taken > 0 => {
+                    self.status_message = tr!(
+                        "Steam удаляет одни моды и докачивает другие одной пачкой: появятся все сразу (осталось: {})",
+                        "Steam removes some mods and downloads the others in one go: they all appear at once (left: {})",
+                        "Steam 正在一次性删除部分模组并下载其余模组：将同时出现（剩余：{}）",
+                        left
+                    );
+                }
+                Event::WaitsForRemoval { left, .. } => {
+                    self.status_message = tr!(
+                        "Steam удаляет файлы других модов, потом начнётся загрузка (модов: {})",
+                        "Steam is removing the files of other mods, the download starts after that (mods: {})",
+                        "Steam 正在删除其他模组的文件，之后开始下载（模组：{}）",
+                        left
+                    );
+                }
+                Event::WaitsForGame { left } => {
+                    self.status_message = tr!(
+                        "Осталось скачать модов: {} — загрузка продолжится после закрытия игры",
+                        "Mods left to download: {} — the download goes on once the game closes",
+                        "剩余待下载模组：{} — 关闭游戏后继续下载",
+                        left
+                    );
+                }
+                Event::Removed { done, left: 0 } => {
+                    self.status_message = tr!(
+                        "Steam удалил файлы модов: {}",
+                        "Steam removed the files of mods: {}",
+                        "Steam 已删除模组文件：{}",
+                        done
+                    );
+                    self.rescan_mods_keep_status();
+                }
+                Event::Removed { done, left } => {
+                    self.status_message = tr!(
+                        "Steam удаляет файлы модов: {} из {}",
+                        "Steam is removing the files of mods: {} of {}",
+                        "Steam 正在删除模组文件：{} / {}",
+                        done,
+                        done + left
+                    );
+                }
+                Event::NotRemoved(n) => {
+                    self.status_message = tr!(
+                        "Steam так и не удалил файлы модов: {}. Перезапустите Steam",
+                        "Steam has not removed the files of mods: {}. Restart Steam",
+                        "Steam 仍未删除模组文件：{}。请重启 Steam",
+                        n
+                    );
+                    self.rescan_mods_keep_status();
+                }
+            }
+        }
     }
 
     /// The game's Mods folder, where links to downloaded mods go.
@@ -2391,8 +2781,7 @@ impl App {
         self.name_search_stop.store(true, Ordering::Relaxed);
         let stop = Arc::new(AtomicBool::new(false));
         self.name_search_stop = stop.clone();
-        let installed: std::collections::HashSet<String> =
-            self.all_mods.iter().filter_map(|m| m.steam_item_id.clone()).collect();
+        let installed = workshop_ids_of(&self.all_mods);
         self.name_search = Some(crate::name_search::NameSearch::new(source, wanted.clone()));
         let (tx, rx) = channel();
         self.name_search_rx = Some(rx);
@@ -2400,6 +2789,8 @@ impl App {
         let route = self.workshop_route();
         std::thread::spawn(move || {
             use std::sync::atomic::AtomicUsize;
+            let _repaint = repaint_on_drop(ctx.clone());
+            let tx = tx;
             let next = AtomicUsize::new(0);
             std::thread::scope(|s| {
                 for _ in 0..3 {
@@ -2422,9 +2813,6 @@ impl App {
                 }
             });
             let _ = tx.send(NameSearchMsg::Done);
-            if let Some(ctx) = &ctx {
-                ctx.request_repaint();
-            }
         });
     }
 
@@ -2458,8 +2846,8 @@ impl App {
 
     fn poll_name_search(&mut self) {
         let Some(rx) = &self.name_search_rx else { return };
-        let mut done = false;
-        while let Ok(msg) = rx.try_recv() {
+        let (messages, mut done) = drain(rx);
+        for msg in messages {
             let Some(search) = self.name_search.as_mut() else { break };
             match msg {
                 NameSearchMsg::Found(i, matches) => search.set_matches(i, matches),
@@ -2477,7 +2865,7 @@ impl App {
 
     /// Subscribes to the ticked items of the "find by name" window in one Steam session.
     pub fn subscribe_name_search_checked(&mut self) {
-        if self.steam_rx.is_some() {
+        if self.steam_busy() {
             return;
         }
         let Some(search) = self.name_search.as_mut() else {
@@ -2510,6 +2898,20 @@ impl App {
     /// The tabs the side bar shows, as the user set them up in Settings (Settings always).
     pub fn visible_tabs(&self) -> Vec<AppTab> {
         AppTab::ALL.into_iter().filter(|tab| self.tab_visible(*tab)).collect()
+    }
+
+    /// Counts next to the tabs' names: active mods, modpacks, saves; mods with a newer
+    /// Workshop version light up the Workshop item.
+    fn nav_count(&self, tab: AppTab) -> Option<(usize, bool)> {
+        let outdated = || self.mod_updates.as_ref().map_or(0, |r| r.outdated_count());
+        let (n, alert) = match tab {
+            AppTab::Mods => return Some((self.active_mods.len(), false)),
+            AppTab::Sets => (self.modpacks.lists.len(), false),
+            AppTab::Saves => (self.saves.list.len(), false),
+            AppTab::Workshop => (outdated(), true),
+            _ => return None,
+        };
+        (n > 0).then_some((n, alert))
     }
 
     /// A tab's name.
@@ -2937,22 +3339,28 @@ impl App {
     // ----- Watching the game after a launch -----
 
     /// Spawns a background task that waits for RimWorld to exit and then analyzes a fresh Player.log.
-    fn spawn_game_log_watch(&self) -> Option<Receiver<Option<LogReport>>> {
-        let log_target = self
-            .analyzer
-            .custom_log_path
-            .clone()
-            .or_else(|| detect_rimworld_log_paths().into_iter().next().map(|(_, p)| p));
-        let path = log_target?;
+    /// It is also what ends a measured launch, so it runs even when there is no log yet.
+    fn spawn_game_log_watch(&self) -> Receiver<Option<LogReport>> {
+        let custom_log = self.analyzer.custom_log_path.clone();
+        let find_log = move || {
+            custom_log
+                .clone()
+                .or_else(|| detect_rimworld_log_paths().into_iter().next().map(|(_, p)| p))
+        };
         let mods = self.all_mods.clone();
         let launched_at = std::time::SystemTime::now()
             .checked_sub(std::time::Duration::from_secs(2))
             .unwrap_or(std::time::UNIX_EPOCH);
         let launch_clock = std::time::Instant::now();
-        Some(self.spawn_task(move || {
+        self.spawn_task(move || {
+            // A measured launch: verbose logging off again, however the watch ends. Not while
+            // the game runs: it would overwrite Prefs.xml (then the manager's next start does it).
+            let measured = OnDrop(end_measured_launch);
+            // The game may make its first log only now.
+            let mut live_log = find_log();
             // Wait up to 20 s for RimWorld to appear in the process list.
             let mut pid = None;
-            for _ in 0..40 {
+            for _ in 0..GAME_START_TRIES {
                 pid = crate::game_install::game_pid();
                 if pid.is_some() {
                     break;
@@ -2977,11 +3385,15 @@ impl App {
                     match crate::game_install::process_stats(pid) {
                         Some(stats) => {
                             last = stats;
+                            if live_log.is_none() {
+                                live_log = find_log();
+                            }
+                            let log_len = live_log.as_ref().and_then(|p| std::fs::metadata(p).ok());
                             let sample = crate::load_time::ProbeSample {
                                 cpu_secs: base.cpu_secs + stats.cpu_secs,
                                 read_bytes: base.read_bytes + stats.read_bytes,
                                 private_bytes: stats.private_bytes,
-                                log_len: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                                log_len: log_len.map_or(0, |m| m.len()),
                                 responsive: stats.responsive,
                             };
                             let secs = launch_clock.elapsed().as_secs_f32();
@@ -3008,8 +3420,8 @@ impl App {
             }
             // Give the game a moment to flush Player.log (and write Prefs.xml) on exit.
             std::thread::sleep(std::time::Duration::from_millis(600));
-            // A measured launch: verbose logging off again, now that the game won't overwrite it.
-            crate::load_profile::finish_measured_launch();
+            drop(measured);
+            let path = find_log()?;
             let fresh = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .is_ok_and(|t| t >= launched_at);
@@ -3020,12 +3432,12 @@ impl App {
             // The companion mod's own time (from the log) beats the guess from outside.
             report.load_time_secs = report.load_time_secs.or(probe.result());
             Some(report)
-        }))
+        })
     }
 
     /// Watches for RimWorld to exit after a normal launch so F9 / F11 only record verified runs.
     fn start_launch_game_watch(&mut self) {
-        self.launch_watch_rx = self.spawn_game_log_watch();
+        self.launch_watch_rx = Some(self.spawn_game_log_watch());
     }
 
     /// Mods related to the selected one (highlighted in both lists).
@@ -3047,7 +3459,7 @@ impl App {
     /// Whether a Steam request (subscribe, check) is running now.
     /// A Steam subscription or a SteamCMD download is running.
     pub fn steam_busy(&self) -> bool {
-        self.steam_rx.is_some() || self.steamcmd.rx.is_some()
+        self.steam_rx.is_some() || self.steamcmd.rx.is_some() || self.steam_queue.downloading()
     }
 
     /// Opens the "History" window with the ModsConfig.xml backups.
@@ -3259,6 +3671,8 @@ impl App {
             kind: DeleteKind::Single,
             ids: vec![m.package_id.clone()],
             names: vec![m.name.clone()],
+            copies: Vec::new(),
+            pack: None,
         };
         self.pending_delete = Some(pending);
     }
@@ -3285,6 +3699,8 @@ impl App {
             kind,
             ids: mods.iter().map(|m| m.package_id.clone()).collect(),
             names: mods.iter().map(|m| m.name.clone()).collect(),
+            copies: Vec::new(),
+            pack: None,
         };
         self.pending_delete = Some(pending);
     }
@@ -3301,12 +3717,20 @@ impl App {
 
     /// After a background deletion: deleted mods leave the active list, unsubscribed ones
     /// too; reinstalled ones stay and are downloaded again.
-    fn finish_delete_job(&mut self, kind: DeleteKind, targets: Vec<DeleteTarget>, steam_ok: bool) {
+    fn finish_delete_job(&mut self, kind: DeleteKind, targets: Vec<DeleteTarget>, done: &DeleteDone) {
         match kind {
             DeleteKind::Unsubscribe => {
-                if steam_ok {
-                    let ids: Vec<String> = targets.into_iter().map(|(id, _, _)| id).collect();
+                if done.steam_ok {
+                    let ids: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
                     remove_mods(&mut self.active_mods, &ids);
+                    let removals = targets.into_iter().filter_map(|(_, dir, ws)| {
+                        let ws = ws?;
+                        let accepted = done.unsubscribed.contains(&ws);
+                        (accepted || done.not_yet.contains(&ws)).then_some(())?;
+                        let id = ws.parse().ok()?;
+                        Some(crate::steam_queue::Removal { id, dir, accepted })
+                    });
+                    self.steam_queue.removing(removals.collect());
                 }
             }
             DeleteKind::Reinstall => {
@@ -3340,22 +3764,25 @@ impl App {
     /// Runs the deletion the user confirmed in the modal window — in the background: the
     /// Steam request and moving big folders to the Recycle Bin take seconds (R4).
     pub fn confirm_pending_delete(&mut self) {
-        let Some(pending) = self.pending_delete.take() else {
-            return;
-        };
+        // Another deletion runs: the question stays, to be answered after it.
         if self.delete_rx.is_some() {
             return;
         }
+        let Some(pending) = self.pending_delete.take() else {
+            return;
+        };
         let targets: Vec<ModInfo> = pending
             .ids
             .iter()
             .filter_map(|id| self.find_mod(id))
             .filter(|m| !self.is_official_mod(m))
             .cloned()
+            .chain(pending.copies.iter().cloned())
             .collect();
         if targets.is_empty() {
             return;
         }
+        self.deleting_pack.clone_from(&pending.pack);
         let steam_paths = self.steam_paths.clone();
         let freezing = matches!(pending.kind, DeleteKind::Freeze | DeleteKind::Unfreeze);
         let mods_dir = self.game_mods_dir();
@@ -3375,7 +3802,16 @@ impl App {
         let done = |message: String| DeleteDone {
             message,
             steam_ok: true,
+            ..Default::default()
         };
+        // Steam is needed for this one, a download goes on after it. And these mods are not
+        // to be downloaded any more (a reinstall asks for them again itself).
+        if !freezing {
+            let ids: Vec<String> = targets.iter().filter_map(workshop_id_of).collect();
+            self.steam_queue.hold(true);
+            self.steam_queue.forget_downloads(&ids);
+            self.steam_queue.interrupt(std::time::Duration::from_secs(5));
+        }
 
         self.delete_rx = Some(self.spawn_task(move || match pending.kind {
             DeleteKind::Freeze | DeleteKind::Unfreeze => {
@@ -3408,10 +3844,19 @@ impl App {
             DeleteKind::Unsubscribe => {
                 let refs: Vec<&ModInfo> = targets.iter().collect();
                 match crate::cleaner::unsubscribe_mods(&refs, &steam_paths) {
-                    Ok(n) => done(fmt(t.get(TranslationKey::ModsUnsubscribed), &[&n.to_string()])),
+                    Ok(unsubscribed) => {
+                        let n = unsubscribed.done.len();
+                        DeleteDone {
+                            message: fmt(t.get(TranslationKey::ModsUnsubscribed), &[&n.to_string()]),
+                            steam_ok: true,
+                            unsubscribed: unsubscribed.done.iter().map(u64::to_string).collect(),
+                            not_yet: unsubscribed.left.iter().map(u64::to_string).collect(),
+                        }
+                    }
                     Err(e) => DeleteDone {
                         message: fmt(t.get(TranslationKey::ModsUnsubscribeFailed), &[&e]),
                         steam_ok: false,
+                        ..Default::default()
                     },
                 }
             }
@@ -3438,7 +3883,11 @@ impl App {
                         err
                     ));
                 }
-                done(msg)
+                DeleteDone {
+                    message: msg,
+                    steam_ok: res.errors.is_empty(),
+                    ..Default::default()
+                }
             }
             DeleteKind::Single => {
                 let m = &targets[0];
@@ -3469,7 +3918,7 @@ impl App {
 
     /// Read-only Steam API diagnostics (Settings): starts the API, counts subscriptions.
     pub fn check_steam_api(&mut self) {
-        if self.steam_rx.is_some() {
+        if self.steam_busy() {
             return;
         }
         let Some(dll) = self.steam_paths.steam_dll_path.clone() else {
@@ -3512,7 +3961,7 @@ impl App {
             self.start_steamcmd_job(vec![item_id.to_string()]);
             return;
         }
-        if let Some(dll) = self.steam_paths.steam_dll_path.clone() {
+        if self.steam_paths.steam_dll_path.is_some() {
             let id = item_id.to_string();
             self.status_message = tr!(
                 "Отправка запроса на подписку #{}...",
@@ -3520,7 +3969,7 @@ impl App {
                 "正在发送订阅请求 #{}...",
                 id
             );
-            self.start_steam_client_download(dll, vec![id], false);
+            self.start_steam_client_download(vec![id], false);
         } else {
             crate::ui::components::open_external(crate::steam::workshop_url(item_id));
             self.status_message = tr!(
@@ -3559,24 +4008,38 @@ impl App {
     }
 
     fn poll_save_backup(&mut self) {
-        let Some(rx) = &self.save_backup_rx else { return };
-        if let Ok(res) = rx.try_recv() {
-            self.save_backup_rx = None;
-            if let Err(e) = res {
-                self.status_message = fmt(self.i18n.get(TranslationKey::SaveBackupFailed), &[&e]);
-            }
+        let Some(res) = take_finished(&mut self.save_backup_rx) else {
+            return;
+        };
+        if let Err(e) = res.unwrap_or_else(|TaskLost| Err(task_lost())) {
+            self.status_message = fmt(self.i18n.get(TranslationKey::SaveBackupFailed), &[&e]);
+        }
+    }
+
+    /// "Measure and play" holds for the launch it was pressed for: once nothing waits to start
+    /// the game (the question was cancelled, the order not saved), it is forgotten.
+    fn settle_measured_launch(&mut self) {
+        let asked = matches!(
+            self.pending_question,
+            Some(PendingQuestion::LaunchUnsaved | PendingQuestion::VramWarning { .. })
+        );
+        if !asked && !self.optimizer.launch_after_vram_check {
+            self.analyzer.measure_next_launch = false;
         }
     }
 
     fn launch_game_now(&mut self) {
         self.backup_latest_save_if_enabled();
-        if std::mem::take(&mut self.analyzer.measure_next_launch) {
+        let measured = std::mem::take(&mut self.analyzer.measure_next_launch);
+        if measured {
             // The game's Prefs.xml lives next to the ModsConfig.xml it reads.
             let config_dir = self.mods_config_path.as_deref().and_then(Path::parent);
             if let Some(Err(e)) = config_dir.map(crate::load_profile::start_measured_launch) {
                 self.status_message = fmt(self.i18n.get(TranslationKey::LoadProfileStartFailed), &[&e]);
             }
         }
+        // A download lets go of Steam for the game, and goes on after it.
+        self.steam_queue.interrupt_for_game();
         let args = self.launch_args();
         match launch_rimworld(&self.steam_paths, &args) {
             Ok(_) => {
@@ -3590,12 +4053,16 @@ impl App {
                 } else {
                     self.active_mods.clone()
                 };
-                if self.bisect.session.is_none() {
+                // The watch is what ends a measured launch, also during a broken-mod search.
+                if self.bisect.session.is_none() || measured {
                     self.start_launch_game_watch();
                 }
                 self.status_message = tr!("RimWorld запущен", "RimWorld started", "RimWorld 已启动").to_string();
             }
             Err(e) => {
+                if measured {
+                    end_measured_launch();
+                }
                 self.status_message = tr!(
                     "Ошибка запуска игры: {}",
                     "Could not start the game: {}",
@@ -3668,70 +4135,10 @@ impl eframe::App for App {
 
         self.poll_background_tasks();
         self.poll_optimizer_tasks();
+        self.poll_optimizer_run();
         if self.optimizer.scan_rx.is_some() || self.optimizer.rollback_rx.is_some() || self.optimizer.vram_rx.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-
-        // Receive background optimizer messages
-        let mut opt_finished = false;
-        if let Some(ref rx) = self.optimizer.rx {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    OptimizationMsg::Progress {
-                        done,
-                        total,
-                        current_file,
-                        ..
-                    } => {
-                        self.optimizer.done = done;
-                        self.optimizer.total = total;
-                        self.optimizer.current_file = current_file;
-                    }
-                    OptimizationMsg::FileError(_) => {
-                        self.optimizer.errors += 1;
-                    }
-                    OptimizationMsg::Done(s) => {
-                        self.optimizer.is_running = false;
-                        let mut msg = tr!(
-                            "Готово: BC7 {}, BC1 {} | оставлено PNG (размер): {} | уже актуально: {} | ошибок: {}",
-                            "Done: BC7 {}, BC1 {} | kept as PNG (size): {} | up to date: {} | errors: {}",
-                            "完成：BC7 {}，BC1 {} | 保留为 PNG（尺寸原因）：{} | 已是最新：{} | 错误：{}",
-                            s.bc7,
-                            s.bc1,
-                            s.skipped,
-                            s.up_to_date,
-                            s.errors
-                        );
-                        if s.sources_backed_up > 0 {
-                            msg.push_str(&tr!(
-                                " | исходников в бэкапе: {}",
-                                " | sources backed up: {}",
-                                " | 已备份源文件：{}",
-                                s.sources_backed_up
-                            ));
-                        }
-                        if s.foreign_dds > 0 {
-                            msg.push_str(&tr!(
-                                " | чужих DDS не тронуто: {}",
-                                " | author DDS left alone: {}",
-                                " | 未处理作者自带 DDS：{}",
-                                s.foreign_dds
-                            ));
-                        }
-                        self.status_message = msg;
-                        opt_finished = true;
-                    }
-                    OptimizationMsg::Cancelled => {
-                        self.optimizer.is_running = false;
-                        self.status_message =
-                            tr!("Оптимизация остановлена", "Optimization stopped", "优化已停止").to_string();
-                    }
-                }
-            }
-        }
-        if opt_finished {
-            self.trigger_vram_check();
         }
 
         // Navigation sidebar: logo, "Play", the tabs as icon + name, Settings at the bottom.
@@ -3743,7 +4150,15 @@ impl eframe::App for App {
             fill: THEME.bg_surface,
             ..Default::default()
         };
-        let nav_w = if compact { 64.0 } else { 212.0 };
+        let tabs = self.visible_tabs();
+        let search_label = tr!("Поиск  (Ctrl+K)", "Search  (Ctrl+K)", "搜索 (Ctrl+K)");
+        let nav_w = if compact {
+            64.0
+        } else {
+            let items = tabs.iter().map(|&tab| (self.tab_name(tab), self.nav_count(tab)));
+            let items = items.chain([(self.tab_name(AppTab::Settings), None), (search_label, None)]);
+            crate::ui::components::side_nav_width(root, items, 20.0, 212.0, 0.25)
+        };
         egui::Panel::left("nav_sidebar")
             .resizable(false)
             .default_size(nav_w)
@@ -3834,15 +4249,19 @@ impl eframe::App for App {
                 });
                 if let (Some(latest), Some(text)) = (self.update_available.clone(), update_text.as_deref()) {
                     ui.add_space(8.0);
+                    let hint = tr!(
+                        "Открыть страницу новой версии на GitHub",
+                        "Open the new version's page on GitHub",
+                        "在 GitHub 上打开新版本页面"
+                    );
+                    let hint = if compact {
+                        format!("{text}\n{hint}")
+                    } else {
+                        hint.to_string()
+                    };
                     let shown = if compact { "↑" } else { text };
-                    if crate::ui::components::tag(ui, shown, THEME.accent_emerald)
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(tr!(
-                            "Открыть страницу новой версии на GitHub",
-                            "Open the new version's page on GitHub",
-                            "在 GitHub 上打开新版本页面"
-                        ))
+                    if crate::ui::components::side_nav_tag(ui, shown, THEME.accent_emerald)
+                        .on_hover_text(hint)
                         .clicked()
                     {
                         crate::ui::components::open_external(&latest.url);
@@ -3851,9 +4270,7 @@ impl eframe::App for App {
                 if let Some(text) = bisect_text.as_deref() {
                     ui.add_space(8.0);
                     let shown = if compact { "?" } else { text };
-                    if crate::ui::components::tag(ui, shown, THEME.accent_amber)
-                        .interact(egui::Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    if crate::ui::components::side_nav_tag(ui, shown, THEME.accent_amber)
                         .on_hover_text(text)
                         .clicked()
                     {
@@ -3863,19 +4280,8 @@ impl eframe::App for App {
                 ui.add_space(14.0);
 
                 // The tabs; Settings goes to the bottom of the bar.
-                let tabs = self.visible_tabs();
                 let name_of = move |tab: AppTab| App::tab_title(t, tab);
                 ui.spacing_mut().item_spacing.y = 2.0;
-                // Counts next to the names: active mods, modpacks, saves; mods with a newer
-                // Workshop version light up the Workshop item.
-                let outdated = self.mod_updates.as_ref().map_or(0, |r| r.outdated_count());
-                let count_of = |tab: AppTab| match tab {
-                    AppTab::Mods => Some((self.active_mods.len(), false)),
-                    AppTab::Sets => Some((self.modpacks.lists.len(), false)).filter(|(n, _)| *n > 0),
-                    AppTab::Saves => Some((self.saves.list.len(), false)).filter(|(n, _)| *n > 0),
-                    AppTab::Workshop => (outdated > 0).then_some((outdated, true)),
-                    _ => None,
-                };
                 let groups: [(String, &[AppTab]); 2] = [
                     (
                         tr!("БИБЛИОТЕКА", "LIBRARY", "库").to_string(),
@@ -3904,7 +4310,7 @@ impl eframe::App for App {
                             name_of(tab),
                             self.current_tab == tab,
                             compact,
-                            count_of(tab),
+                            self.nav_count(tab),
                         )
                         .clicked()
                         {
@@ -3928,7 +4334,6 @@ impl eframe::App for App {
                         self.current_tab = AppTab::Settings;
                     }
                     // Search over the whole app (also Ctrl+K), right above Settings.
-                    let search_label = tr!("Поиск  (Ctrl+K)", "Search  (Ctrl+K)", "搜索 (Ctrl+K)");
                     if crate::ui::components::side_nav_item(ui, ICON_SEARCH, search_label, false, compact, None)
                         .clicked()
                     {
@@ -4010,7 +4415,7 @@ impl eframe::App for App {
                             .color(THEME.text_secondary)
                             .size(12.0),
                     );
-                    if self.steam_progress.is_some() || self.steam_rx.is_some() {
+                    if self.steam_progress.is_some() || self.steam_queue.has_downloads() {
                         ui.add_space(8.0);
                         if crate::ui::components::small_button(
                             ui,
@@ -4087,6 +4492,7 @@ impl eframe::App for App {
         self.render_question(ctx);
         self.render_history_window(ctx);
         self.render_modlist_dialog(ctx);
+        self.render_pack_delete(ctx);
         self.render_save_dialog(ctx);
         crate::ui::view_bisect::render_bisect_window(self, ctx);
         crate::ui::view_name_search::render_name_search_window(self, ctx);
@@ -4107,6 +4513,7 @@ impl App {
             return;
         };
         let t = self.i18n;
+        let idle = self.delete_rx.is_none();
         let mut confirm = false;
         let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
@@ -4157,7 +4564,8 @@ impl App {
                     });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if crate::ui::components::danger_button(ui, t.get(button)).clicked() {
+                    let style = crate::ui::components::ButtonStyle::Danger;
+                    if crate::ui::components::button_if(ui, idle, None, t.get(button), style).clicked() {
                         confirm = true;
                     }
                     if crate::ui::components::secondary_button(ui, t.get(TranslationKey::BtnCancel)).clicked() {
@@ -4420,6 +4828,7 @@ impl App {
             }
             _ => {}
         }
+        self.settle_measured_launch();
     }
 
     /// "History" window: ModsConfig.xml backups with date, size and difference from the
@@ -4599,6 +5008,334 @@ pub fn is_verified_launch_log(
 mod tests {
     use super::*;
 
+    /// A receiver whose job panicked: nothing sent, the channel closed.
+    fn lost<T>() -> Option<Receiver<T>> {
+        Some(channel().1)
+    }
+
+    #[test]
+    fn a_job_that_ended_leaves_no_receiver() {
+        let mut none: Option<Receiver<u8>> = None;
+        assert_eq!(take_finished(&mut none), None);
+        let (tx, rx) = channel();
+        let mut slot = Some(rx);
+        assert_eq!(take_finished(&mut slot), None);
+        assert!(slot.is_some(), "still running");
+        tx.send(1).unwrap();
+        assert_eq!(take_finished(&mut slot), Some(Ok(1)));
+        assert!(slot.is_none());
+        let mut slot: Option<Receiver<u8>> = lost();
+        assert_eq!(take_finished(&mut slot), Some(Err(TaskLost)));
+        assert!(slot.is_none());
+
+        let (tx, rx) = channel();
+        tx.send(1).unwrap();
+        tx.send(2).unwrap();
+        assert_eq!(drain(&rx), (vec![1, 2], false));
+        drop(tx);
+        assert_eq!(drain(&rx), (vec![], true));
+    }
+
+    #[test]
+    fn a_panicking_job_closes_its_channel_before_it_wakes_the_window() {
+        let ctx = egui::Context::default();
+        let (woken_tx, woken) = channel();
+        let woken_tx = std::sync::Mutex::new(woken_tx);
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = woken_tx.lock().unwrap().send(());
+        });
+        let mut app = App::build(None);
+        app.repaint_ctx = Some(ctx);
+        let rx = app.spawn_task(|| -> u8 { panic!("a job breaks down (expected in this test)") });
+        woken
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("woken up");
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn broken_jobs_keep_nothing_busy() {
+        let mut app = App::build(None);
+        // Not the real mods, read in the background.
+        app.rescan_rx = None;
+        app.workshop_stats_rx = lost();
+        app.mod_sizes_rx = lost();
+        app.mod_restore_rx = lost();
+        app.ws_item_rx = lost();
+        app.ws_item_checked = ["1".to_string(), "2".to_string()].into();
+        app.ws_item_titles = [("2".to_string(), "Two".to_string())].into();
+        app.mod_updates_rx = lost();
+        app.steam_rx = lost();
+        app.rules_rx = lost();
+        app.analyzer.rx = lost();
+        app.analyzer.silent = true;
+        app.launch_watch_rx = lost();
+        app.game_launch_time = Some(std::time::SystemTime::now());
+        app.bisect.watch_rx = lost();
+        app.cache_rx = lost();
+        app.legacy_rx = lost();
+        app.modpacks.collection_rx = lost();
+        app.save_backup_rx = lost();
+        app.update_rx = lost();
+        app.saves.rx = lost();
+        app.translations.search_rx = lost();
+        app.translations.batch_rx = lost();
+        app.analyzer.odd_textures_rx = lost();
+        app.analyzer.last_good_rx = lost();
+        app.analyzer.last_good_save_rx = lost();
+        app.workshop.rx = lost();
+        app.workshop.selected = Some("7".into());
+        app.workshop.collection_rx = lost();
+        app.workshop.preview_rx = lost();
+        app.workshop.previews.insert("x".into(), PreviewSlot::Loading);
+        app.changelog = Some(ChangelogWindow {
+            workshop_id: "1".into(),
+            title: String::new(),
+            installed: None,
+            notes: None,
+        });
+        app.changelog_rx = lost();
+        app.name_search = Some(crate::name_search::NameSearch::new(String::new(), Vec::new()));
+        app.name_search_rx = lost();
+        app.poll_background_tasks();
+
+        assert!(app.workshop_stats.is_some() && app.mod_sizes.is_some());
+        assert!(app.workshop_stats_rx.is_none() && app.mod_sizes_rx.is_none() && app.mod_restore_rx.is_none());
+        assert!(!app.workshop_item_gone("1"), "nobody answered about it");
+        assert!(app.ws_item_rx.is_none() && app.mod_updates_rx.is_none() && !app.steam_busy());
+        assert!(app.rules_rx.is_none() && app.cache_rx.is_none() && app.legacy_rx.is_none());
+        assert!(app.analyzer.rx.is_none() && !app.analyzer.silent);
+        assert!(app.launch_watch_rx.is_none() && app.game_launch_time.is_none());
+        assert!(!app.bisect_watching_game() && app.modpacks.collection_rx.is_none());
+        assert!(app.save_backup_rx.is_none() && app.update_rx.is_none() && !app.saves_loading());
+        assert!(app.translations.search_rx.is_none() && !app.is_batch_searching());
+        assert!(!app.odd_textures_counting() && app.analyzer.last_good_rx.is_none());
+        assert!(app.analyzer.last_good_save_rx.is_none());
+        assert!(!app.workshop_loading() && app.workshop.error.is_some());
+        assert!(matches!(&app.workshop.collection, Some((id, Err(_))) if id == "7"));
+        assert!(app.workshop.preview_rx.is_none() && app.workshop.preview_tx.is_none());
+        assert!(matches!(app.workshop.previews["x"], PreviewSlot::Failed));
+        assert!(app.changelog_rx.is_none() && app.changelog.unwrap().notes.unwrap().is_err());
+        assert!(app.name_search_rx.is_none() && !app.name_search.unwrap().running);
+    }
+
+    #[test]
+    fn a_broken_rescan_is_over() {
+        let mut app = App::build(None);
+        app.rescan_rx = lost();
+        app.rescan_keep_status = true;
+        app.rescan_again = false;
+        app.poll_background_tasks();
+        assert!(!app.is_rescanning() && !app.rescan_keep_status);
+    }
+
+    #[test]
+    fn a_broken_deletion_lets_the_queue_go() {
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        app.steam_queue.hold(true);
+        app.delete_rx = lost();
+        app.deleting_pack = Some(pack_delete::Pack::Collection("1".into()));
+        app.active_mods = vec!["a.mod".into()];
+        app.delete_job = Some((
+            DeleteKind::Unsubscribe,
+            vec![("a.mod".into(), PathBuf::from("no_such_folder"), Some("1".into()))],
+        ));
+        app.poll_background_tasks();
+        assert!(app.delete_rx.is_none() && app.delete_job.is_none() && app.deleting_pack.is_none());
+        assert!(!app.steam_queue.held());
+        assert_eq!(app.active_mods, ["a.mod"], "nobody knows whether Steam took it");
+    }
+
+    #[test]
+    fn nothing_is_kept_about_mods_that_are_gone() {
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        let workshop = |id: &str, item: &str| ModInfo {
+            package_id: id.into(),
+            steam_item_id: Some(item.into()),
+            ..Default::default()
+        };
+        let update = |id: &str| crate::mod_updates::ModUpdate {
+            workshop_id: id.into(),
+            outdated: true,
+            estimated: false,
+            newer_supports_game: false,
+            remote_time: 0,
+        };
+        app.all_mods = vec![workshop("A.Stays", "1")];
+        app.active_mods = vec!["not.on.disk".into()];
+        let before: HashSet<String> = ["1".to_string(), "2".to_string()].into();
+        let stats = |id: &str| crate::mod_updates::RemoteItem {
+            time_updated: 0,
+            versions: Vec::new(),
+            title: id.into(),
+            subscriptions: 0,
+            favorited: 0,
+            file_size: 0,
+        };
+        app.workshop_stats = Some(["1", "2"].map(|id| (id.to_string(), stats(id))).into());
+        app.mod_updates = Some(crate::mod_updates::UpdateReport {
+            mods: [("a.gone".to_string(), update("2"))].into(),
+            gone: [("a.gone".to_string(), "2".to_string())].into(),
+            not_for_game: [("a.stays".to_string(), 1), ("a.gone".to_string(), 2)].into(),
+            ..Default::default()
+        });
+        app.filter_updates = true;
+        app.selected_mod_ids = ["A.Stays", "a.gone", "Not.On.Disk"].map(String::from).into();
+        app.selected_mod_id = Some("a.gone".into());
+        app.forget_gone_mods(&before);
+
+        let stats = app.workshop_stats.as_ref().unwrap();
+        assert!(stats.len() == 1 && stats.contains_key("1"));
+        let report = app.mod_updates.as_ref().unwrap();
+        assert!(report.mods.is_empty() && report.gone.is_empty() && !app.filter_updates);
+        assert!(report.not_for_game.len() == 1 && report.not_for_game.contains_key("a.stays"));
+        assert_eq!(
+            app.selected_mod_ids,
+            ["A.Stays", "Not.On.Disk"].map(String::from).into()
+        );
+        assert_eq!(app.selected_mod_id, None);
+
+        // A new mod on disk: the numbers are asked for again when they are needed.
+        app.inactive_sort = InactiveSort::Name;
+        app.forget_gone_mods(&HashSet::new());
+        assert!(app.workshop_stats.is_none() && app.workshop_stats_rx.is_none());
+    }
+
+    #[test]
+    fn another_path_has_other_saves_and_no_undo() {
+        let mut app = App::build(None);
+        app.active_history.settle(&["a".to_string()]);
+        app.active_history.observe(&["b".to_string()]);
+        app.active_mods = vec!["b".into()];
+        assert!(app.active_history.can_undo());
+        app.saves.rx = Some(channel().1);
+        app.saves.loaded_at = Some(std::time::Instant::now());
+        app.saves.selected = Some("Colony".into());
+        app.forget_saves_and_history();
+        assert!(!app.active_history.can_undo());
+        assert!(app.active_history.observe(&app.active_mods).is_none(), "no edit");
+        assert!(!app.saves_loading() && app.saves.loaded_at.is_none() && app.saves.selected.is_none());
+    }
+
+    /// SteamCMD's mods have no subscription, but a Workshop ID: the name of their folder.
+    #[test]
+    fn a_folder_named_by_its_item_has_a_workshop_id() {
+        let local = |dir: &str| ModInfo {
+            dir_path: PathBuf::from(dir),
+            ..Default::default()
+        };
+        assert_eq!(workshop_id_of(&local("Mods/818773962")).as_deref(), Some("818773962"));
+        assert_eq!(workshop_id_of(&local("Mods/My Mod")), None);
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        app.all_mods = vec![ModInfo {
+            package_id: "a.mod".into(),
+            ..local("Mods/818773962")
+        }];
+        app.active_mods = vec!["a.mod".into()];
+        app.rebuild_mod_index();
+        assert_eq!(app.modlist_entries()[0].steam_id.as_deref(), Some("818773962"));
+    }
+
+    #[test]
+    fn a_modpack_from_a_collection_is_compared_by_real_ids() {
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        app.all_mods = vec![ModInfo {
+            package_id: "A.Mod".into(),
+            name: "Mod A".into(),
+            steam_item_id: Some("7".into()),
+            ..Default::default()
+        }];
+        app.duplicate_mods.clear();
+        app.rebuild_mod_index();
+        let list = |name: &str, ids: &[&str], names: &[&str]| crate::modlists::ModList {
+            name: name.into(),
+            path: PathBuf::new(),
+            game_version: None,
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            names: names.iter().map(|s| s.to_string()).collect(),
+            modified: None,
+            steam_ids: HashMap::new(),
+        };
+        let pack = list("Pack", &["ludeon.rimworld", "workshop.7"], &["Core", "Item 7"]);
+        app.saved_active_mods = vec!["ludeon.rimworld".into(), "a.mod".into()];
+        assert!(app.modlist_diff(&pack).is_same());
+        // Not downloaded yet: it stays what it is. Named twice, it is still one mod.
+        let more = list("More", &["workshop.8", "a.mod", "workshop.7"], &["Item 8"]);
+        assert_eq!(app.modlist_diff(&more).added, 1);
+
+        app.modpacks.lists = vec![pack, more];
+        app.active_mods = app.saved_active_mods.clone();
+        app.open_set_compare("Pack", CompareWith::Current);
+        let compare = app.modpacks.compare.take().unwrap();
+        assert!(compare.result.is_same());
+        assert_eq!(compare.names["a.mod"], "Mod A");
+        app.open_set_compare("Pack", CompareWith::Modpack("More".into()));
+        let compare = app.modpacks.compare.take().unwrap();
+        assert_eq!(compare.result.shared, 1);
+        assert_eq!(compare.result.only_second, ["workshop.8"]);
+        assert_eq!(compare.names["workshop.8"], "Item 8");
+    }
+
+    #[test]
+    fn a_question_waits_for_the_deletion_that_runs() {
+        let mut app = App::build(None);
+        let (_tx, rx) = channel();
+        app.delete_rx = Some(rx);
+        app.pending_delete = Some(PendingDelete {
+            kind: DeleteKind::Mods,
+            ids: vec!["a.mod".into()],
+            names: vec!["A".into()],
+            copies: Vec::new(),
+            pack: None,
+        });
+        app.confirm_pending_delete();
+        assert!(app.pending_delete.is_some() && app.delete_rx.is_some());
+    }
+
+    #[test]
+    fn a_cancelled_launch_is_not_measured_later() {
+        let mut app = App::build(None);
+        app.analyzer.measure_next_launch = true;
+        app.pending_question = Some(PendingQuestion::LaunchUnsaved);
+        app.settle_measured_launch();
+        assert!(app.analyzer.measure_next_launch, "still being asked");
+        // "Play" goes on to the video memory check, then to its warning.
+        app.pending_question = None;
+        app.optimizer.launch_after_vram_check = true;
+        app.settle_measured_launch();
+        assert!(app.analyzer.measure_next_launch);
+        app.optimizer.launch_after_vram_check = false;
+        app.pending_question = Some(PendingQuestion::VramWarning {
+            estimated_bytes: 2,
+            total_vram_bytes: 1,
+            heavy_mods: Vec::new(),
+            measured: false,
+        });
+        app.settle_measured_launch();
+        assert!(app.analyzer.measure_next_launch);
+        app.pending_question = None;
+        app.settle_measured_launch();
+        assert!(!app.analyzer.measure_next_launch);
+    }
+
+    #[test]
+    fn the_end_of_a_job_is_reached_by_every_way_out() {
+        let ends = std::cell::Cell::new(0);
+        let job = |how: u8| {
+            let _end = OnDrop(|| ends.set(ends.get() + 1));
+            (how != 1).then_some(())?;
+            assert!(how != 2, "a job breaks down (expected in this test)");
+            Some(())
+        };
+        assert_eq!((job(0), job(1)), (Some(()), None));
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job(2))).is_err());
+        assert_eq!(ends.get(), 3);
+    }
+
     #[test]
     fn undo_redo_of_the_active_list() {
         let list = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -4701,7 +5438,7 @@ mod tests {
         crate::scanner::resolve_versioned_fields(&mut mods, paths.game_major_minor().as_deref());
         classify_and_link_translations(&mut mods);
         let config = get_default_mods_config_path().expect("ModsConfig.xml");
-        let mut active = load_active_mods(&config);
+        let mut active = read_active_mods(&config).expect("a readable ModsConfig.xml");
         let db = crate::community_rules::load_effective_db();
         let show = |label: &str, active: &[String]| {
             let report = validate_dependencies(active, &mods);
@@ -4925,5 +5662,215 @@ mod tests {
         assert!(!is_verified_launch_log(Some(past_launch), false, true, &log_path));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An app that reads and writes only a temporary game data folder.
+    fn app_in(name: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rwmm_app_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = dir.join("Config").join("ModsConfig.xml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        app.steam_paths = SteamPaths::default();
+        app.mods_config_path = Some(config.clone());
+        app.backup_save_before_launch = false;
+        app.analyzer.initial_log_checked = true;
+        app.inactive_sort = InactiveSort::Name;
+        app.active_mods.clear();
+        app.saved_active_mods.clear();
+        (app, config)
+    }
+
+    fn scanned(mods: &[ModInfo]) -> RescanResult {
+        RescanResult {
+            mods: mods.to_vec(),
+            duplicates: Vec::new(),
+            optimizer_dds: 0,
+        }
+    }
+
+    fn config_text(ids: &[&str]) -> String {
+        let list: String = ids.iter().map(|id| format!("<li>{id}</li>")).collect();
+        format!("<ModsConfigData><activeMods>{list}</activeMods></ModsConfigData>")
+    }
+
+    #[test]
+    fn an_unreadable_config_keeps_the_list() {
+        let (mut app, config) = app_in("unread");
+        let full = config_text(&["ludeon.rimworld", "a.mod"]);
+        let cut = &full[..full.len() - 20];
+        std::fs::write(&config, &full).unwrap();
+        app.apply_rescan(scanned(&[]));
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "a.mod"]);
+        assert!(app.config_unread.is_none());
+
+        // The game is just writing it: what was there stays, and nothing counts as an edit.
+        for broken in [cut, ""] {
+            std::fs::write(&config, broken).unwrap();
+            app.apply_rescan(scanned(&[]));
+            assert_eq!(app.active_mods, ["ludeon.rimworld", "a.mod"]);
+            assert_eq!(app.saved_active_mods, ["ludeon.rimworld", "a.mod"]);
+            assert!(!app.has_unsaved_changes() && app.config_unread.is_some());
+            assert_eq!(app.status_message, read_active_mods(&config).unwrap_err());
+        }
+
+        // Read again a little later, a few times; a try that is not due yet does nothing.
+        let due = |app: &mut App| {
+            if let Some((at, _)) = &mut app.config_unread {
+                *at = std::time::Instant::now();
+            }
+            app.poll_background_tasks();
+        };
+        app.poll_background_tasks();
+        assert_eq!(app.config_unread.unwrap().1, CONFIG_READ_TRIES);
+        due(&mut app);
+        assert_eq!(app.config_unread.unwrap().1, CONFIG_READ_TRIES - 1);
+        std::fs::write(&config, config_text(&["ludeon.rimworld", "b.mod"])).unwrap();
+        due(&mut app);
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "b.mod"]);
+        assert!(app.config_unread.is_none() && !app.has_unsaved_changes());
+
+        // For good: the tries come to an end.
+        std::fs::write(&config, cut).unwrap();
+        app.apply_rescan(scanned(&[]));
+        for _ in 0..10 {
+            due(&mut app);
+        }
+        assert_eq!(app.config_unread.unwrap().1, 0);
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "b.mod"]);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn edits_outlive_an_unreadable_config() {
+        let (mut app, config) = app_in("unread_edits");
+        std::fs::write(&config, config_text(&["ludeon.rimworld", "a.mod"])).unwrap();
+        app.apply_rescan(scanned(&[]));
+        app.active_mods.push("edit.mod".into());
+        std::fs::write(&config, "").unwrap();
+        app.apply_rescan(scanned(&[]));
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "a.mod", "edit.mod"]);
+        assert!(app.has_unsaved_changes());
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn the_list_of_one_config_is_not_saved_into_another() {
+        let (mut app, config) = app_in("unread_other");
+        // Nothing read yet (the manager's start, or another file was picked).
+        app.active_mods = vec!["ludeon.rimworld".into(), "of.the.other.file".into()];
+        app.reload_active_from_disk = true;
+        std::fs::write(&config, "").unwrap();
+        app.apply_rescan(scanned(&[]));
+        assert!(!app.save_config());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), "");
+        let text = config_text(&["ludeon.rimworld", "b.mod"]);
+        std::fs::write(&config, &text).unwrap();
+        assert!(!app.save_config(), "read first");
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "b.mod"]);
+        assert!(app.save_config());
+        assert_eq!(read_active_mods(&config).unwrap(), ["ludeon.rimworld", "b.mod"]);
+
+        // Core out of the list (whatever took it out): the file stays as it is.
+        let saved = std::fs::read_to_string(&config).unwrap();
+        app.active_mods.clear();
+        assert!(!app.save_config());
+        assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn a_rescan_forgets_the_mods_that_are_gone() {
+        let (mut app, config) = app_in("gone");
+        std::fs::write(&config, config_text(&["ludeon.rimworld"])).unwrap();
+        let workshop = |id: &str, item: &str| ModInfo {
+            package_id: id.into(),
+            steam_item_id: Some(item.into()),
+            ..Default::default()
+        };
+        let mods = [workshop("a.stays", "1"), workshop("a.gone", "2")];
+        app.apply_rescan(scanned(&mods));
+        app.selected_mod_id = Some("a.gone".into());
+        app.selected_mod_ids = ["a.stays", "a.gone"].map(String::from).into();
+        app.apply_rescan(scanned(&mods[..1]));
+        assert_eq!(app.selected_mod_id, None);
+        assert_eq!(app.selected_mod_ids, ["a.stays".to_string()].into());
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn another_config_or_workshop_folder_starts_anew() {
+        for which in ["config", "workshop"] {
+            let (mut app, config) = app_in(&format!("path_{which}"));
+            // A scan that never ends: the one the new path asks for waits, and reads nothing.
+            let (_tx, rx) = channel();
+            app.rescan_rx = Some(rx);
+            app.active_history.settle(&["a".to_string()]);
+            app.active_history.observe(&["b".to_string()]);
+            app.active_mods = vec!["b".into()];
+            app.saves.selected = Some("Colony".into());
+            app.saves.loaded_at = Some(std::time::Instant::now());
+            app.reload_active_from_disk = false;
+            if which == "config" {
+                app.set_mods_config_path(config.clone());
+            } else {
+                app.set_workshop_path(config.parent().unwrap().to_path_buf());
+            }
+            assert!(!app.active_history.can_undo(), "{which}");
+            assert!(app.saves.selected.is_none() && app.saves.loaded_at.is_none(), "{which}");
+            assert_eq!(app.reload_active_from_disk, which == "config");
+            assert!(app.rescan_again);
+            let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn the_mods_of_steamcmd_are_installed_items() {
+        let mods = [
+            ModInfo {
+                steam_item_id: Some("7".into()),
+                ..Default::default()
+            },
+            ModInfo {
+                dir_path: PathBuf::from("Mods/818773962"),
+                ..Default::default()
+            },
+            ModInfo {
+                dir_path: PathBuf::from("Mods/Some mod"),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(workshop_ids_of(&mods), ["7", "818773962"].map(String::from).into());
+    }
+
+    /// One test for both: the note about a measured launch is one file.
+    #[test]
+    fn a_measured_launch_ends_however_it_goes() {
+        // Neither a launch nor a note ends while the game runs.
+        if crate::game_install::game_pid().is_some() {
+            return;
+        }
+        let (mut app, config) = app_in("measured");
+        let prefs = config.with_file_name("Prefs.xml");
+        let off = "<PrefsData><logVerbose>False</logVerbose></PrefsData>";
+        std::fs::write(&prefs, off).unwrap();
+        let verbose = || std::fs::read_to_string(&prefs).unwrap() != off;
+
+        // The game can't be started at all (there is no game folder).
+        app.analyzer.measure_next_launch = true;
+        app.launch_game_now();
+        assert!(app.launch_watch_rx.is_none());
+        assert!(!verbose() && !crate::load_profile::measured_launch_pending());
+
+        // Started, but it never shows up.
+        app.analyzer.custom_log_path = Some(config.with_file_name("no.log"));
+        crate::load_profile::start_measured_launch(config.parent().unwrap()).unwrap();
+        assert!(verbose() && crate::load_profile::measured_launch_pending());
+        let rx = app.spawn_game_log_watch();
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap().is_none());
+        assert!(!verbose() && !crate::load_profile::measured_launch_pending());
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
     }
 }

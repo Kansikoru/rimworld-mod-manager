@@ -153,13 +153,17 @@ pub fn short_method(method: &str) -> &str {
     }
 }
 
-pub fn path() -> PathBuf {
-    crate::game_install::manager_data_dir().join("companion_report.json")
+const FILE: &str = "companion_report.json";
+
+/// The last report, if there is one this manager can read. `config`: the game's ModsConfig.xml.
+pub fn load(config: Option<&Path>) -> Option<CompanionReport> {
+    load_in(&crate::companion::exchange_dirs(config))
 }
 
-/// The last report, if there is one this manager can read.
-pub fn load() -> Option<CompanionReport> {
-    load_from(&path())
+/// The newest of the reports in these folders.
+pub fn load_in(dirs: &[PathBuf]) -> Option<CompanionReport> {
+    let reports = dirs.iter().filter_map(|dir| load_from(&dir.join(FILE)));
+    reports.max_by_key(|r| r.written_unix)
 }
 
 pub fn load_from(path: &Path) -> Option<CompanionReport> {

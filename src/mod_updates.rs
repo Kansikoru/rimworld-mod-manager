@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::steam_web;
+use crate::workshop_browse::{attempt, with_retries, Attempt};
 
 /// Items per request (Steam accepts more, but smaller requests fail less).
 const BATCH: usize = 100;
@@ -128,16 +129,27 @@ pub fn parse_details(json: &str) -> Result<HashMap<String, RemoteItem>, String> 
 
 /// Asks Steam about the items, in batches.
 pub fn fetch_details(ids: &[String]) -> Result<HashMap<String, RemoteItem>, String> {
+    fetch_details_from(steam_web::DETAILS_URL, ids, |call| with_retries(call))
+}
+
+/// `fetch_details` with one try: for what nobody should wait long for.
+pub fn fetch_details_once(ids: &[String]) -> Result<HashMap<String, RemoteItem>, String> {
+    fetch_details_from(steam_web::DETAILS_URL, ids, |call| match call() {
+        Attempt::Body(text) => Ok(text),
+        Attempt::Again(e, _) | Attempt::Stop(e) => Err(e),
+    })
+}
+
+fn fetch_details_from(
+    url: &str,
+    ids: &[String],
+    send: impl Fn(&mut dyn FnMut() -> Attempt) -> Result<String, String>,
+) -> Result<HashMap<String, RemoteItem>, String> {
     let mut out = HashMap::new();
     for chunk in ids.chunks(BATCH) {
         let form = steam_web::ids_form("itemcount", chunk);
         let pairs = steam_web::form_pairs(&form);
-        let text = steam_web::agent()
-            .post(steam_web::DETAILS_URL)
-            .send_form(&pairs)
-            .map_err(|e| e.to_string())?
-            .into_string()
-            .map_err(|e| e.to_string())?;
+        let text = send(&mut || attempt(steam_web::agent().post(url).send_form(&pairs)))?;
         out.extend(parse_details(&text)?);
     }
     Ok(out)
@@ -174,15 +186,18 @@ pub fn extract_workshop_ids(input: &str) -> Vec<String> {
     out
 }
 
-/// Reads `collectiondetails[0].children` of a `GetCollectionDetails` answer: Workshop IDs in order.
-pub fn parse_collection_children(json: &str) -> Result<Vec<String>, String> {
+/// Reads `collectiondetails[0].children` of a `GetCollectionDetails` answer: Workshop IDs in
+/// order. `None`: Steam knows no such collection (the ID may be a mod's).
+pub fn parse_collection_children(json: &str) -> Result<Option<Vec<String>>, String> {
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let col = value["response"]["collectiondetails"]
         .as_array()
         .and_then(|a| a.first())
         .ok_or("no collectiondetails")?;
-    if col["result"].as_i64() != Some(1) {
-        return Err("collection not found".into());
+    match col["result"].as_i64() {
+        Some(1) => {}
+        Some(9) => return Ok(None),
+        other => return Err(format!("GetCollectionDetails: result {}", other.unwrap_or(0))),
     }
     let children = col["children"].as_array().ok_or("no children")?;
     let mut indexed: Vec<(usize, i64, String)> = children
@@ -206,46 +221,67 @@ pub fn parse_collection_children(json: &str) -> Result<Vec<String>, String> {
     if out.is_empty() {
         return Err("empty collection".into());
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Fetches a Steam collection (by URL or ID) or a list of Workshop items (from text with links).
 pub fn fetch_collection_or_items(input: &str) -> Result<RemoteCollection, String> {
+    let ask = |id: &str| {
+        let pairs = [("collectioncount", "1"), ("publishedfileids[0]", id)];
+        with_retries(|| attempt(steam_web::agent().post(steam_web::COLLECTION_URL).send_form(&pairs)))
+    };
+    collection_or_items(input, &ask, &fetch_details)
+}
+
+type FetchDetailsFn<'a> = &'a dyn Fn(&[String]) -> Result<HashMap<String, RemoteItem>, String>;
+
+/// `ask`: the `GetCollectionDetails` answer. When it fails, nobody knows whether the ID is a
+/// collection's, and so it is not taken for a mod's.
+fn collection_or_items(
+    input: &str,
+    ask: &dyn Fn(&str) -> Result<String, String>,
+    fetch_details: FetchDetailsFn<'_>,
+) -> Result<RemoteCollection, String> {
     let ids = extract_workshop_ids(input);
     if ids.is_empty() {
         return Err("no Workshop ID".into());
     }
     if ids.len() == 1 {
         let col_id = &ids[0];
-        let pairs = [("collectioncount", "1"), ("publishedfileids[0]", col_id.as_str())];
-        if let Ok(resp) = steam_web::agent().post(steam_web::COLLECTION_URL).send_form(&pairs) {
-            if let Ok(text) = resp.into_string() {
-                if let Ok(children) = parse_collection_children(&text) {
-                    let mut all_ids = vec![col_id.clone()];
-                    all_ids.extend(children.iter().cloned());
-                    let details = fetch_details(&all_ids).unwrap_or_default();
-                    let title = details
-                        .get(col_id)
+        if let Some(children) = parse_collection_children(&ask(col_id)?)? {
+            let mut all_ids = vec![col_id.clone()];
+            all_ids.extend(children.iter().cloned());
+            // Without them the mods are still the right ones.
+            let details = fetch_details(&all_ids).unwrap_or_default();
+            let title = details
+                .get(col_id)
+                .map(|d| d.title.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| format!("Collection {col_id}"));
+            let items = children
+                .into_iter()
+                .map(|id| {
+                    let name = details
+                        .get(&id)
                         .map(|d| d.title.trim().to_string())
                         .filter(|t| !t.is_empty())
-                        .unwrap_or_else(|| format!("Collection {col_id}"));
-                    let items = children
-                        .into_iter()
-                        .map(|id| {
-                            let name = details
-                                .get(&id)
-                                .map(|d| d.title.trim().to_string())
-                                .filter(|t| !t.is_empty())
-                                .unwrap_or_else(|| id.clone());
-                            (id, name)
-                        })
-                        .collect();
-                    return Ok(RemoteCollection { title, items });
-                }
-            }
+                        .unwrap_or_else(|| id.clone());
+                    (id, name)
+                })
+                .collect();
+            return Ok(RemoteCollection { title, items });
         }
     }
     let details = fetch_details(&ids)?;
+    // Neither a collection nor a mod: removed, or hidden (a private collection, too).
+    if ids.len() == 1 && details.is_empty() {
+        return Err(crate::i18n::tr!(
+            "в Workshop нет доступного мода или коллекции {}",
+            "the Workshop has no mod or collection {} open to everyone",
+            "创意工坊中没有可访问的模组或合集 {}",
+            ids[0]
+        ));
+    }
     let items: Vec<(String, String)> = ids
         .iter()
         .map(|id| {
@@ -274,56 +310,19 @@ pub fn acf_path(workshop_content_dir: &Path) -> Option<PathBuf> {
 
 /// `WorkshopItemsInstalled` of Steam's record: Workshop ID -> `timeupdated` of the copy on disk.
 pub fn parse_acf_installed(text: &str) -> HashMap<String, u64> {
-    let mut out = HashMap::new();
-    let Some(start) = text.find("\"WorkshopItemsInstalled\"") else {
-        return out;
-    };
-    // Simple walk over the VDF text: quoted strings and braces.
-    let mut depth = 0usize;
-    let mut current: Option<String> = None;
-    let mut last_key: Option<String> = None;
-    let mut chars = text[start + "\"WorkshopItemsInstalled\"".len()..].chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '{' => {
-                depth += 1;
-                if depth == 2 {
-                    current = last_key.take();
-                }
-            }
-            '}' => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-                if depth == 1 {
-                    current = None;
-                }
-            }
-            '"' => {
-                let mut s = String::new();
-                for ch in chars.by_ref() {
-                    if ch == '"' {
-                        break;
-                    }
-                    s.push(ch);
-                }
-                if depth == 2 && last_key.as_deref() == Some("timeupdated") {
-                    if let (Some(id), Ok(t)) = (&current, s.parse::<u64>()) {
-                        out.insert(id.clone(), t);
-                    }
-                    last_key = None;
-                } else {
-                    last_key = Some(s);
-                }
-            }
-            _ => {}
-        }
-    }
-    out
+    use crate::vdf::Value;
+    let file = crate::vdf::parse(text);
+    let installed = file
+        .block("AppWorkshop")
+        .and_then(|b| b.block("WorkshopItemsInstalled"));
+    let items = installed.map(|b| b.0.as_slice()).unwrap_or_default();
+    items
+        .iter()
+        .filter_map(|(id, item)| match item {
+            Value::Block(item) => Some((id.clone(), item.text("timeupdated")?.parse().ok()?)),
+            Value::Text(_) => None,
+        })
+        .collect()
 }
 
 /// The newest modification time of the files in a mod folder (unix seconds).
@@ -471,6 +470,19 @@ mod tests {
         );
         assert_eq!(installed["730936602"], 1780000000);
         assert!(parse_acf_installed("\"AppWorkshop\" { }").is_empty());
+        // Names that look like keys, escaped quotes, a block inside an item.
+        let odd = r#""AppWorkshop" {
+            "note" "\"WorkshopItemsInstalled\" { \"1\" { \"timeupdated\" \"1\" } }"
+            "WorkshopItemsInstalled" {
+                "2" { "title" "timeupdated" "quoted" "a \"b\" }" "more" { "timeupdated" "5" } "timeupdated" "7" }
+                "3" { "more" { "timeupdated" "5" } }
+                "4" "timeupdated"
+                "5" { "timeupdated" "not a number" }
+                "6" { "timeupdated" "8" }
+            }
+        }"#;
+        let expected: HashMap<String, u64> = [("2".to_string(), 7), ("6".to_string(), 8)].into();
+        assert_eq!(parse_acf_installed(odd), expected);
     }
 
     #[test]
@@ -559,9 +571,95 @@ mod tests {
             ]}
         ]}}"#;
         assert_eq!(
-            parse_collection_children(col_json).unwrap(),
+            parse_collection_children(col_json).unwrap().unwrap(),
             vec!["2009463077", "730936602"]
         );
+    }
+
+    #[test]
+    fn a_collection_that_could_not_be_asked_about_is_no_mod() {
+        let collection = r#"{"response":{"collectiondetails":[{"publishedfileid":"2009463077","result":1,
+            "children":[{"publishedfileid":"730936602","sortorder":0}]}]}}"#;
+        let result = |n: u32| format!(r#"{{"response":{{"collectiondetails":[{{"result":{n}}}]}}}}"#);
+        let known = |_: &[String]| parse_details(DETAILS);
+        let import = |answer: Result<String, String>| collection_or_items("2009463077", &|_| answer.clone(), &known);
+
+        assert_eq!(import(Err("HTTP 429".into())), Err("HTTP 429".into()));
+        let no_result = "{\"response\":{\"collectiondetails\":[{}]}}";
+        for broken in ["<html>".into(), "{}".into(), result(2), result(1), no_result.into()] {
+            assert!(import(Ok(broken.clone())).is_err(), "{broken}");
+        }
+        let items = |col: RemoteCollection| col.items.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+        assert_eq!(items(import(Ok(collection.into())).unwrap()), ["730936602"]);
+        // Steam says it is no collection: a mod.
+        assert_eq!(items(import(Ok(result(9))).unwrap()), ["2009463077"]);
+        // Nor a mod.
+        let nothing = |_: &[String]| Ok(HashMap::new());
+        assert!(collection_or_items("2009463077", &|_| Ok(result(9)), &nothing).is_err());
+        // Several IDs are a list: no collection is asked about.
+        let list = collection_or_items("2009463077 730936602", &|_| panic!("asked"), &known);
+        assert_eq!(items(list.unwrap()), ["2009463077", "730936602"]);
+    }
+
+    /// A web server on this computer that gives the answers in turn, one for each request. It
+    /// doesn't wait for ever for a request that isn't made.
+    fn server(answers: &[&str]) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let answers: Vec<String> = answers.iter().map(|a| a.to_string()).collect();
+        listener.set_nonblocking(true).unwrap();
+        let thread = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            for answer in answers {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(_) if started.elapsed().as_secs() > 20 => panic!("not asked again"),
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                let mut request = Vec::new();
+                let mut part = [0; 1024];
+                // The form ends with the last ID.
+                while !String::from_utf8_lossy(&request).ends_with("=7") {
+                    let n = stream.read(&mut part).unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&part[..n]);
+                }
+                let (status, body) = answer.split_once(' ').unwrap();
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}", body.len());
+                let text = format!("{head}\r\nConnection: close\r\n\r\n{body}");
+                stream.write_all(text.as_bytes()).unwrap();
+            }
+        });
+        (url, thread)
+    }
+
+    #[test]
+    fn the_details_are_asked_for_again() {
+        const BUSY: &str = "429 too many";
+        const ITEM: &str = r#"200 {"response":{"publishedfiledetails":[{"publishedfileid":"7","result":1,"title":"Seven","time_updated":5}]}}"#;
+        let ids = ["7".to_string()];
+        let ask = |answers: &[&str]| {
+            let (url, thread) = server(answers);
+            let got = fetch_details_from(&url, &ids, |call| with_retries(call));
+            assert!(got.is_err() || thread.join().is_ok());
+            got
+        };
+        assert_eq!(ask(&[BUSY, ITEM]).unwrap()["7"].title, "Seven");
+        // Not found: no second request (the server would wait for it).
+        assert!(ask(&["404 no"]).is_err());
+        // What the app calls has the same retries; only the names for SteamCMD have none.
+        let source = include_str!("mod_updates.rs").replace("\r\n", "\n");
+        let body = |name: &str| {
+            let start = source.find(&format!("pub fn {name}(")).unwrap();
+            let end = source[start..].find("\n}\n").unwrap();
+            source[start..start + end].to_string()
+        };
+        assert!(body("fetch_details").contains("with_retries"));
+        assert!(!body("fetch_details_once").contains("with_retries"));
     }
 
     /// Asks the real Steam (run by hand: `cargo test live_workshop_details -- --ignored --nocapture`).

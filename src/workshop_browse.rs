@@ -5,6 +5,7 @@
 //! Steam client.
 
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -60,13 +61,15 @@ pub enum Section {
     #[default]
     Mods,
     Collections,
+    /// The collections downloaded with the manager: kept on this computer, not browsed.
+    Downloaded,
 }
 
 impl Section {
     fn param(self) -> &'static str {
         match self {
             Section::Mods => "readytouseitems",
-            Section::Collections => "collections",
+            Section::Collections | Section::Downloaded => "collections",
         }
     }
 }
@@ -86,7 +89,8 @@ pub struct BrowseQuery {
 }
 
 /// A Workshop item as the tab shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkshopItem {
     pub id: String,
     pub title: String,
@@ -305,41 +309,72 @@ pub fn is_server_error(message: &str) -> bool {
 /// One try of a request: the body, or what went wrong and whether another try may help.
 pub(crate) enum Attempt {
     Body(String),
-    Again(String),
+    /// With the pause the server asks for, if it does.
+    Again(String, Option<Duration>),
     Stop(String),
 }
 
-/// A 4xx answer won't change on a retry; a 5xx, a dropped connection or a cut body may.
+/// A 4xx answer won't change on a retry, except "too many requests" (429) and "timed out"
+/// (408); a 5xx, a dropped connection or a cut body may.
 pub(crate) fn attempt(result: Result<ureq::Response, ureq::Error>) -> Attempt {
     match result {
         Ok(resp) => match resp.into_string() {
             Ok(body) => Attempt::Body(body),
-            Err(e) => Attempt::Again(e.to_string()),
+            Err(e) => Attempt::Again(e.to_string(), None),
         },
-        Err(e @ ureq::Error::Status(code, _)) if code < 500 => Attempt::Stop(request_error(&e)),
-        Err(e) => Attempt::Again(request_error(&e)),
+        Err(e @ ureq::Error::Status(code, _)) if code < 500 && !matches!(code, 408 | 429) => {
+            Attempt::Stop(request_error(&e))
+        }
+        Err(e) => {
+            let asked = match &e {
+                ureq::Error::Status(_, resp) => resp.header("Retry-After"),
+                ureq::Error::Transport(_) => None,
+            };
+            let pause = asked.and_then(|value| retry_after(value, chrono::Utc::now()));
+            Attempt::Again(request_error(&e), pause)
+        }
     }
 }
 
-/// Steam's sites now and then answer 5xx or drop the connection for a moment: up to
-/// three tries a second or two apart.
-pub(crate) fn with_retries(call: impl FnMut() -> Attempt) -> Result<String, String> {
-    retry_every(Duration::from_millis(800), call)
+/// `Retry-After`: seconds, or the date to wait for.
+fn retry_after(value: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    // A date that has passed: no need to wait.
+    let left = at.with_timezone(&chrono::Utc) - now;
+    Some(left.to_std().unwrap_or_default())
 }
 
-fn retry_every(pause: Duration, mut call: impl FnMut() -> Attempt) -> Result<String, String> {
-    let mut last = String::new();
+/// Nobody waits longer than this between two tries, whatever the server asks for.
+const MAX_PAUSE: Duration = Duration::from_secs(15);
+
+/// Steam's sites now and then answer 5xx, have enough of requests, or drop the connection for a
+/// moment: up to three tries, with a pause that doubles (or the one the server asks for).
+pub(crate) fn with_retries(call: impl FnMut() -> Attempt) -> Result<String, String> {
+    retry_every(Duration::from_millis(800), &mut std::thread::sleep, call)
+}
+
+fn retry_every(
+    pause: Duration,
+    sleep: &mut dyn FnMut(Duration),
+    mut call: impl FnMut() -> Attempt,
+) -> Result<String, String> {
+    let mut last = (String::new(), None);
     for n in 0..3u32 {
         if n > 0 {
-            std::thread::sleep(pause * n);
+            let own = pause * 2u32.pow(n - 1);
+            sleep(last.1.map_or(own, |asked: Duration| asked.max(own)).min(MAX_PAUSE));
         }
         match call() {
             Attempt::Body(body) => return Ok(body),
             Attempt::Stop(e) => return Err(e),
-            Attempt::Again(e) => last = e,
+            Attempt::Again(e, asked) => last = (e, asked),
         }
     }
-    Err(last)
+    Err(last.0)
 }
 
 /// Where a list came from.
@@ -444,7 +479,7 @@ fn steam_query(q: &BrowseQuery) -> (steam::UgcPageQuery<'_>, std::ops::RangeIncl
     };
     let matching = match q.section {
         Section::Mods => steam::UGC_MATCHING_READY_TO_USE,
-        Section::Collections => steam::UGC_MATCHING_COLLECTIONS,
+        Section::Collections | Section::Downloaded => steam::UGC_MATCHING_COLLECTIONS,
     };
     let start = (q.page.max(1) as usize - 1) * PER_PAGE;
     let first = start / steam::UGC_PER_PAGE + 1;
@@ -525,7 +560,7 @@ pub fn fetch_page(q: &BrowseQuery) -> Result<Vec<WorkshopItem>, String> {
     })?;
     let ids = match q.section {
         Section::Mods => parse_browse_ids(&html),
-        Section::Collections => parse_collection_ids(&html),
+        Section::Collections | Section::Downloaded => parse_collection_ids(&html),
     };
     // The catalog's first page is never empty: this is some other page (an age check, say).
     if ids.is_empty() && q.text.trim().is_empty() && q.page <= 1 {
@@ -552,6 +587,34 @@ fn fetch_children(ids: &[String]) -> Result<std::collections::HashMap<String, Ve
     let pairs = steam_web::form_pairs(&form);
     let json = with_retries(|| attempt(steam_web::agent().post(steam_web::COLLECTION_URL).send_form(&pairs)))?;
     parse_collections(&json)
+}
+
+// ----- Collections downloaded with the manager -----
+
+/// How many are remembered, the newest first.
+const DOWNLOADED_MAX: usize = 100;
+
+pub fn downloaded_path() -> std::path::PathBuf {
+    crate::game_install::manager_data_dir().join("downloaded_collections.json")
+}
+
+pub fn load_downloaded(path: &Path) -> Vec<WorkshopItem> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_downloaded(path: &Path, list: &[WorkshopItem]) -> Result<(), String> {
+    let json = serde_json::to_string(list).map_err(|e| e.to_string())?;
+    crate::fs_util::write_atomic(path, json).map_err(|e| e.to_string())
+}
+
+/// Puts the collection first in the list, in place of what was known about it before.
+pub fn remember_downloaded(list: &mut Vec<WorkshopItem>, item: &WorkshopItem) {
+    list.retain(|i| i.id != item.id);
+    list.insert(0, item.clone());
+    list.truncate(DOWNLOADED_MAX);
 }
 
 /// Given items by their IDs (a mod opened from another tab).
@@ -592,21 +655,103 @@ pub fn sized_preview(url: &str, width: u32) -> String {
     format!("{url}{sep}imw={width}&ima=fit&impolicy=Letterbox&letterbox=false")
 }
 
+/// The biggest preview file, the longest side and the most memory a decoded one may have.
+const PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
+const PREVIEW_SIDE: u32 = 8192;
+const PREVIEW_ALLOC: u64 = 128 * 1024 * 1024;
+const PREVIEW_REDIRECTS: usize = 3;
+
+/// Steam's image servers, over HTTPS. The address comes from whoever published the item's data:
+/// no other computer (or one in the local network) is asked because of it.
+fn is_preview_host(url: &str) -> bool {
+    const HOSTS: [&str; 5] = [
+        "media.steampowered.com",
+        "steamuserimages-a.akamaihd.net",
+        "steamusercontent-a.akamaihd.net",
+        "steamcdn-a.akamaihd.net",
+        "steamcommunity-a.akamaihd.net",
+    ];
+    // The last one: Steam's image servers in China.
+    const DOMAINS: [&str; 3] = [".steamusercontent.com", ".steamstatic.com", ".st.dl.eccdnx.com"];
+    // As the request itself will read it.
+    let Ok(url) = preview_agent().get(url).request_url() else {
+        return false;
+    };
+    let host = url.host().to_lowercase();
+    let known = HOSTS.contains(&host.as_str()) || DOMAINS.iter().any(|d| host.ends_with(d));
+    known && url.scheme() == "https" && matches!(url.port(), None | Some(443))
+}
+
+/// Follows no redirects by itself: each address is checked first.
+fn preview_agent() -> &'static ureq::Agent {
+    static AGENT: LazyLock<ureq::Agent> = LazyLock::new(|| {
+        ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .redirects(0)
+            .build()
+    });
+    &AGENT
+}
+
+enum Hop {
+    Body(Vec<u8>),
+    Redirect(String),
+}
+
+fn follow_preview(url: &str, get: &mut dyn FnMut(&str) -> Option<Hop>) -> Option<Vec<u8>> {
+    let mut url = url.to_string();
+    for _ in 0..=PREVIEW_REDIRECTS {
+        if !is_preview_host(&url) {
+            return None;
+        }
+        let to = match get(&url)? {
+            Hop::Body(bytes) => return Some(bytes),
+            Hop::Redirect(to) => to,
+        };
+        url = if to.starts_with("//") {
+            format!("https:{to}")
+        } else if to.starts_with('/') {
+            let host = preview_agent().get(&url).request_url().ok()?.host().to_string();
+            format!("https://{host}{to}")
+        } else {
+            to
+        };
+    }
+    None
+}
+
+fn preview_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(PREVIEW_SIDE);
+    limits.max_image_height = Some(PREVIEW_SIDE);
+    limits.max_alloc = Some(PREVIEW_ALLOC);
+    limits
+}
+
 /// Downloads a preview and makes an RGBA image no wider than `max_width`.
 pub fn load_preview(url: &str, max_width: u32) -> Option<image::RgbaImage> {
-    let agent = steam_web::agent();
-    let mut bytes = Vec::new();
-    use std::io::Read;
-    agent
-        .get(url)
-        .set("Accept", "image/png,image/jpeg,image/gif")
-        .call()
-        .ok()?
-        .into_reader()
-        .take(20 * 1024 * 1024)
-        .read_to_end(&mut bytes)
+    let bytes = follow_preview(url, &mut |url| preview_hop(url, PREVIEW_BYTES))?;
+    decode_preview(&bytes, max_width, preview_limits())
+}
+
+/// One request of a preview: a file of no more than `limit` bytes, or where it is.
+fn preview_hop(url: &str, limit: u64) -> Option<Hop> {
+    let request = preview_agent().get(url).set("Accept", "image/png,image/jpeg,image/gif");
+    let response = request.call().ok()?;
+    if (300..400).contains(&response.status()) {
+        return response.header("Location").map(|to| Hop::Redirect(to.to_string()));
+    }
+    steam_web::read_limited(response.into_reader(), limit)
+        .ok()
+        .map(Hop::Body)
+}
+
+fn decode_preview(bytes: &[u8], max_width: u32, limits: image::Limits) -> Option<image::RgbaImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
         .ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let img = if img.width() > max_width {
         img.resize(max_width, u32::MAX, image::imageops::FilterType::Triangle)
     } else {
@@ -641,6 +786,32 @@ pub fn short_count(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloaded_collections_are_kept_newest_first() {
+        let item = |id: &str, children: usize| WorkshopItem {
+            id: id.into(),
+            is_collection: true,
+            children: (0..children).map(|i| i.to_string()).collect(),
+            ..Default::default()
+        };
+        let mut list = Vec::new();
+        remember_downloaded(&mut list, &item("a", 1));
+        remember_downloaded(&mut list, &item("b", 2));
+        // Again, with a mod more: one entry, the new one, first.
+        remember_downloaded(&mut list, &item("a", 3));
+        assert_eq!(list, [item("a", 3), item("b", 2)]);
+        for i in 0..DOWNLOADED_MAX {
+            remember_downloaded(&mut list, &item(&format!("c{i}"), 0));
+        }
+        assert_eq!(list.len(), DOWNLOADED_MAX);
+
+        let path = std::env::temp_dir().join(format!("rwmm_downloaded_{}.json", std::process::id()));
+        save_downloaded(&path, &list).unwrap();
+        assert_eq!(load_downloaded(&path), list);
+        let _ = std::fs::remove_file(&path);
+        assert!(load_downloaded(&path).is_empty());
+    }
 
     #[test]
     fn urls_for_catalog_and_search() {
@@ -683,7 +854,7 @@ mod tests {
             )))
         };
         let mut calls = 0;
-        let got = retry_every(Duration::ZERO, || {
+        let got = retry_every(Duration::ZERO, &mut |_| {}, || {
             calls += 1;
             if calls < 3 {
                 status(500)
@@ -694,7 +865,7 @@ mod tests {
         assert_eq!((got, calls), (Ok("page".into()), 3));
 
         let mut calls = 0;
-        let got = retry_every(Duration::ZERO, || {
+        let got = retry_every(Duration::ZERO, &mut |_| {}, || {
             calls += 1;
             status(503)
         });
@@ -703,12 +874,175 @@ mod tests {
 
         // A client error won't change on a retry.
         let mut calls = 0;
-        let got = retry_every(Duration::ZERO, || {
+        let got = retry_every(Duration::ZERO, &mut |_| {}, || {
             calls += 1;
             status(404)
         });
         assert_eq!((got, calls), (Err("HTTP 404".into()), 1));
         assert!(!is_server_error("HTTP 404"));
+    }
+
+    #[test]
+    fn too_many_requests_are_tried_again_after_the_pause_asked_for() {
+        // The pauses between the tries, the number of tries, the result.
+        let run = |code: u16, header: &str| {
+            let (mut pauses, mut calls) = (Vec::new(), 0);
+            let got = retry_every(Duration::from_millis(800), &mut |p| pauses.push(p.as_millis()), || {
+                calls += 1;
+                let answer = format!("HTTP/1.1 {code} No\r\n{header}\r\n\r\n");
+                attempt(Err(ureq::Error::Status(code, answer.parse().unwrap())))
+            });
+            (pauses, calls, got)
+        };
+        for code in [408, 429] {
+            let error = Err(format!("HTTP {code}"));
+            assert_eq!(run(code, "X: y"), (vec![800, 1600], 3, error.clone()));
+            assert_eq!(run(code, "Retry-After: 7"), (vec![7000, 7000], 3, error.clone()));
+            // Less than the usual pause, more than anybody waits, not a time at all.
+            assert_eq!(run(code, "Retry-After: 0").0, [800, 1600]);
+            assert_eq!(run(code, "Retry-After: 86400").0, [15_000, 15_000]);
+            assert_eq!(run(code, "Retry-After: soon").0, [800, 1600]);
+        }
+        assert_eq!(run(503, "Retry-After: 2").0, [2000, 2000]);
+        for code in [400, 403, 404] {
+            assert_eq!(run(code, "Retry-After: 7"), (vec![], 1, Err(format!("HTTP {code}"))));
+        }
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z").unwrap();
+        let now = now.with_timezone(&chrono::Utc);
+        let at = |value| retry_after(value, now).map(|d| d.as_secs());
+        assert_eq!(at("Tue, 01 Dec 2026 10:00:05 GMT"), Some(5));
+        assert_eq!(at("Tue, 01 Dec 2026 09:00:00 GMT"), Some(0));
+        assert_eq!((at(" 3 "), at("-3"), at("")), (Some(3), None, None));
+    }
+
+    #[test]
+    fn previews_come_from_steams_servers_only() {
+        for url in [
+            "https://images.steamusercontent.com/ugc/1/2/?imw=320",
+            "https://IMAGES.steamusercontent.com/ugc/1/2/",
+            "https://steamuserimages-a.akamaihd.net/ugc/1/2/",
+            "https://shared.akamai.steamstatic.com/x.jpg",
+            "https://media.steampowered.com/x.jpg",
+        ] {
+            assert!(is_preview_host(url), "{url}");
+        }
+        for url in [
+            "http://images.steamusercontent.com/x",
+            "https://images.steamusercontent.com:8443/x",
+            "https://images.steamusercontent.com.evil.com/x",
+            "https://evilsteamusercontent.com/x",
+            "https://images.steamusercontent.com@evil.com/x",
+            "https://evil.com/images.steamusercontent.com",
+            "https://evil.akamaihd.net/x",
+            "https://127.0.0.1/x",
+            "file:///C:/x.png",
+            "",
+        ] {
+            assert!(!is_preview_host(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn redirects_of_previews_are_checked() {
+        const A: &str = "https://images.steamusercontent.com/a";
+        let body = |n: usize| Some(Hop::Body(vec![n as u8]));
+        // Redirects to each of `to` in turn, then the picture: what came, and what was asked for.
+        let fetch = |to: &[&str]| {
+            let mut asked = Vec::new();
+            let got = follow_preview(A, &mut |url| {
+                asked.push(url.to_string());
+                match to.get(asked.len() - 1) {
+                    Some(to) => Some(Hop::Redirect(to.to_string())),
+                    None => body(asked.len()),
+                }
+            });
+            (got, asked)
+        };
+        assert_eq!(fetch(&[]), (Some(vec![1]), vec![A.to_string()]));
+        let (got, asked) = fetch(&["/b", "//media.steampowered.com/c"]);
+        assert_eq!(got, Some(vec![3]));
+        assert_eq!(
+            asked[1..],
+            [
+                "https://images.steamusercontent.com/b",
+                "https://media.steampowered.com/c"
+            ]
+        );
+        for bad in [
+            "https://evil.com/x",
+            "//evil.com/x",
+            "http://media.steampowered.com/x",
+            "b",
+            "",
+        ] {
+            let (got, asked) = fetch(&["/b", bad]);
+            assert_eq!((got, asked.len()), (None, 2), "{bad}: never asked for");
+        }
+        assert!(fetch(&["/b"; PREVIEW_REDIRECTS]).0.is_some());
+        let (got, asked) = fetch(&["/b"; PREVIEW_REDIRECTS + 1]);
+        assert_eq!((got, asked.len()), (None, PREVIEW_REDIRECTS + 1));
+        assert_eq!(follow_preview("https://evil.com/x", &mut |_| panic!("asked")), None);
+    }
+
+    /// A web server on this computer that answers one request.
+    fn one_answer(text: &'static str) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/x", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut part = [0; 1024];
+            while !request.ends_with(b"\r\n\r\n") {
+                let n = stream.read(&mut part).unwrap();
+                assert!(n > 0);
+                request.extend_from_slice(&part[..n]);
+            }
+            stream.write_all(text.as_bytes()).unwrap();
+        });
+        url
+    }
+
+    #[test]
+    fn a_preview_request_goes_no_further_and_takes_no_more() {
+        let hop = |text: &'static str, limit: u64| match preview_hop(&one_answer(text), limit) {
+            Some(Hop::Body(bytes)) => format!("body {}", bytes.len()),
+            Some(Hop::Redirect(to)) => format!("to {to}"),
+            None => "none".to_string(),
+        };
+        // Nothing answers there: followed, it would be no redirect any more.
+        let moved =
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/y\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        assert_eq!(hop(moved, 10), "to http://127.0.0.1:1/y");
+        let file = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789";
+        assert_eq!((hop(file, 10), hop(file, 9)), ("body 10".into(), "none".into()));
+        // As long as it likes to be.
+        let endless = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n0123456789";
+        assert_eq!((hop(endless, 10), hop(endless, 9)), ("body 10".into(), "none".into()));
+        assert_eq!(hop("HTTP/1.1 404 No\r\nContent-Length: 0\r\n\r\n", 10), "none");
+        const { assert!(PREVIEW_BYTES <= 20 * 1024 * 1024) };
+    }
+
+    #[test]
+    fn previews_too_big_to_show() {
+        let png = |width, height| {
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(width, height)
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+            bytes.into_inner()
+        };
+        let decoded = |bytes: &[u8]| decode_preview(bytes, 320, preview_limits()).map(|i| i.dimensions());
+        assert_eq!(decoded(&png(640, 320)), Some((320, 160)));
+        assert_eq!(decoded(&png(100, 50)), Some((100, 50)));
+        assert_eq!(decoded(&png(PREVIEW_SIDE + 1, 1)), None);
+        assert_eq!(decoded(&png(1, PREVIEW_SIDE + 1)), None);
+        assert_eq!(decoded(b"<html>"), None);
+        // Within the sides, but too much memory.
+        let mut tight = preview_limits();
+        tight.max_alloc = Some(1000);
+        assert_eq!(decode_preview(&png(100, 100), 320, tight), None);
     }
 
     #[test]

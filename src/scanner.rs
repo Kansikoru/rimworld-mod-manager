@@ -134,6 +134,7 @@ pub fn parse_mod_folder(
         origin,
         languages,
         is_translation_mod: false,
+        translation_like: false,
         parent_package_id: None,
         steam_item_id,
         has_defs: content.has_defs,
@@ -375,7 +376,7 @@ fn parse_dependencies(node: &XmlNode) -> Vec<AboutDependency> {
             (!package_id.is_empty()).then(|| AboutDependency {
                 package_id,
                 alternatives: li.list("alternativepackageids"),
-                name: li.text_of("displayname"),
+                name: strip_rich_text(&li.text_of("displayname")),
                 workshop_id: workshop_id_from_url(&li.text_of("steamworkshopurl")),
             })
         })
@@ -400,13 +401,26 @@ fn by_version<T>(
         .unwrap_or_default()
 }
 
+/// Unity's rich text: `<color=#ff0000>`, `<size=20>`, `<b>`, `<i>`, `<material=1>` and their ends.
+static RICH_TEXT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"(?i)<(?:color|size|material)\s*=[^<>]*>|</(?:color|size|material)\s*>|</?[bi]\s*>").unwrap()
+});
+
+/// What the game shows of a text with rich text tags.
+fn strip_rich_text(text: &str) -> String {
+    RICH_TEXT_RE.replace_all(text, "").trim().to_string()
+}
+
 pub fn parse_about_xml(xml: &str) -> Option<ParsedAboutMeta> {
-    let root = parse_xml_tree(xml)?;
+    // Written as they are, not escaped, the tags are no XML (`<color=red>`) or nodes of their
+    // own (`<b>`): reading would stop there, or lose the text inside.
+    let root = parse_xml_tree(&RICH_TEXT_RE.replace_all(xml, ""))?;
+    let shown = |name: &str| strip_rich_text(&root.text_of(name));
     let mut meta = ParsedAboutMeta {
         package_id: root.text_of("packageid"),
-        name: root.text_of("name"),
-        author: root.text_of("author"),
-        description: root.text_of("description"),
+        name: shown("name"),
+        author: shown("author"),
+        description: shown("description"),
         supported_versions: root.list("supportedversions"),
         load_after: root.list("loadafter"),
         force_load_after: root.list("forceloadafter"),
@@ -416,7 +430,7 @@ pub fn parse_about_xml(xml: &str) -> Option<ParsedAboutMeta> {
         ..Default::default()
     };
     if meta.author.is_empty() {
-        meta.author = root.list("authors").join(", ");
+        meta.author = strip_rich_text(&root.list("authors").join(", "));
     }
 
     let mut add_deps = |deps: Vec<AboutDependency>, into_versioned: Option<&str>| {
@@ -473,26 +487,58 @@ pub fn parse_about_xml(xml: &str) -> Option<ParsedAboutMeta> {
     Some(meta)
 }
 
-/// Adds the `*ByVersion` lists for the installed game version to the plain lists
-/// (all versions when the game version is unknown). Call once after scanning.
+/// "1.6", "v1.6" or "1.6.4633" -> (1, 6): versions are compared as numbers (1.10 is after 1.9).
+fn version_number(text: &str) -> Option<(u32, u32)> {
+    let text = text.trim().trim_start_matches(['v', 'V']);
+    let mm = crate::game_install::major_minor(text)?;
+    let (major, minor) = mm.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// The version whose `*ByVersion` blocks hold for the mod in this game: the game's own when the
+/// mod knows it (supports it, or has a block for it), else the newest one before it. One for
+/// all lists: a mod that supports 1.6 and has nothing to say about it needs nothing on 1.6,
+/// whatever its blocks for 1.5 say. Blocks for newer games never hold.
+fn version_branch(m: &ModInfo, game: (u32, u32)) -> Option<(u32, u32)> {
+    let v = &m.by_version;
+    let blocks = [&v.dependencies, &v.load_after, &v.load_before, &v.incompatible_with];
+    blocks
+        .into_iter()
+        .flat_map(|map| map.keys())
+        .chain(&m.supported_versions)
+        .filter_map(|text| version_number(text))
+        .filter(|known| *known <= game)
+        .max()
+}
+
+/// Adds the `*ByVersion` lists for the installed game version (see `version_branch`) to the
+/// plain lists, or all of them when the game version is unknown. Call once after scanning.
 pub fn resolve_versioned_fields(mods: &mut [ModInfo], game_mm: Option<&str>) {
-    fn add(into: &mut Vec<String>, map: &std::collections::HashMap<String, Vec<String>>, game_mm: Option<&str>) {
-        let lists: Vec<&Vec<String>> = match game_mm {
-            Some(v) => map.get(v).into_iter().collect(),
-            None => map.values().collect(),
-        };
-        for id in lists.into_iter().flatten() {
+    /// `branch`: `None` for all versions.
+    fn add(
+        into: &mut Vec<String>,
+        map: &std::collections::HashMap<String, Vec<String>>,
+        branch: Option<Option<(u32, u32)>>,
+    ) {
+        let mut lists: Vec<(&String, &Vec<String>)> = map
+            .iter()
+            .filter(|(v, _)| branch.is_none_or(|b| b.is_some() && version_number(v) == b))
+            .collect();
+        lists.sort();
+        for id in lists.into_iter().flat_map(|(_, ids)| ids) {
             if !into.iter().any(|x| x.eq_ignore_ascii_case(id)) {
                 into.push(id.clone());
             }
         }
     }
+    let game = game_mm.and_then(version_number);
     for m in mods.iter_mut() {
+        let branch = game.map(|game| version_branch(m, game));
         let v = m.by_version.clone();
-        add(&mut m.dependencies, &v.dependencies, game_mm);
-        add(&mut m.load_after, &v.load_after, game_mm);
-        add(&mut m.load_before, &v.load_before, game_mm);
-        add(&mut m.incompatible_with, &v.incompatible_with, game_mm);
+        add(&mut m.dependencies, &v.dependencies, branch);
+        add(&mut m.load_after, &v.load_after, branch);
+        add(&mut m.load_before, &v.load_before, branch);
+        add(&mut m.incompatible_with, &v.incompatible_with, branch);
     }
 }
 static BBCODE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -622,6 +668,7 @@ mod tests {
             origin,
             languages: vec![],
             is_translation_mod: false,
+            translation_like: false,
             parent_package_id: None,
             steam_item_id: None,
             has_defs: true,
@@ -772,6 +819,70 @@ mod tests {
         );
         assert_eq!(mods[0].load_after, vec!["ludeon.rimworld", "a.after16"]);
         assert!(mods[0].load_before.is_empty(), "1.5-only loadBefore is not used on 1.6");
+    }
+
+    #[test]
+    fn the_newest_known_version_holds_on_a_newer_game() {
+        let after = |versions: &[&str], supported: &[&str], game: Option<&str>| {
+            let mut mods = vec![ModInfo {
+                supported_versions: supported.iter().map(|v| v.to_string()).collect(),
+                by_version: crate::models::VersionedLists {
+                    load_after: versions
+                        .iter()
+                        .map(|v| (v.to_string(), vec![format!("after.{v}")]))
+                        .collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }];
+            resolve_versioned_fields(&mut mods, game);
+            mods.remove(0).load_after
+        };
+        // The game's own block; else the newest before it; never a newer one.
+        assert_eq!(after(&["1.5", "1.6", "1.7"], &[], Some("1.7")), ["after.1.7"]);
+        assert_eq!(after(&["1.5", "1.6"], &["1.5", "1.6"], Some("1.7")), ["after.1.6"]);
+        assert_eq!(after(&["1.5", "1.8"], &[], Some("1.7")), ["after.1.5"]);
+        assert!(after(&["1.8"], &[], Some("1.7")).is_empty());
+        // Versions are numbers.
+        assert_eq!(after(&["1.9", "1.10"], &[], Some("1.11")), ["after.1.10"]);
+        // The mod supports the game and has no block for it: the old ones don't hold.
+        assert!(after(&["1.5"], &["1.5", "1.7"], Some("1.7")).is_empty());
+        assert!(after(&["1.5"], &["1.5", "1.6"], Some("1.7")).is_empty());
+        // Unknown game version: all of them, always in the same order.
+        assert_eq!(after(&["1.6", "1.5"], &[], None), ["after.1.5", "after.1.6"]);
+
+        // One version for all lists: 1.5's loadBefore doesn't come along with 1.6's loadAfter.
+        let meta = parse_about_xml(ABOUT).unwrap();
+        let mut mods = vec![ModInfo {
+            supported_versions: meta.supported_versions,
+            by_version: meta.by_version,
+            ..Default::default()
+        }];
+        resolve_versioned_fields(&mut mods, Some("1.7"));
+        assert_eq!(mods[0].load_after, ["a.after16"]);
+        assert_eq!(mods[0].dependencies, ["OskarPotocki.VanillaFactionsExpanded.Core"]);
+        assert!(mods[0].load_before.is_empty());
+    }
+
+    #[test]
+    fn rich_text_tags_are_not_part_of_names() {
+        // Not escaped (no XML at all), escaped, and in CDATA.
+        let about = "<ModMetaData><name><color=#ff0000>Red</color> <b>Mod</b></name>\
+             <author>&lt;color=red&gt;Some&lt;/color&gt;one</author>\
+             <description><![CDATA[<size=20>Big</size> <i>text</i>, 1 < 2 > 0]]></description>\
+             <modDependencies><li><packageId>c.d</packageId>\
+             <displayName>&lt;B&gt;Lib&lt;/B&gt;</displayName></li></modDependencies>\
+             <packageId>a.b</packageId></ModMetaData>";
+        let meta = parse_about_xml(about).expect("the mod must not vanish");
+        assert_eq!((meta.package_id.as_str(), meta.name.as_str()), ("a.b", "Red Mod"));
+        assert_eq!(meta.author, "Someone");
+        assert_eq!(meta.description, "Big text, 1 < 2 > 0");
+        assert_eq!(meta.dependency_info["c.d"].name, "Lib");
+
+        let authors = "<ModMetaData><packageId>a.b</packageId><name>&lt;color=red&gt;&lt;/color&gt;</name>\
+             <authors><li><color=blue>One</color></li><li>Two</li></authors></ModMetaData>";
+        let meta = parse_about_xml(authors).unwrap();
+        assert_eq!((meta.author.as_str(), meta.name.as_str()), ("One, Two", "a.b"));
     }
 
     #[test]

@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -61,6 +61,8 @@ pub struct OptimizationSummary {
     pub foreign_dds: usize,
     /// Our DDS that were already up to date.
     pub up_to_date: usize,
+    /// Our DDS removed: a mod update made the picture one that stays PNG.
+    pub outdated: usize,
 }
 
 /// Messages sent from the optimizer worker thread to the UI.
@@ -231,29 +233,32 @@ pub fn optimize_single_texture(source: &Path, opts: ConvertOptions) -> Result<Co
     encode_texture(source, &source.with_extension("dds"), opts)
 }
 
+/// Why a picture of this size is left as PNG, if it is.
+fn stays_png(w: u32, h: u32, max_size: Option<u32>) -> Option<ConvertOutcome> {
+    if w < MIN_TEXTURE_SIDE && h < MIN_TEXTURE_SIDE {
+        return Some(ConvertOutcome::SkippedSmall);
+    }
+    let (w, h) = target_dimensions(w, h, max_size);
+    (w % 4 != 0 || h % 4 != 0).then_some(ConvertOutcome::SkippedSize)
+}
+
 /// Encodes `source` into `dds_path` (which may live elsewhere, e.g. when the source was moved
 /// to the backup folder).
 pub fn encode_texture(source: &Path, dds_path: &Path, opts: ConvertOptions) -> Result<ConvertOutcome, String> {
     let mut img = image::open(source).map_err(|e| format!("{}: {}", source.display(), e))?;
 
-    let (mut w, mut h) = (img.width(), img.height());
-    if w < MIN_TEXTURE_SIDE && h < MIN_TEXTURE_SIDE {
-        return Ok(ConvertOutcome::SkippedSmall);
+    let (w, h) = (img.width(), img.height());
+    if let Some(skipped) = stays_png(w, h, opts.max_size) {
+        return Ok(skipped);
     }
 
     let (target_w, target_h) = target_dimensions(w, h, opts.max_size);
     if target_w != w || target_h != h {
         img = img.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3);
-        w = img.width();
-        h = img.height();
     }
 
     if opts.flip_vertical {
         img = img.flipv();
-    }
-
-    if w % 4 != 0 || h % 4 != 0 {
-        return Ok(ConvertOutcome::SkippedSize);
     }
 
     let rgba = img.to_rgba8();
@@ -279,22 +284,14 @@ pub fn encode_texture(source: &Path, dds_path: &Path, opts: ConvertOptions) -> R
     };
 
     // Write to a temp file and rename: a cancelled or crashed run never leaves a truncated .dds
-    // (a truncated file would look "newer than the PNG" and be loaded by the game).
-    let tmp_path = dds_path.with_extension("dds.tmp");
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
-        std::io::Write::write_all(&mut file, &dds_bytes)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("{}: write error: {}", dds_path.display(), e));
+    // (a truncated file would look "newer than the PNG" and be loaded by the game). The temp
+    // file's name is each write's own: two threads never write into one file.
+    if !dds_path.parent().is_some_and(Path::is_dir) {
+        // Removed meanwhile (a mod being updated or deleted): not made again for one DDS.
+        return Err(format!("{}: the folder is gone", dds_path.display()));
     }
-    std::fs::rename(&tmp_path, dds_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp_path);
-        format!("{}: rename error: {}", dds_path.display(), e)
-    })?;
+    crate::fs_util::write_atomic(dds_path, &dds_bytes)
+        .map_err(|e| format!("{}: write error: {}", dds_path.display(), e))?;
 
     Ok(outcome)
 }
@@ -314,12 +311,32 @@ pub struct ManifestEntry {
     pub flipped: Option<bool>,
     /// The maximum texture dimension applied at encoding time, if any.
     pub max_size: Option<u32>,
+    /// What the DDS has in it (`content_fingerprint`). `None`: written before this was logged.
+    pub dds_fp: Option<String>,
 }
 
 impl ManifestEntry {
     /// The DDS is stored the other way up than the installed game expects.
     pub fn wrong_orientation(&self, want_flipped: bool) -> bool {
         self.flipped.unwrap_or(false) != want_flipped
+    }
+
+    /// Whether the DDS on disk is still the one made here: a mod update may have put the author's
+    /// own in its place, and that one is not ours to change. `None`: nobody can tell.
+    fn dds_is_ours(&self) -> Option<bool> {
+        let logged = self.dds_fp.as_ref()?;
+        Some(content_fingerprint(&self.dds)? == *logged)
+    }
+
+    /// The same where it isn't logged: made long before the picture that came with an update
+    /// (the author's own would have come with it).
+    fn dds_is_older_than_its_picture(&self) -> bool {
+        const ONE_UPDATE: Duration = Duration::from_secs(10 * 60);
+        let modified = |path: &Path| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let (Some(dds), Some(source)) = (modified(&self.dds), modified(&self.source)) else {
+            return false;
+        };
+        source.duration_since(dds).is_ok_and(|later| later > ONE_UPDATE)
     }
 
     /// The DDS would come out another size with the requested max_size. A texture smaller
@@ -339,6 +356,15 @@ impl ManifestEntry {
 /// so on 1.7 the picture has to be stored flipped.
 pub fn engine_wants_flipped(engine: crate::game_install::GameEngine) -> bool {
     engine == crate::game_install::GameEngine::Waylith
+}
+
+/// "size:hash" of what a file has in it (FNV-1a), whenever it was written.
+fn content_fingerprint(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    Some(format!("{}:{hash:016x}", bytes.len()))
 }
 
 /// "size:mtime_secs" of a file.
@@ -365,10 +391,16 @@ pub fn manifest_index(entries: Vec<ManifestEntry>) -> HashMap<String, ManifestEn
 
 /// Adds or replaces entries (by DDS path) and rewrites the manifest without duplicates.
 pub fn merge_manifest(path: &Path, new_entries: &[ManifestEntry]) -> std::io::Result<()> {
-    if new_entries.is_empty() {
+    update_manifest(path, new_entries, &HashSet::new())
+}
+
+/// `merge_manifest` that also takes entries out (`dropped`: `path_key` of their DDS).
+fn update_manifest(path: &Path, new_entries: &[ManifestEntry], dropped: &HashSet<String>) -> std::io::Result<()> {
+    if new_entries.is_empty() && dropped.is_empty() {
         return Ok(());
     }
-    let mut index = manifest_index(read_manifest(path));
+    let mut index = manifest_index(try_read_manifest(path)?);
+    index.retain(|key, _| !dropped.contains(key));
     for e in new_entries {
         index.insert(path_key(&e.dds), e.clone());
     }
@@ -378,6 +410,51 @@ pub fn merge_manifest(path: &Path, new_entries: &[ManifestEntry]) -> std::io::Re
         std::fs::create_dir_all(parent)?;
     }
     write_manifest(path, &all)
+}
+
+/// Puts a picture back into its place from the backup, if it isn't there.
+fn put_picture_back(entry: &ManifestEntry) -> Result<(), String> {
+    if entry.source.is_file() {
+        return Ok(());
+    }
+    let backup = entry.backup.as_deref().filter(|b| b.is_file());
+    let backup = backup.ok_or_else(|| format!("{}: source image not found", entry.dds.display()))?;
+    move_file(backup, &entry.source).map_err(|e| format!("{}: {}", entry.source.display(), e))
+}
+
+/// Removes a DDS whose picture now stays PNG: it would go on showing the old one. The picture
+/// must be in its place first (from the backup if need be), so the mod keeps a texture. `false`:
+/// the DDS is the mod author's (or may be) and stays; it is nothing for the log any more.
+fn drop_outdated_dds(entry: &ManifestEntry) -> Result<bool, String> {
+    put_picture_back(entry)?;
+    let is_there = entry.dds.is_file();
+    let ours = || {
+        let known = entry.dds_is_ours();
+        known.unwrap_or_else(|| entry.dds_is_older_than_its_picture())
+    };
+    if is_there && !ours() {
+        return Ok(false);
+    }
+    match std::fs::remove_file(&entry.dds) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {}", entry.dds.display(), e)),
+        _ => Ok(true),
+    }
+}
+
+/// A picture was not converted: our DDS of it, made before a mod update, goes, and so does its
+/// place in the log (added to `dropped`). Whether a DDS went.
+fn settle_skipped(
+    source: &Path,
+    manifest: &HashMap<String, ManifestEntry>,
+    dropped: &std::sync::Mutex<HashSet<String>>,
+) -> Result<bool, String> {
+    let key = path_key(&source.with_extension("dds"));
+    let Some(entry) = manifest.get(&key) else {
+        return Ok(false);
+    };
+    let removed = drop_outdated_dds(entry)?;
+    dropped.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+    Ok(removed)
 }
 
 // Planning
@@ -454,8 +531,8 @@ pub fn plan_textures(
 /// How many DDS files from the manifest are on disk and stored the wrong way up for the
 /// installed game (e.g. made for 1.6, now played on 1.7).
 pub fn count_wrong_orientation(manifest: &Path, want_flipped: bool) -> usize {
-    read_manifest(manifest)
-        .iter()
+    manifest_index(read_manifest(manifest))
+        .values()
         .filter(|e| e.wrong_orientation(want_flipped) && e.dds.is_file())
         .count()
 }
@@ -465,25 +542,52 @@ pub fn count_wrong_orientation(manifest: &Path, want_flipped: bool) -> usize {
 pub enum Orientation {
     AsSource,
     Flipped,
-    /// The image looks the same both ways (symmetric or flat): orientation doesn't matter.
+    /// The picture is the same both ways (symmetric or flat), and the DDS shows it: there is
+    /// nothing to turn.
+    Symmetric,
+    /// No telling: hardly any difference, or the DDS is of another picture.
     Unclear,
 }
 
+/// A pixel as it is seen: the color under full transparency is not (and the encoder is free
+/// to change it), while the alpha of a one-color picture is its whole shape.
+fn seen(p: &image::Rgba<u8>) -> [u8; 4] {
+    let [r, g, b, a] = p.0;
+    let shown = |c: u8| (u16::from(c) * u16::from(a) / 255) as u8;
+    [shown(r), shown(g), shown(b), a]
+}
+
+/// How much two pictures of one size differ, over all four channels (0..255).
 fn mean_abs_diff(a: &image::RgbaImage, b: &image::RgbaImage) -> f64 {
     let mut sum = 0u64;
     for (p, q) in a.pixels().zip(b.pixels()) {
-        for c in 0..3 {
-            sum += (p[c] as i32 - q[c] as i32).unsigned_abs() as u64;
-        }
+        let (p, q) = (seen(p), seen(q));
+        sum += (0..4).map(|c| u64::from(p[c].abs_diff(q[c]))).sum::<u64>();
     }
-    sum as f64 / (a.width() as f64 * a.height() as f64 * 3.0).max(1.0)
+    sum as f64 / (a.width() as f64 * a.height() as f64 * 4.0).max(1.0)
 }
 
-/// Compares a decoded DDS with its source: same way up, flipped, or no telling.
+/// The same upside down, but for the rounding of a resize.
+fn is_symmetric(img: &image::RgbaImage) -> bool {
+    let (w, h) = img.dimensions();
+    (0..h / 2).all(|y| {
+        (0..w).all(|x| {
+            let (top, bottom) = (seen(img.get_pixel(x, y)), seen(img.get_pixel(x, h - 1 - y)));
+            (0..4).all(|c| top[c].abs_diff(bottom[c]) <= 2)
+        })
+    })
+}
+
+/// What compression alone changes is far below this.
+const SAME_PICTURE_DIFF: f64 = 16.0;
+
+/// Compares a decoded DDS with its source (of the same size).
 pub fn compare_orientation(decoded: &image::RgbaImage, source: &image::RgbaImage) -> Orientation {
     let same = mean_abs_diff(decoded, source);
     let flipped = mean_abs_diff(decoded, &image::imageops::flip_vertical(source));
-    if same * 2.0 < flipped {
+    if same <= SAME_PICTURE_DIFF && is_symmetric(source) {
+        Orientation::Symmetric
+    } else if same * 2.0 < flipped {
         Orientation::AsSource
     } else if flipped * 2.0 < same {
         Orientation::Flipped
@@ -497,11 +601,13 @@ pub fn detect_orientation(dds: &Path, source: &Path) -> Result<Orientation, Stri
     let file = std::fs::File::open(dds).map_err(|e| format!("{}: {}", dds.display(), e))?;
     let dds_file = image_dds::ddsfile::Dds::read(file).map_err(|e| format!("{}: {}", dds.display(), e))?;
     let decoded = image_dds::image_from_dds(&dds_file, 0).map_err(|e| format!("{}: {}", dds.display(), e))?;
-    let src = image::open(source)
+    let mut src = image::open(source)
         .map_err(|e| format!("{}: {}", source.display(), e))?
         .to_rgba8();
-    if src.dimensions() != decoded.dimensions() {
-        return Err(format!("{}: size differs from {}", dds.display(), source.display()));
+    // A DDS made smaller (`max_size`): the source the way it was made smaller then.
+    let (w, h) = decoded.dimensions();
+    if src.dimensions() != (w, h) {
+        src = image::imageops::resize(&src, w, h, image::imageops::FilterType::Lanczos3);
     }
     Ok(compare_orientation(&decoded, &src))
 }
@@ -511,10 +617,70 @@ pub fn detect_orientation(dds: &Path, source: &Path) -> Result<Orientation, Stri
 pub struct OrientationSummary {
     /// Re-encoded the other way up.
     pub fixed: usize,
-    /// Already the right way up (only the log was updated).
+    /// Already the right way up, or the same both ways (only the log was updated).
     pub already_ok: usize,
+    /// DDS removed: their pictures stay PNG since a mod update.
+    pub outdated: usize,
+    /// Could not be read or written: the log is left as it was, they stay to be fixed.
     pub errors: usize,
     pub cancelled: bool,
+}
+
+/// What became of one DDS in the pass.
+enum Turned {
+    /// Re-encoded; the fingerprint of the source it was made from, if that is in its place.
+    Fixed(Option<String>),
+    AlreadyOk,
+    Outdated,
+    /// The mod author's own DDS in the place of ours: left alone, and no longer in the log.
+    NotOurs,
+}
+
+/// Puts one DDS the right way up. Where the way up can't be told it is simply made again from
+/// its source: after that it is known. Errors are errors, nothing is assumed about them.
+fn turn_dds(e: &ManifestEntry, want_flipped: bool) -> Result<Turned, String> {
+    if e.dds_is_ours() == Some(false) {
+        put_picture_back(e)?;
+        return Ok(Turned::NotOurs);
+    }
+    let drop_it = || {
+        Ok(if drop_outdated_dds(e)? {
+            Turned::Outdated
+        } else {
+            Turned::NotOurs
+        })
+    };
+    // The source is next to the DDS, or in the backup folder if it was moved there.
+    let in_place = e.source.is_file();
+    let source = if in_place {
+        e.source.as_path()
+    } else {
+        let backup = e.backup.as_deref().filter(|b| b.is_file());
+        backup.ok_or_else(|| format!("{}: source image not found", e.dds.display()))?
+    };
+    let (w, h) = image::image_dimensions(source).map_err(|err| format!("{}: {}", source.display(), err))?;
+    if stays_png(w, h, e.max_size).is_some() {
+        return drop_it();
+    }
+    match detect_orientation(&e.dds, source)? {
+        Orientation::Symmetric => return Ok(Turned::AlreadyOk),
+        Orientation::AsSource if !want_flipped => return Ok(Turned::AlreadyOk),
+        Orientation::Flipped if want_flipped => return Ok(Turned::AlreadyOk),
+        Orientation::AsSource | Orientation::Flipped | Orientation::Unclear => {}
+    }
+    let source_fp = if in_place {
+        source_fingerprint(source)
+    } else {
+        e.source_fp.clone()
+    };
+    let opts = ConvertOptions {
+        flip_vertical: want_flipped,
+        max_size: e.max_size,
+    };
+    match encode_texture(source, &e.dds, opts)? {
+        ConvertOutcome::Bc7 | ConvertOutcome::Bc1 => Ok(Turned::Fixed(source_fp)),
+        ConvertOutcome::SkippedSize | ConvertOutcome::SkippedSmall => drop_it(),
+    }
 }
 
 pub enum OrientationMsg {
@@ -548,59 +714,59 @@ pub fn fix_orientation_with_manifest(
     stop: &AtomicBool,
 ) -> OrientationSummary {
     use std::sync::atomic::AtomicUsize;
-    let todo: Vec<ManifestEntry> = read_manifest(manifest)
-        .into_iter()
+    let Ok(entries) = try_read_manifest(manifest) else {
+        return OrientationSummary {
+            errors: 1,
+            ..Default::default()
+        };
+    };
+    // Each DDS once, by its last entry: two threads on one file would undo each other's work.
+    let mut todo: Vec<ManifestEntry> = manifest_index(entries)
+        .into_values()
         .filter(|e| e.flipped != Some(want_flipped) && e.dds.is_file())
         .collect();
+    todo.sort_by(|a, b| a.dds.cmp(&b.dds));
     let total = todo.len();
     let done = AtomicUsize::new(0);
     let fixed = AtomicUsize::new(0);
     let already_ok = AtomicUsize::new(0);
     let errors = AtomicUsize::new(0);
+    let outdated = AtomicUsize::new(0);
     let updated = std::sync::Mutex::new(Vec::new());
+    let dropped = std::sync::Mutex::new(HashSet::new());
 
     let work = || {
         todo.par_iter().for_each(|e| {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            // The source is next to the DDS, or in the backup folder if it was moved there.
-            let source = if e.source.is_file() {
-                Some(e.source.clone())
-            } else {
-                e.backup.clone().filter(|b| b.is_file())
-            };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<bool, String> {
-                let source = source.ok_or_else(|| format!("{}: source image not found", e.dds.display()))?;
-                let is_flipped = match detect_orientation(&e.dds, &source)? {
-                    Orientation::AsSource => false,
-                    Orientation::Flipped => true,
-                    Orientation::Unclear => want_flipped,
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| turn_dds(e, want_flipped)));
+            let record = |source_fp: Option<String>, dds_fp: Option<String>| {
+                let entry = ManifestEntry {
+                    flipped: Some(want_flipped),
+                    source_fp,
+                    dds_fp,
+                    ..e.clone()
                 };
-                if is_flipped == want_flipped {
-                    return Ok(false);
-                }
-                encode_texture(
-                    &source,
-                    &e.dds,
-                    ConvertOptions {
-                        flip_vertical: want_flipped,
-                        max_size: e.max_size,
-                    },
-                )?;
-                Ok(true)
-            }));
+                updated.lock().unwrap_or_else(|e| e.into_inner()).push(entry);
+            };
             match result {
-                Ok(Ok(changed)) => {
-                    if changed { &fixed } else { &already_ok }.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(mut list) = updated.lock() {
-                        list.push(ManifestEntry {
-                            flipped: Some(want_flipped),
-                            ..e.clone()
-                        });
-                    }
+                Ok(Ok(Turned::Fixed(source_fp))) => {
+                    fixed.fetch_add(1, Ordering::Relaxed);
+                    record(source_fp, content_fingerprint(&e.dds));
                 }
-                _ => {
+                Ok(Ok(Turned::AlreadyOk)) => {
+                    already_ok.fetch_add(1, Ordering::Relaxed);
+                    record(e.source_fp.clone(), e.dds_fp.clone());
+                }
+                Ok(Ok(turned @ (Turned::Outdated | Turned::NotOurs))) => {
+                    if matches!(turned, Turned::Outdated) {
+                        outdated.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut dropped = dropped.lock().unwrap_or_else(|e| e.into_inner());
+                    dropped.insert(path_key(&e.dds));
+                }
+                Ok(Err(_)) | Err(_) => {
                     errors.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -628,12 +794,15 @@ pub fn fix_orientation_with_manifest(
     }
 
     // Record the new orientation, also after a cancel (what was done stays done).
-    if let Ok(list) = updated.lock() {
-        let _ = merge_manifest(manifest, &list);
+    let updated = updated.into_inner().unwrap_or_else(|e| e.into_inner());
+    let dropped = dropped.into_inner().unwrap_or_else(|e| e.into_inner());
+    if update_manifest(manifest, &updated, &dropped).is_err() {
+        errors.fetch_add(1, Ordering::Relaxed);
     }
     OrientationSummary {
         fixed: fixed.load(Ordering::Relaxed),
         already_ok: already_ok.load(Ordering::Relaxed),
+        outdated: outdated.load(Ordering::Relaxed),
         errors: errors.load(Ordering::Relaxed),
         cancelled: stop.load(Ordering::Relaxed),
     }
@@ -644,11 +813,21 @@ pub fn manifest_path() -> PathBuf {
     crate::game_install::manager_data_dir().join("dds_manifest.tsv")
 }
 
+/// The log, or nothing when it can't be read: only for showing. Whoever writes the log back
+/// or decides by it reads it with `try_read_manifest`.
 pub fn read_manifest(path: &Path) -> Vec<ManifestEntry> {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Vec::new();
+    try_read_manifest(path).unwrap_or_default()
+}
+
+/// The log; empty only when there is no such file.
+fn try_read_manifest(path: &Path) -> std::io::Result<Vec<ManifestEntry>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
-    text.lines()
+    let entries = text
+        .lines()
         .filter_map(|line| {
             let mut parts = line.split('\t');
             let dds = parts.next()?.trim();
@@ -661,6 +840,7 @@ pub fn read_manifest(path: &Path) -> Vec<ManifestEntry> {
                 _ => None,
             };
             let max_size = parts.next().map(str::trim).and_then(|s| s.parse::<u32>().ok());
+            let dds_fp = parts.next().map(str::trim).filter(|s| !s.is_empty());
             if dds.is_empty() || source.is_empty() {
                 return None;
             }
@@ -671,14 +851,16 @@ pub fn read_manifest(path: &Path) -> Vec<ManifestEntry> {
                 source_fp: source_fp.map(str::to_string),
                 flipped,
                 max_size,
+                dds_fp: dds_fp.map(str::to_string),
             })
         })
-        .collect()
+        .collect();
+    Ok(entries)
 }
 
 fn manifest_line(e: &ManifestEntry) -> String {
     format!(
-        "{}\t{}\t{}\t{}\t{}\t{}\n",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
         e.dds.display(),
         e.source.display(),
         e.backup.as_ref().map(|b| b.display().to_string()).unwrap_or_default(),
@@ -688,7 +870,8 @@ fn manifest_line(e: &ManifestEntry) -> String {
             Some(false) => "0",
             None => "",
         },
-        e.max_size.map(|s| s.to_string()).unwrap_or_default()
+        e.max_size.map(|s| s.to_string()).unwrap_or_default(),
+        e.dds_fp.as_deref().unwrap_or_default()
     )
 }
 
@@ -711,14 +894,10 @@ fn write_manifest(path: &Path, entries: &[ManifestEntry]) -> std::io::Result<()>
             _ => Ok(()),
         };
     }
-    // Through a temporary file and a rename: a crash mid-write never leaves a cut log,
+    // Through a temporary file, fsync, and rename: a crash mid-write never leaves a cut log,
     // which rollback needs to find the DDS files and the moved sources.
     let text: String = entries.iter().map(manifest_line).collect();
-    let tmp = path.with_extension("tsv.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::fs_util::write_atomic(path, text)
 }
 
 /// `F:\Steam\...\tex.png` -> `<backup_root>\F\Steam\...\tex.png`
@@ -750,8 +929,33 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
     if std::fs::rename(from, to).is_ok() {
         return Ok(());
     }
-    std::fs::copy(from, to)?;
+    let mut source = std::fs::File::open(from)?;
+    let meta = source.metadata()?;
+    copy_whole(&mut source, meta.modified().ok(), to)?;
+    let _ = std::fs::set_permissions(to, meta.permissions());
+    drop(source);
     std::fs::remove_file(from)
+}
+
+/// Writes `to` through a temporary file beside it: half a picture must never pass for the
+/// picture, or the next rollback would delete the DDS that is left.
+fn copy_whole(source: &mut dyn std::io::Read, modified: Option<SystemTime>, to: &Path) -> std::io::Result<()> {
+    let mut name = to.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.rwmm_part", std::process::id()));
+    let part = to.with_file_name(name);
+    let mut write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&part)?;
+        std::io::copy(source, &mut file)?;
+        if let Some(time) = modified {
+            let _ = file.set_modified(time);
+        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&part, to)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&part);
+    })
 }
 
 fn texture_backup_root() -> PathBuf {
@@ -795,7 +999,23 @@ pub fn run_optimization(
     stop_flag: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        let manifest = manifest_index(read_manifest(&manifest_path()));
+        let manifest = match try_read_manifest(&manifest_path()) {
+            Ok(entries) => manifest_index(entries),
+            Err(e) => {
+                let _ = tx.send(OptimizationMsg::FileError(tr!(
+                    "Не удалось прочитать журнал DDS {}: {}",
+                    "Could not read the DDS log {}: {}",
+                    "无法读取 DDS 记录 {}：{}",
+                    manifest_path().display(),
+                    e
+                )));
+                let _ = tx.send(OptimizationMsg::Done(OptimizationSummary {
+                    errors: 1,
+                    ..Default::default()
+                }));
+                return;
+            }
+        };
         let plan = plan_textures(&mod_dirs, force, opts.flip_vertical, opts.max_size, &manifest);
         let textures = plan.to_convert;
         let total = textures.len();
@@ -817,6 +1037,9 @@ pub fn run_optimization(
         let bc1_count = Arc::new(AtomicUsize::new(0));
         let skipped_count = Arc::new(AtomicUsize::new(0));
         let created: Arc<std::sync::Mutex<Vec<ManifestEntry>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let outdated_count = AtomicUsize::new(0);
+        let not_ours_count = AtomicUsize::new(0);
+        let dropped = std::sync::Mutex::new(HashSet::new());
         let backup_root = texture_backup_root();
         let log_path = manifest_path();
         let log_lock = std::sync::Mutex::new(());
@@ -853,21 +1076,43 @@ pub fn run_optimization(
                     .unwrap_or_default();
 
                 let source_fp = source_fingerprint(path);
-                let conv_res =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| optimize_single_texture(path, opts)));
+                let key = path_key(&path.with_extension("dds"));
+                let not_ours = manifest.get(&key).is_some_and(|e| e.dds_is_ours() == Some(false));
+                let conv_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if not_ours {
+                        return Ok(None);
+                    }
+                    optimize_single_texture(path, opts).map(Some)
+                }));
 
                 match conv_res {
-                    Ok(Ok(ConvertOutcome::SkippedSize | ConvertOutcome::SkippedSmall)) => {
-                        skipped_count.fetch_add(1, Ordering::Relaxed);
+                    // A mod update put the author's own DDS in the place of ours.
+                    Ok(Ok(None)) => {
+                        not_ours_count.fetch_add(1, Ordering::Relaxed);
+                        dropped.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
                     }
-                    Ok(Ok(outcome)) => {
+                    Ok(Ok(Some(ConvertOutcome::SkippedSize | ConvertOutcome::SkippedSmall))) => {
+                        skipped_count.fetch_add(1, Ordering::Relaxed);
+                        match settle_skipped(path, &manifest, &dropped) {
+                            Ok(true) => {
+                                outdated_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                error_count.fetch_add(1, Ordering::Relaxed);
+                                let _ = tx_clone.send(OptimizationMsg::FileError(e));
+                            }
+                        }
+                    }
+                    Ok(Ok(Some(outcome))) => {
                         if outcome == ConvertOutcome::Bc7 {
                             bc7_count.fetch_add(1, Ordering::Relaxed);
                         } else {
                             bc1_count.fetch_add(1, Ordering::Relaxed);
                         }
                         let dds_path = path.with_extension("dds");
-                        let backup_target =
+                        let dds_fp = content_fingerprint(&dds_path);
+                        let mut backup_target =
                             (delete_source && dds_path.exists()).then(|| backup_path_for(&backup_root, path));
                         // Log the DDS right away, before the source is moved: if the app is closed or
                         // crashes mid-run, rollback still knows this DDS and where its source went (R3).
@@ -880,8 +1125,11 @@ pub fn run_optimization(
                                 source_fp: source_fp.clone(),
                                 flipped: Some(opts.flip_vertical),
                                 max_size: opts.max_size,
+                                dds_fp: dds_fp.clone(),
                             };
                             if let Err(e) = append_manifest(&log_path, &[entry]) {
+                                // Not logged: rollback would not know where the source went.
+                                backup_target = None;
                                 let _ = tx_clone.send(OptimizationMsg::FileError(tr!(
                                     "Не удалось записать журнал DDS {}: {}",
                                     "Could not write the DDS log {}: {}",
@@ -918,6 +1166,7 @@ pub fn run_optimization(
                                 source_fp,
                                 flipped: Some(opts.flip_vertical),
                                 max_size: opts.max_size,
+                                dds_fp,
                             });
                         }
                     }
@@ -958,7 +1207,8 @@ pub fn run_optimization(
         // Rewrite the log without duplicates, with the final backup paths (a failed move
         // leaves the source in place, so its entry gets no backup).
         if let Ok(list) = created.lock() {
-            if let Err(e) = merge_manifest(&manifest_path(), &list) {
+            let dropped = dropped.lock().unwrap_or_else(|e| e.into_inner());
+            if let Err(e) = update_manifest(&manifest_path(), &list, &dropped) {
                 let _ = tx.send(OptimizationMsg::FileError(tr!(
                     "Не удалось записать журнал DDS {}: {}",
                     "Could not write the DDS log {}: {}",
@@ -978,8 +1228,9 @@ pub fn run_optimization(
                 skipped: skipped_count.load(Ordering::Relaxed),
                 errors: error_count.load(Ordering::Relaxed),
                 sources_backed_up: deleted_count.load(Ordering::Relaxed),
-                foreign_dds: plan.foreign_dds,
+                foreign_dds: plan.foreign_dds + not_ours_count.load(Ordering::Relaxed),
                 up_to_date: plan.up_to_date,
+                outdated: outdated_count.load(Ordering::Relaxed),
             }));
         }
     });
@@ -1673,6 +1924,13 @@ fn dir_prefix(dir: &Path) -> String {
 /// and the rest of the log is kept as it is (O1).
 pub fn rollback_in(mod_dirs: &[PathBuf], manifest: &Path, only_these: bool) -> RollbackResult {
     let mut res = RollbackResult::default();
+    // Without the log nothing can be undone, and every DDS of ours would look like a foreign one.
+    let Ok(raw_entries) = try_read_manifest(manifest) else {
+        res.errors = 1;
+        return res;
+    };
+    let mut entries: Vec<ManifestEntry> = manifest_index(raw_entries).into_values().collect();
+    entries.sort_by(|a, b| a.dds.cmp(&b.dds));
     // Entries that stay in the log: failed ones, and (with `only_these`) other mods'.
     let mut failed: Vec<ManifestEntry> = Vec::new();
     let roots: Vec<String> = mod_dirs.iter().map(|d| dir_prefix(d)).collect();
@@ -1681,7 +1939,7 @@ pub fn rollback_in(mod_dirs: &[PathBuf], manifest: &Path, only_these: bool) -> R
         roots.iter().any(|root| key.starts_with(root.as_str()))
     };
 
-    for entry in read_manifest(manifest) {
+    for entry in entries {
         if only_these && !inside(&entry.dds) {
             failed.push(entry);
             continue;
@@ -1695,11 +1953,17 @@ pub fn rollback_in(mod_dirs: &[PathBuf], manifest: &Path, only_these: bool) -> R
                 }
             }
         }
-        // Only remove the DDS once the source is back in place, so the mod keeps a texture.
-        if ok && entry.dds.is_file() && entry.source.exists() {
-            match std::fs::remove_file(&entry.dds) {
-                Ok(()) => res.removed += 1,
-                Err(_) => ok = false,
+        // Only remove the DDS once the source is back in place, so the mod keeps a texture. The
+        // author's own, which an update put in the place of ours, stays.
+        if ok && entry.dds.is_file() && entry.dds_is_ours() != Some(false) {
+            if entry.source.exists() {
+                match std::fs::remove_file(&entry.dds) {
+                    Ok(()) => res.removed += 1,
+                    Err(_) => ok = false,
+                }
+            } else {
+                // Neither source nor backup is available: report an error and keep tracking the DDS.
+                ok = false;
             }
         }
         if !ok {
@@ -1711,6 +1975,7 @@ pub fn rollback_in(mod_dirs: &[PathBuf], manifest: &Path, only_these: bool) -> R
         res.errors += 1;
     }
 
+    let mut stems = ImageStems::new();
     for mod_dir in mod_dirs {
         for entry in WalkDir::new(mod_dir).into_iter().filter_map(|e| e.ok()) {
             let path = entry.path();
@@ -1725,16 +1990,49 @@ pub fn rollback_in(mod_dirs: &[PathBuf], manifest: &Path, only_these: bool) -> R
             if !is_dds {
                 continue;
             }
-            let has_source = ["png", "jpg", "jpeg"]
-                .iter()
-                .any(|ext| path.with_extension(ext).is_file());
-            if has_source {
+            if has_sibling_image_source(path, &mut stems) {
                 res.unlogged.push(path.to_path_buf());
             }
         }
     }
 
     res
+}
+
+/// The pictures of each folder looked into, by name without the extension.
+type ImageStems = HashMap<PathBuf, std::collections::HashSet<std::ffi::OsString>>;
+
+/// True when a `.png`/`.jpg`/`.jpeg` file (any letter case) sits next to `dds_path`. A folder
+/// is listed once (`stems`), not for each of its DDS files.
+fn has_sibling_image_source(dds_path: &Path, stems: &mut ImageStems) -> bool {
+    if ["png", "jpg", "jpeg"]
+        .iter()
+        .any(|ext| dds_path.with_extension(ext).is_file())
+    {
+        return true;
+    }
+    if crate::platform::CASE_INSENSITIVE_PATHS {
+        return false;
+    }
+    let (Some(parent), Some(stem)) = (dds_path.parent(), dds_path.file_stem()) else {
+        return false;
+    };
+    if !stems.contains_key(parent) {
+        let is_image = |p: &PathBuf| {
+            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("");
+            ["png", "jpg", "jpeg"].iter().any(|i| ext.eq_ignore_ascii_case(i)) && p.is_file()
+        };
+        let found = std::fs::read_dir(parent)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(is_image)
+            .filter_map(|p| p.file_stem().map(|s| s.to_os_string()))
+            .collect();
+        stems.insert(parent.to_path_buf(), found);
+    }
+    stems.get(parent).is_some_and(|names| names.contains(stem))
 }
 
 /// Deletes the given files; returns (removed, errors).
@@ -1769,9 +2067,9 @@ mod tests {
     #[test]
     #[ignore]
     fn live_dds_orientation() {
-        let entries = read_manifest(&manifest_path());
+        let entries: Vec<_> = manifest_index(read_manifest(&manifest_path())).into_values().collect();
         let step = (entries.len() / 40).max(1);
-        let mut counts = [0usize; 3];
+        let mut counts = [0usize; 4];
         for e in entries.iter().step_by(step).take(40) {
             match detect_orientation(&e.dds, &e.source) {
                 Ok(o) => {
@@ -1782,8 +2080,8 @@ mod tests {
             }
         }
         println!(
-            "--- as source: {}, flipped: {}, unclear: {}",
-            counts[0], counts[1], counts[2]
+            "--- as source: {}, flipped: {}, symmetric: {}, unclear: {}",
+            counts[0], counts[1], counts[2], counts[3]
         );
     }
 
@@ -1793,7 +2091,7 @@ mod tests {
     #[ignore]
     fn live_flip_on_copies() {
         let dir = temp_dir("live_flip");
-        let entries = read_manifest(&manifest_path());
+        let entries: Vec<_> = manifest_index(read_manifest(&manifest_path())).into_values().collect();
         let step = (entries.len() / 30).max(1);
         let mut copies = Vec::new();
         for (i, e) in entries.iter().step_by(step).take(30).enumerate() {
@@ -1806,6 +2104,7 @@ mod tests {
                     source_fp: None,
                     flipped: e.flipped,
                     max_size: e.max_size,
+                    dds_fp: None,
                 });
             }
         }
@@ -1847,6 +2146,7 @@ mod tests {
             source_fp: None,
             flipped: f,
             max_size: None,
+            dds_fp: None,
         };
         let manifest = dir.join("dds_manifest.tsv");
         append_manifest(
@@ -1888,6 +2188,7 @@ mod tests {
             source_fp: None,
             flipped: None,
             max_size: None,
+            dds_fp: None,
         };
         append_manifest(&manifest, &[entry]).unwrap();
         let (tx, _rx) = mpsc::channel();
@@ -1912,6 +2213,490 @@ mod tests {
     fn write_png(path: &Path, w: u32, h: u32, alpha: u8) {
         let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 4) as u8, (y * 4) as u8, 120, alpha]));
         img.save(path).unwrap();
+    }
+
+    fn logged(png: &Path, flipped: Option<bool>, max_size: Option<u32>) -> ManifestEntry {
+        ManifestEntry {
+            dds: png.with_extension("dds"),
+            source: png.to_path_buf(),
+            backup: None,
+            source_fp: source_fingerprint(png),
+            flipped,
+            max_size,
+            dds_fp: content_fingerprint(&png.with_extension("dds")),
+        }
+    }
+
+    /// The flip pass over a log.
+    fn flip_pass(manifest: &Path, want_flipped: bool) -> OrientationSummary {
+        let (tx, _rx) = mpsc::channel();
+        fix_orientation_with_manifest(manifest, want_flipped, 4, &tx, &AtomicBool::new(false))
+    }
+
+    fn save_png(path: &Path, w: u32, h: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) {
+        let img = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba(pixel(x, y)));
+        img.save(path).unwrap();
+    }
+
+    #[test]
+    fn a_texture_made_smaller_is_compared_and_turned() {
+        let dir = temp_dir("flip_smaller");
+        let png = dir.join("big.png");
+        save_png(&png, 256, 128, |x, y| [x as u8, (y * 2) as u8, 90, 255]);
+        let small = ConvertOptions {
+            flip_vertical: false,
+            max_size: Some(128),
+        };
+        optimize_single_texture(&png, small).unwrap();
+        let dds = png.with_extension("dds");
+        assert_eq!(detect_orientation(&dds, &png), Ok(Orientation::AsSource));
+        let log = dir.join("log.tsv");
+        append_manifest(&log, &[logged(&png, None, Some(128))]).unwrap();
+        let s = flip_pass(&log, true);
+        assert_eq!((s.fixed, s.already_ok, s.outdated, s.errors), (1, 0, 0, 0));
+        assert_eq!(detect_orientation(&dds, &png), Ok(Orientation::Flipped));
+        // Still the smaller size.
+        let bytes = std::fs::read(&dds).unwrap();
+        assert_eq!(bytes[16..20], 128u32.to_le_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shape_in_the_alpha_alone_has_a_way_up() {
+        let dir = temp_dir("flip_alpha");
+        let png = dir.join("mask.png");
+        save_png(&png, 64, 64, |_, y| [255, 255, 255, if y < 24 { 255 } else { 0 }]);
+        let dds = png.with_extension("dds");
+        for (flip_vertical, expected) in [(false, Orientation::AsSource), (true, Orientation::Flipped)] {
+            let opts = ConvertOptions {
+                flip_vertical,
+                max_size: None,
+            };
+            assert_eq!(optimize_single_texture(&png, opts).unwrap(), ConvertOutcome::Bc7);
+            assert_eq!(detect_orientation(&dds, &png), Ok(expected));
+        }
+        // Black: without the alpha there is nothing at all.
+        save_png(&png, 64, 64, |_, y| [0, 0, 0, if y < 24 { 255 } else { 0 }]);
+        optimize_single_texture(&png, ConvertOptions::default()).unwrap();
+        assert_eq!(detect_orientation(&dds, &png), Ok(Orientation::AsSource));
+        // The color under full transparency is not seen: it decides nothing.
+        let noisy = image::RgbaImage::from_fn(8, 8, |x, y| image::Rgba([(x * 30) as u8, (y * 30) as u8, 0, 0]));
+        assert_eq!(mean_abs_diff(&noisy, &image::RgbaImage::new(8, 8)), 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_symmetric_texture_is_settled_once() {
+        let dir = temp_dir("flip_symmetric");
+        let log = dir.join("log.tsv");
+        for (name, max_size) in [("stripes", None), ("smaller", Some(64))] {
+            let png = dir.join(format!("{name}.png"));
+            save_png(&png, 128, 128, |x, _| [(x * 2) as u8, 40, 90, 255]);
+            let opts = ConvertOptions {
+                flip_vertical: false,
+                max_size,
+            };
+            optimize_single_texture(&png, opts).unwrap();
+            assert_eq!(
+                detect_orientation(&png.with_extension("dds"), &png),
+                Ok(Orientation::Symmetric)
+            );
+            append_manifest(&log, &[logged(&png, None, max_size)]).unwrap();
+        }
+        let before = std::fs::read(dir.join("stripes.dds")).unwrap();
+        assert_eq!(count_wrong_orientation(&log, true), 2);
+        let s = flip_pass(&log, true);
+        assert_eq!((s.fixed, s.already_ok, s.errors), (0, 2, 0));
+        assert_eq!(count_wrong_orientation(&log, true), 0, "not wrong for good");
+        assert_eq!(flip_pass(&log, true), OrientationSummary::default());
+        assert_eq!(
+            std::fs::read(dir.join("stripes.dds")).unwrap(),
+            before,
+            "nothing to turn"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A DDS of another picture (a mod update) tells nothing about the new one: it is made again.
+    #[test]
+    fn what_can_not_be_told_is_made_again() {
+        let dir = temp_dir("flip_unclear");
+        let log = dir.join("log.tsv");
+        let png = dir.join("tex.png");
+        write_png(&png, 64, 64, 255);
+        optimize_single_texture(&png, ConvertOptions::default()).unwrap();
+        append_manifest(&log, &[logged(&png, None, None)]).unwrap();
+        save_png(&png, 64, 64, |x, y| {
+            if x < 32 && y < 8 {
+                [255, 255, 255, 255]
+            } else {
+                [200, 0, 0, 255]
+            }
+        });
+        let dds = png.with_extension("dds");
+        assert_eq!(detect_orientation(&dds, &png), Ok(Orientation::Unclear));
+        let s = flip_pass(&log, true);
+        assert_eq!((s.fixed, s.errors), (1, 0));
+        assert_eq!(detect_orientation(&dds, &png), Ok(Orientation::Flipped));
+        // The log knows which picture it is of now.
+        let left = read_manifest(&log);
+        assert_eq!(
+            (left[0].flipped, &left[0].source_fp),
+            (Some(true), &source_fingerprint(&png))
+        );
+
+        // The same for a flat new picture, which has no way up at all.
+        save_png(&png, 64, 64, |_, _| [0, 255, 0, 255]);
+        assert_eq!(flip_pass(&log, false).fixed, 1);
+        assert_eq!(detect_orientation(&dds, &png), Ok(Orientation::Symmetric));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_error_is_not_recorded_as_the_right_way_up() {
+        let dir = temp_dir("flip_error");
+        let log = dir.join("log.tsv");
+        let (broken, no_source) = (dir.join("broken.png"), dir.join("no_source.png"));
+        write_png(&broken, 64, 64, 255);
+        std::fs::write(broken.with_extension("dds"), b"DDS garbage").unwrap();
+        std::fs::write(no_source.with_extension("dds"), b"DDS ").unwrap();
+        append_manifest(&log, &[logged(&broken, None, None), logged(&no_source, None, None)]).unwrap();
+        for _ in 0..2 {
+            let s = flip_pass(&log, true);
+            assert_eq!((s.fixed, s.already_ok, s.outdated, s.errors), (0, 0, 0, 2));
+        }
+        assert!(read_manifest(&log).iter().all(|e| e.flipped.is_none()));
+        assert_eq!(count_wrong_orientation(&log, true), 2);
+
+        // A log that can't be read is an error too, and stays as it is.
+        std::fs::write(&log, b"\xff\xfe").unwrap();
+        assert_eq!(flip_pass(&log, true).errors, 1);
+        assert_eq!(std::fs::read(&log).unwrap(), b"\xff\xfe");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_last_entry_of_a_dds_counts() {
+        let dir = temp_dir("duplicates");
+        let log = dir.join("log.tsv");
+        let png = dir.join("tex.png");
+        write_png(&png, 64, 64, 255);
+        optimize_single_texture(&png, ConvertOptions::default()).unwrap();
+        append_manifest(&log, &[logged(&png, None, None), logged(&png, Some(true), None)]).unwrap();
+        assert_eq!(count_wrong_orientation(&log, true), 0);
+        assert_eq!(
+            flip_pass(&log, true),
+            OrientationSummary::default(),
+            "nothing to do by the last one"
+        );
+
+        // The other way round: one DDS to turn, once.
+        append_manifest(&log, &[logged(&png, None, None)]).unwrap();
+        assert_eq!(count_wrong_orientation(&log, true), 1);
+        let s = flip_pass(&log, true);
+        assert_eq!((s.fixed, s.already_ok, s.errors), (1, 0, 0));
+        let left = read_manifest(&log);
+        assert_eq!((left.len(), left[0].flipped), (1, Some(true)));
+
+        // Rolled back once, too.
+        append_manifest(&log, &left).unwrap();
+        let res = rollback_with_manifest(std::slice::from_ref(&dir), &log);
+        assert_eq!((res.removed, res.errors), (1, 0));
+        assert!(!log.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn threads_do_not_share_a_temporary_file() {
+        let dir = temp_dir("parallel");
+        // Two pictures of one DDS at once, and many of their own.
+        let (a, b, dds) = (dir.join("a.png"), dir.join("b.png"), dir.join("shared.dds"));
+        write_png(&a, 64, 64, 255);
+        save_png(&b, 128, 128, |x, y| [x as u8, 0, y as u8, 255]);
+        let valid: Vec<Vec<u8>> = [&a, &b]
+            .map(|png| {
+                encode_texture(png, &dds, ConvertOptions::default()).unwrap();
+                std::fs::read(&dds).unwrap()
+            })
+            .into();
+        let start = std::sync::Barrier::new(9);
+        let over = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let writers: Vec<_> = (0..8)
+                .map(|i| {
+                    let (source, expected) = if i % 2 == 0 { (&a, &valid[0]) } else { (&b, &valid[1]) };
+                    let (dds, dir, start) = (&dds, &dir, &start);
+                    s.spawn(move || {
+                        start.wait();
+                        for n in 0..25 {
+                            if let Err(e) = encode_texture(source, dds, ConvertOptions::default()) {
+                                // Windows may refuse to replace a file somebody has open: access
+                                // denied, or a sharing violation. Nothing else may go wrong.
+                                let refused = ["(os error 5)", "(os error 32)"].iter().any(|text| e.contains(text));
+                                assert!(cfg!(windows) && refused, "{e}");
+                            }
+                            if n % 5 == 0 {
+                                let own = dir.join(format!("own_{i}_{n}.dds"));
+                                encode_texture(source, &own, ConvertOptions::default()).unwrap();
+                                assert_eq!(&std::fs::read(own).unwrap(), expected);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            // Whoever looks meanwhile sees one or the other, whole.
+            let reader = s.spawn(|| {
+                start.wait();
+                while !over.load(Ordering::Relaxed) {
+                    if let Ok(bytes) = std::fs::read(&dds) {
+                        assert!(valid.contains(&bytes), "{} bytes", bytes.len());
+                    }
+                }
+            });
+            let results: Vec<_> = writers.into_iter().map(|w| w.join()).collect();
+            over.store(true, Ordering::Relaxed);
+            let seen = reader.join();
+            for result in results.into_iter().chain([seen]) {
+                if let Err(panic) = result {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+        });
+        assert!(valid.contains(&std::fs::read(&dds).unwrap()), "one or the other, whole");
+        let mut names = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name());
+        assert!(names.all(|n| !n.to_string_lossy().ends_with(".tmp")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_is_not_made_again() {
+        let dir = temp_dir("gone_folder");
+        let png = dir.join("tex.png");
+        write_png(&png, 64, 64, 255);
+        let gone = dir.join("removed mod");
+        let dds = gone.join("tex.dds");
+        assert!(encode_texture(&png, &dds, ConvertOptions::default()).is_err());
+        assert!(!gone.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn set_age(path: &Path, secs: u64) {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// The whole run, with the log in the tests' own folder (no other test may use that one).
+    #[test]
+    fn a_run_settles_what_mod_updates_changed() {
+        let dir = temp_dir("run");
+        let textures = dir.join("Mod").join("Textures");
+        std::fs::create_dir_all(&textures).unwrap();
+        let file = |name: &str| textures.join(name);
+        let log = manifest_path();
+        let _ = std::fs::remove_file(&log);
+        let run = || {
+            let (tx, rx) = mpsc::channel();
+            let stop = Arc::new(AtomicBool::new(false));
+            run_optimization(
+                vec![dir.join("Mod")],
+                false,
+                false,
+                ConvertOptions::default(),
+                4,
+                tx,
+                stop,
+            );
+            rx.iter()
+                .find_map(|msg| match msg {
+                    OptimizationMsg::Done(s) => Some(s),
+                    OptimizationMsg::FileError(e) => panic!("{e}"),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let in_log = || {
+            let mut names: Vec<String> = read_manifest(&log)
+                .iter()
+                .map(|e| e.source.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        for name in ["kept.png", "small.png", "author.png", "author_small.png"] {
+            write_png(&file(name), 64, 64, 255);
+        }
+        assert_eq!(run().bc1, 4);
+        assert_eq!(in_log(), ["author", "author_small", "kept", "small"]);
+        assert!(read_manifest(&log).iter().all(|e| e.dds_is_ours() == Some(true)));
+
+        // The update: new pictures, two of them small, two with the author's own DDS.
+        write_png(&file("small.png"), 32, 32, 255);
+        write_png(&file("author_small.png"), 32, 32, 255);
+        write_png(&file("author.png"), 128, 128, 255);
+        for name in ["author.dds", "author_small.dds"] {
+            std::fs::write(file(name), b"the author's").unwrap();
+        }
+        let s = run();
+        assert_eq!((s.bc1, s.bc7, s.errors), (0, 0, 0), "{s:?}");
+        assert_eq!((s.outdated, s.up_to_date, s.foreign_dds), (1, 1, 2), "{s:?}");
+        assert!(!file("small.dds").exists());
+        for name in ["author.dds", "author_small.dds"] {
+            assert_eq!(std::fs::read(file(name)).unwrap(), b"the author's", "{name}");
+        }
+        assert_eq!(in_log(), ["kept"]);
+        // From now on they are the author's like any other.
+        let s = run();
+        assert_eq!(
+            (s.outdated, s.up_to_date, s.foreign_dds, s.skipped),
+            (0, 1, 2, 1),
+            "{s:?}"
+        );
+        let _ = std::fs::remove_file(&log);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_authors_dds_is_neither_turned_nor_removed() {
+        let dir = temp_dir("authors_dds");
+        let (log, png) = (dir.join("log.tsv"), dir.join("tex.png"));
+        let dds = png.with_extension("dds");
+        let backup = dir.join("backup").join("tex.png");
+        for size in [64, 32] {
+            write_png(&png, 64, 64, 255);
+            optimize_single_texture(&png, ConvertOptions::default()).unwrap();
+            let mut entry = logged(&png, None, None);
+            // The picture is in the backup only.
+            move_file(&png, &backup).unwrap();
+            write_png(&backup, size, size, 255);
+            entry.backup = Some(backup.clone());
+            let _ = std::fs::remove_file(&log);
+            append_manifest(&log, std::slice::from_ref(&entry)).unwrap();
+            assert_eq!(read_manifest(&log), [entry.clone()]);
+            std::fs::write(&dds, b"the author's").unwrap();
+            assert_eq!(flip_pass(&log, true), OrientationSummary::default(), "{size}");
+            assert_eq!(std::fs::read(&dds).unwrap(), b"the author's");
+            assert!(png.is_file() && read_manifest(&log).is_empty(), "nothing is lost");
+            // Nor by a rollback.
+            append_manifest(&log, &[entry]).unwrap();
+            let res = rollback_with_manifest(std::slice::from_ref(&dir), &log);
+            assert_eq!((res.removed, res.errors), (0, 0));
+            assert_eq!(std::fs::read(&dds).unwrap(), b"the author's");
+            let _ = std::fs::remove_file(&png);
+        }
+
+        // As long as ours was, too: pictures of one size make DDS of one size.
+        write_png(&png, 64, 64, 255);
+        optimize_single_texture(&png, ConvertOptions::default()).unwrap();
+        let entry = logged(&png, None, None);
+        let mut bytes = std::fs::read(&dds).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&dds, bytes).unwrap();
+        assert_eq!(entry.dds_is_ours(), Some(false));
+
+        // Turned, it is still known as ours.
+        write_png(&png, 64, 64, 255);
+        optimize_single_texture(&png, ConvertOptions::default()).unwrap();
+        append_manifest(&log, &[logged(&png, None, None)]).unwrap();
+        assert_eq!(flip_pass(&log, true).fixed, 1);
+        assert_eq!(read_manifest(&log)[0].dds_is_ours(), Some(true));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Logged by an older version, nobody knows what was in the DDS: one much older than the
+    /// picture can't have come with it.
+    #[test]
+    fn without_a_fingerprint_the_dates_decide() {
+        let dir = temp_dir("dates");
+        let png = dir.join("tex.png");
+        let dds = png.with_extension("dds");
+        write_png(&png, 32, 32, 255);
+        let old = "{dds}\t{png}\t\t1:1\t1\t64";
+        let line = old
+            .replace("{dds}", &dds.display().to_string())
+            .replace("{png}", &png.display().to_string());
+        let log = dir.join("log.tsv");
+        std::fs::write(&log, line).unwrap();
+        let entry = read_manifest(&log).remove(0);
+        assert_eq!((entry.max_size, &entry.dds_fp), (Some(64), &None));
+        for (dds_age, png_age, goes) in [(0, 0, false), (500, 0, false), (0, 5000, false), (5000, 0, true)] {
+            std::fs::write(&dds, b"DDS ").unwrap();
+            set_age(&dds, dds_age);
+            set_age(&png, png_age);
+            assert_eq!(drop_outdated_dds(&entry), Ok(goes), "{dds_age} {png_age}");
+            assert_eq!(dds.exists(), !goes);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A mod update made the picture smaller than 64 px, or not a multiple of 4: the old DDS
+    /// would go on hiding it.
+    #[test]
+    fn the_dds_of_a_picture_that_stays_png_goes() {
+        for (name, w, h) in [("small", 32, 32), ("odd", 66, 64)] {
+            let dir = temp_dir(&format!("outdated_{name}"));
+            let log = dir.join("log.tsv");
+            let (png, other) = (dir.join("tex.png"), dir.join("other.png"));
+            let dds = png.with_extension("dds");
+            let make = || {
+                for p in [&png, &other] {
+                    write_png(p, 64, 64, 255);
+                    optimize_single_texture(p, ConvertOptions::default()).unwrap();
+                }
+                let _ = std::fs::remove_file(&log);
+                append_manifest(&log, &[logged(&png, None, None), logged(&other, Some(true), None)]).unwrap();
+                write_png(&png, w, h, 255);
+            };
+            let only_other_is_left = || {
+                assert!(!dds.exists() && png.is_file(), "{name}");
+                let left = read_manifest(&log);
+                assert!(left.len() == 1 && left[0].source == other, "{name}: {left:?}");
+            };
+
+            // The flip pass: counted apart, not as turned.
+            make();
+            let s = flip_pass(&log, true);
+            assert_eq!((s.fixed, s.already_ok, s.outdated, s.errors), (0, 0, 1, 0), "{name}");
+            only_other_is_left();
+
+            // A conversion run.
+            make();
+            let outcome = optimize_single_texture(&png, ConvertOptions::default()).unwrap();
+            assert!(matches!(
+                outcome,
+                ConvertOutcome::SkippedSize | ConvertOutcome::SkippedSmall
+            ));
+            let index = manifest_index(read_manifest(&log));
+            let dropped = std::sync::Mutex::new(HashSet::new());
+            assert_eq!(settle_skipped(&png, &index, &dropped), Ok(true));
+            update_manifest(&log, &[], &dropped.into_inner().unwrap()).unwrap();
+            only_other_is_left();
+
+            // Not ours: the author's DDS stays.
+            std::fs::write(&dds, b"author").unwrap();
+            let dropped = std::sync::Mutex::new(HashSet::new());
+            let index = manifest_index(read_manifest(&log));
+            assert_eq!(settle_skipped(&png, &index, &dropped), Ok(false));
+            assert!(dds.exists() && dropped.into_inner().unwrap().is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn an_outdated_dds_goes_only_once_its_picture_is_back() {
+        let dir = temp_dir("outdated_backup");
+        let png = dir.join("tex.png");
+        let backup = dir.join("backup").join("tex.png");
+        std::fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        std::fs::write(png.with_extension("dds"), b"DDS ").unwrap();
+        let mut entry = logged(&png, None, None);
+        assert!(drop_outdated_dds(&entry).is_err(), "it is all the mod has");
+        assert!(entry.dds.exists());
+        write_png(&backup, 32, 32, 255);
+        entry.backup = Some(backup.clone());
+        drop_outdated_dds(&entry).unwrap();
+        assert!(png.is_file() && !backup.exists() && !entry.dds.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Reads (fourcc, mipmap count) from a DDS header.
@@ -1957,7 +2742,8 @@ mod tests {
             optimize_single_texture(&tiny, opts).unwrap(),
             ConvertOutcome::SkippedSmall
         );
-        assert!(!dir.join("opaque.dds.tmp").exists());
+        let mut names = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name());
+        assert!(names.all(|n| !n.to_string_lossy().ends_with(".tmp")));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1994,6 +2780,7 @@ mod tests {
             source_fp: Some("1:1".into()),
             flipped: Some(false),
             max_size: None,
+            dds_fp: None,
         };
         merge_manifest(&log, &[entry("a"), entry("b")]).unwrap();
         merge_manifest(&log, &[entry("c")]).unwrap();
@@ -2025,6 +2812,7 @@ mod tests {
                 source_fp: source_fingerprint(&ours_fresh),
                 flipped: None,
                 max_size: None,
+                dds_fp: None,
             },
             ManifestEntry {
                 dds: ours_stale.with_extension("dds"),
@@ -2033,6 +2821,7 @@ mod tests {
                 source_fp: Some("1:1".into()),
                 flipped: None,
                 max_size: None,
+                dds_fp: None,
             },
         ];
         let manifest = manifest_index(entries);
@@ -2114,6 +2903,7 @@ mod tests {
                 source_fp: None,
                 flipped: None,
                 max_size: None,
+                dds_fp: None,
             }],
         )
         .unwrap();
@@ -2175,6 +2965,7 @@ mod tests {
                 source_fp: None,
                 flipped: Some(false),
                 max_size: None,
+                dds_fp: None,
             });
             files.push((source, dds));
         }
@@ -2244,6 +3035,7 @@ mod tests {
             source_fp: source_fingerprint(&png),
             flipped: Some(false),
             max_size: Some(2048),
+            dds_fp: None,
         }]);
 
         // Same size setting -> up to date
@@ -2457,6 +3249,111 @@ mod tests {
         );
         assert_eq!(estimate_mod_vram(&m, GameEngine::Unity, Some("1.5.1"), false), px(64));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_log_is_left_alone() {
+        let dir = temp_dir("bad_log");
+        let textures = dir.join("Mod").join("Textures");
+        std::fs::create_dir_all(&textures).unwrap();
+        std::fs::write(textures.join("a.dds"), b"DDS ").unwrap();
+        std::fs::write(textures.join("a.png"), b"png").unwrap();
+        let log = dir.join("log.tsv");
+        let bytes = b"C:\\a.dds\tC:\\a.png\n\xff\xfe\n";
+        std::fs::write(&log, bytes).unwrap();
+
+        let res = rollback_with_manifest(&[dir.join("Mod")], &log);
+        assert_eq!((res.errors, res.removed), (1, 0));
+        assert!(res.unlogged.is_empty(), "nobody knows whose the DDS are");
+        let entry = ManifestEntry {
+            dds: "b.dds".into(),
+            source: "b.png".into(),
+            backup: None,
+            source_fp: None,
+            flipped: None,
+            max_size: None,
+            dds_fp: None,
+        };
+        assert!(merge_manifest(&log, &[entry]).is_err());
+        assert_eq!(std::fs::read(&log).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_copy_never_looks_like_the_picture() {
+        struct Breaks(bool);
+        impl std::io::Read for Breaks {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("disk gone"));
+                }
+                buf[..4].copy_from_slice(b"half");
+                Ok(4)
+            }
+        }
+        let dir = temp_dir("broken_copy");
+        let to = dir.join("a.png");
+        assert!(copy_whole(&mut Breaks(false), None, &to).is_err());
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "no half file, no temp file"
+        );
+
+        let time = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        copy_whole(&mut &b"whole"[..], Some(time), &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"whole");
+        assert_eq!(source_fingerprint(&to).as_deref(), Some("5:1700000000"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_pictures_in_any_letter_case() {
+        let dir = temp_dir("siblings");
+        for name in ["a.PNG", "b.jpeg", "c.txt"] {
+            std::fs::write(dir.join(name), "x").unwrap();
+        }
+        let mut stems = ImageStems::new();
+        let found = ["a", "b", "c", "d"].map(|n| has_sibling_image_source(&dir.join(format!("{n}.dds")), &mut stems));
+        assert_eq!(found, [true, true, false, false]);
+        assert!(stems.len() <= 1, "the folder is listed once");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rollback_keeps_manifest_entry_when_backup_is_missing() {
+        let dir = temp_dir("rollback_missing_backup");
+        let tex_dir = dir.join("Mod").join("Textures");
+        std::fs::create_dir_all(&tex_dir).unwrap();
+        let dds = tex_dir.join("wall.dds");
+        let src = tex_dir.join("wall.png");
+        let missing_backup = dir.join("backup").join("wall.png");
+        std::fs::write(&dds, b"DDS ").unwrap();
+
+        let manifest = dir.join("dds_manifest.tsv");
+        append_manifest(
+            &manifest,
+            &[ManifestEntry {
+                dds: dds.clone(),
+                source: src,
+                backup: Some(missing_backup),
+                source_fp: None,
+                flipped: Some(false),
+                max_size: None,
+                dds_fp: None,
+            }],
+        )
+        .unwrap();
+
+        let res = rollback_in(&[dir.join("Mod")], &manifest, true);
+        assert_eq!(res.errors, 1, "missing backup must be reported as an error");
+        assert!(dds.is_file(), "DDS must not be deleted without its source");
+        assert_eq!(
+            read_manifest(&manifest).len(),
+            1,
+            "manifest entry must be retained when rollback could not restore source"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

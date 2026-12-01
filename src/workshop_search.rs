@@ -18,7 +18,7 @@ pub struct WorkshopItemResult {
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// A found item with its relevance to the query; translations are told by tag or title.
-fn found_item(
+pub(crate) fn found_item(
     id: String,
     title: String,
     preview_url: Option<String>,
@@ -49,15 +49,25 @@ pub fn search_steam_workshop(
     query: &str,
     route: &crate::workshop_browse::Route,
 ) -> Result<Vec<WorkshopItemResult>, String> {
+    search_by(route, || search_site(query), |dll| search_client(dll, query))
+}
+
+type Found = Result<Vec<WorkshopItemResult>, String>;
+
+fn search_by(
+    route: &crate::workshop_browse::Route,
+    site: impl FnOnce() -> Found,
+    client: impl FnOnce(&std::path::Path) -> Found,
+) -> Found {
     let Some(dll) = route.steam_dll.as_deref() else {
-        return search_site(query);
+        return site();
     };
     if route.prefer_steam {
-        return search_client(dll, query).or_else(|_| search_site(query));
+        return client(dll).or_else(|_| site());
     }
-    match search_site(query) {
+    match site() {
         Ok(items) if !items.is_empty() => Ok(items),
-        site => search_client(dll, query).or(site),
+        site => client(dll).or(site),
     }
 }
 
@@ -108,7 +118,7 @@ fn search_site(query: &str) -> Result<Vec<WorkshopItemResult>, String> {
                 .call(),
         )
     })
-    .map_err(|e| tr!("Нет связи со Steam Workshop: {}", "Can't reach the Steam Workshop: {}", "无法连接 Steam 创意工坊：{}", e))?;
+    .map_err(unreachable_site)?;
 
     let mut ids = workshop_browse::parse_browse_ids(&html);
     ids.truncate(MAX_RESULTS);
@@ -116,26 +126,28 @@ fn search_site(query: &str) -> Result<Vec<WorkshopItemResult>, String> {
         return Ok(Vec::new());
     }
 
-    // Without the details the IDs alone still lead to the items.
-    let Ok(details) = workshop_browse::fetch_details(&ids, SEARCH_TIMEOUT) else {
-        return Ok(ids
-            .into_iter()
-            .map(|id| WorkshopItemResult {
-                title: format!("Steam Workshop Item #{id}"),
-                id,
-                preview_url: None,
-                tags: Vec::new(),
-                is_translation: false,
-                score: 0,
-            })
-            .collect());
-    };
+    site_results(workshop_browse::fetch_details(&ids, SEARCH_TIMEOUT), trimmed)
+}
+
+fn unreachable_site(e: String) -> String {
+    tr!(
+        "Нет связи со Steam Workshop: {}",
+        "Can't reach the Steam Workshop: {}",
+        "无法连接 Steam 创意工坊：{}",
+        e
+    )
+}
+
+/// IDs without titles are no result: nobody could tell a translation of the mod from another
+/// item, and the Steam client would not be asked.
+fn site_results(details: Result<Vec<workshop_browse::WorkshopItem>, String>, query: &str) -> Found {
     let mut results: Vec<WorkshopItemResult> = details
+        .map_err(unreachable_site)?
         .into_iter()
         .filter(|item| !item.id.is_empty() && !item.title.is_empty())
         .map(|item| {
             let tags = item.tags.into_iter().chain(item.versions).collect();
-            found_item(item.id, item.title, item.preview_url, tags, trimmed)
+            found_item(item.id, item.title, item.preview_url, tags, query)
         })
         .collect();
     results.sort_by_key(|r| std::cmp::Reverse(r.score));
@@ -181,6 +193,34 @@ mod tests {
         assert!(by_tag.score > plain.score && plain.score > 0);
     }
 
+    #[test]
+    fn without_details_the_steam_client_is_asked() {
+        let route = |dll: bool, prefer_steam: bool| crate::workshop_browse::Route {
+            steam_dll: dll.then(|| "steam_api64.dll".into()),
+            prefer_steam,
+        };
+        let site = || site_results(Err("HTTP 429".into()), "HugsLib");
+        let hugs = || found_item("1".into(), "HugsLib".into(), None, vec![], "HugsLib");
+        assert!(site().unwrap_err().contains("HTTP 429"));
+        for prefer_steam in [false, true] {
+            let found = search_by(&route(true, prefer_steam), site, |_| Ok(vec![hugs()]));
+            assert_eq!(found, Ok(vec![hugs()]));
+            // Both fail: the site's error.
+            let found = search_by(&route(true, prefer_steam), site, |_| Err("no Steam".into()));
+            assert!(found.unwrap_err().contains("HTTP 429"));
+        }
+        let found = search_by(&route(false, false), site, |_| panic!("no DLL to ask with"));
+        assert!(found.is_err());
+
+        let item = |id: &str, title: &str| workshop_browse::WorkshopItem {
+            id: id.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let found = site_results(Ok(vec![item("2", ""), item("1", "HugsLib")]), "HugsLib");
+        assert_eq!(found, Ok(vec![hugs()]));
+    }
+
     /// The real website and Web API (run by hand:
     /// `cargo test live_site_search -- --ignored --nocapture`).
     #[test]
@@ -194,7 +234,6 @@ mod tests {
             );
         }
         assert!(found.len() <= MAX_RESULTS && found.iter().any(|i| i.id == "818773962"));
-        assert!(found.iter().all(|i| !i.title.starts_with("Steam Workshop Item #")));
     }
 
     /// Through the real Steam client (run by hand:

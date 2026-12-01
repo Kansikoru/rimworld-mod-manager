@@ -204,24 +204,27 @@ pub fn load() -> Option<WorkshopIndex> {
 }
 
 fn save(index: &WorkshopIndex) -> Result<(), String> {
-    let path = index_path();
-    let tmp = path.with_extension("json.tmp");
     let text = serde_json::to_string(index).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })
+    crate::fs_util::write_atomic(&index_path(), text).map_err(|e| e.to_string())
+}
+
+/// The database is about 47 MB; anything far bigger is not it.
+const MAX_DATABASE: u64 = 300 * 1024 * 1024;
+
+/// `build_index` of a stream that may be too long (or never end).
+fn build_index_within(reader: impl Read, limit: u64) -> Result<WorkshopIndex, String> {
+    let index = build_index(crate::steam_web::Limited::new(reader, limit))?;
+    if index.is_empty() {
+        return Err("the database is empty".into());
+    }
+    Ok(index)
 }
 
 /// Downloads the database, builds the index and saves it (network, ~47 MB).
 pub fn download() -> Result<WorkshopIndex, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(300)).build();
     let response = agent.get(STEAM_DB_URL).call().map_err(|e| e.to_string())?;
-    let index = build_index(response.into_reader())?;
-    if index.is_empty() {
-        return Err("the database is empty".into());
-    }
+    let index = build_index_within(response.into_reader(), MAX_DATABASE)?;
     save(&index)?;
     Ok(index)
 }
@@ -263,6 +266,17 @@ mod tests {
             None,
             "DLC and Core can't be subscribed to"
         );
+    }
+
+    #[test]
+    fn a_database_over_the_limit_is_an_error() {
+        let size = SAMPLE.len() as u64;
+        assert_eq!(build_index_within(SAMPLE.as_bytes(), size).unwrap().len(), 2);
+        assert!(build_index_within(SAMPLE.as_bytes(), size - 1).is_err());
+        // Nor one that goes on after its end.
+        let endless = SAMPLE.as_bytes().chain(std::io::repeat(b' '));
+        assert!(build_index_within(endless, size + 100_000).is_err());
+        assert!(build_index_within(&b"{\"database\":{}}"[..], size).is_err());
     }
 
     #[test]

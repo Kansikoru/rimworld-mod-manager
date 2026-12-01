@@ -81,16 +81,21 @@ impl TickProfile {
     }
 }
 
-pub fn path() -> PathBuf {
-    crate::game_install::manager_data_dir().join("tick_profile.json")
+const FILE: &str = "tick_profile.json";
+
+/// `config`: the game's ModsConfig.xml.
+pub fn request_path(config: Option<&Path>) -> PathBuf {
+    crate::companion::request_dir(config).join("tick_profile.request")
 }
 
-pub fn request_path() -> PathBuf {
-    crate::game_install::manager_data_dir().join("tick_profile.request")
+pub fn load(config: Option<&Path>) -> Option<TickProfile> {
+    load_in(&crate::companion::exchange_dirs(config))
 }
 
-pub fn load() -> Option<TickProfile> {
-    load_from(&path())
+/// The newest of the measurements in these folders.
+pub fn load_in(dirs: &[PathBuf]) -> Option<TickProfile> {
+    let profiles = dirs.iter().filter_map(|dir| load_from(&dir.join(FILE)));
+    profiles.max_by_key(|p| p.written_unix)
 }
 
 pub fn load_from(path: &Path) -> Option<TickProfile> {

@@ -15,17 +15,15 @@ pub struct SavesState {
 impl App {
     /// The saves' headers were read.
     pub(super) fn poll_saves(&mut self) {
-        if let Some(rx) = &self.saves.rx {
-            if let Ok(saves) = rx.try_recv() {
-                self.saves.rx = None;
-                self.saves.list = saves;
-                if let Some(sel) = &self.saves.selected {
-                    if !self.saves.list.iter().any(|s| &s.name == sel) {
-                        self.saves.selected = None;
-                    }
+        // Broken down: the list read before stays.
+        if let Some(Ok(saves)) = take_finished(&mut self.saves.rx) {
+            self.saves.list = saves;
+            if let Some(sel) = &self.saves.selected {
+                if !self.saves.list.iter().any(|s| &s.name == sel) {
+                    self.saves.selected = None;
                 }
-                self.name_search_when_ready();
             }
+            self.name_search_when_ready();
         }
     }
 
@@ -119,7 +117,7 @@ impl App {
                     steam_id: save
                         .steam_id(id)
                         .map(str::to_string)
-                        .or_else(|| m.and_then(|m| m.steam_item_id.clone())),
+                        .or_else(|| m.and_then(workshop_id_of)),
                 }
             })
             .collect();
@@ -143,6 +141,9 @@ impl App {
     /// F7: renames a save file on disk.
     pub fn rename_save(&mut self, from: &str, raw_name: &str) -> Result<(), String> {
         let name = crate::modlists::check_name(raw_name).map_err(|p| self.name_problem_text(p))?;
+        if name == from {
+            return Ok(());
+        }
         let dir = self
             .saves_folder()
             .ok_or_else(|| self.i18n.get(TranslationKey::SavesNoFolder).to_string())?;
@@ -154,7 +155,7 @@ impl App {
             .map(|s| s.path.clone())
             .unwrap_or_else(|| crate::saves::path_for(&dir, from));
         let target = crate::saves::path_for(&dir, &name);
-        if target.exists() && !name.eq_ignore_ascii_case(from) {
+        if crate::fs_util::name_taken(&source, &target) {
             return Err(self.i18n.get(TranslationKey::SavesNameExists).to_string());
         }
         std::fs::rename(&source, &target)

@@ -1,6 +1,7 @@
 use crate::i18n::{tr, Language, TranslationKey};
 use crate::models::ModInfo;
 use regex::Regex;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -403,6 +404,48 @@ fn is_engine_frame(frame: &str) -> bool {
     ENGINE_FRAME_PREFIXES.iter().any(|p| frame.starts_with(p))
 }
 
+/// How far before the stack "Crash!!!" may be (the loaded DLLs are listed between them), how
+/// long a stack may be, and how many of its lines a card shows.
+const CRASH_DLL_LINES: usize = 1000;
+const CRASH_STACK_SPAN: usize = 3000;
+const CRASH_STACK_LINES: usize = 80;
+
+/// The line "OUTPUTTING STACK TRACE" of the crash whose last mark is at `marker`.
+fn crash_stack_start(lines: &[&str], marker: usize) -> Option<usize> {
+    (marker.saturating_sub(CRASH_STACK_SPAN)..=marker)
+        .rev()
+        .find(|&i| lines[i].contains("OUTPUTTING STACK TRACE"))
+}
+
+/// One more error of a mod. The card tells about its worst error: what is worse than the one
+/// it was made for replaces the text and the stack as well, not just the badge.
+fn blame(
+    culprits: &mut HashMap<String, CrashCulprit>,
+    key: String,
+    severity: ErrorSeverity,
+    card: impl FnOnce() -> CrashCulprit,
+) {
+    match culprits.entry(key) {
+        Entry::Vacant(slot) => {
+            let mut new = card();
+            new.severity = severity;
+            new.occurrences = 1;
+            slot.insert(new);
+        }
+        Entry::Occupied(mut slot) => {
+            let old = slot.get_mut();
+            old.occurrences += 1;
+            if old.severity < severity {
+                let worse = card();
+                old.severity = severity;
+                old.headline = worse.headline;
+                old.explanation = worse.explanation;
+                old.stack_trace_excerpt = worse.stack_trace_excerpt;
+            }
+        }
+    }
+}
+
 fn analyze_waylith_entries<'a>(
     lines: &[&str],
     matcher: &ModMatcher<'a>,
@@ -444,7 +487,7 @@ fn analyze_waylith_entries<'a>(
         let message: String = entry.message.chars().take(200).collect();
 
         let key = matched_mod.package_id.to_lowercase();
-        let item = culprits_map.entry(key).or_insert_with(|| CrashCulprit {
+        blame(culprits_map, key, severity, || CrashCulprit {
             mod_name: matched_mod.name.clone(),
             package_id: Some(matched_mod.package_id.clone()),
             mod_dir: Some(matched_mod.dir_path.clone()),
@@ -460,10 +503,6 @@ fn analyze_waylith_entries<'a>(
             stack_trace_excerpt: excerpt,
             occurrences: 0,
         });
-        item.occurrences += 1;
-        if item.severity < severity {
-            item.severity = severity;
-        }
     }
 }
 
@@ -591,18 +630,30 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
     if let Some(c_idx) = crash_marker_idx {
         // Unity's crash block starts with "Crash!!!" and goes on with hundreds of lines of
         // loaded DLLs: what led to the crash is right before "Crash!!!".
-        let block_start = (c_idx.saturating_sub(600)..=c_idx)
+        let stack_start = crash_stack_start(&lines, c_idx);
+        let anchor = stack_start.unwrap_or(c_idx);
+        let block_start = (anchor.saturating_sub(CRASH_DLL_LINES)..=anchor)
             .rev()
             .find(|&i| lines[i].trim_start().starts_with("Crash!!!"))
-            .unwrap_or(c_idx);
+            .unwrap_or(anchor);
         report.crash_excerpt = log_excerpt(&lines, block_start.saturating_sub(EXCERPT_LINES), block_start + 1);
-        let start = c_idx.saturating_sub(80);
-        let stack_slice = &lines[start..=c_idx];
-        let stack_text = stack_slice.join("\n");
+        // The stack itself, from its first line to its last: the crash is at its top, and the
+        // lines after it (registers, memory, the report's folder) blame nobody.
+        let start = stack_start.unwrap_or_else(|| c_idx.saturating_sub(80));
+        let end = (start..c_idx)
+            .find(|&i| lines[i].contains("END OF STACKTRACE"))
+            .unwrap_or(c_idx);
+        let stack_slice = &lines[start..=end];
+        let stack_text = stack_slice
+            .iter()
+            .take(CRASH_STACK_LINES)
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
 
         let mut found_culprit = false;
 
-        for line in stack_slice {
+        for (at, line) in stack_slice.iter().enumerate() {
             {
                 let re = &*RE_MONO_CALL;
                 if let Some(caps) = re.captures(line) {
@@ -621,7 +672,10 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
 
                     if let Some(matched_mod) = matcher.find_mod(full_class) {
                         let key = matched_mod.package_id.to_lowercase();
-                        let excerpt = stack_slice.iter().take(25).cloned().collect::<Vec<_>>().join("\n");
+                        // With the call that is blamed, however deep it is.
+                        let from = (at + 5).saturating_sub(25);
+                        let shown = stack_slice.iter().skip(from).take(25).copied();
+                        let excerpt = shown.collect::<Vec<_>>().join("\n");
 
                         culprits_map.insert(
                             key,
@@ -726,7 +780,8 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                     let patch_class = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                     if let Some(matched_mod) = matcher.find_mod(patch_class) {
                         let key = matched_mod.package_id.to_lowercase();
-                        let entry = culprits_map.entry(key).or_insert_with(|| CrashCulprit {
+                        blame(&mut culprits_map, key, ErrorSeverity::PrepatcherHarmonyError, || {
+                            CrashCulprit {
                             mod_name: matched_mod.name.clone(),
                             package_id: Some(matched_mod.package_id.clone()),
                             mod_dir: Some(matched_mod.dir_path.clone()),
@@ -743,11 +798,8 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                             ),
                             stack_trace_excerpt: excerpt.clone(),
                             occurrences: 0,
-                        });
-                        entry.occurrences += 1;
-                        if entry.severity < ErrorSeverity::PrepatcherHarmonyError {
-                            entry.severity = ErrorSeverity::PrepatcherHarmonyError;
                         }
+                        });
                     }
                 }
             }
@@ -771,28 +823,29 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                         .map(|m| m.package_id.to_lowercase())
                         .unwrap_or_else(|| mod_name.to_lowercase());
 
-                    let entry = culprits_map.entry(key).or_insert_with(|| CrashCulprit {
-                        mod_name: target_name.clone(),
-                        package_id: matched_mod.map(|m| m.package_id.clone()),
-                        mod_dir: matched_mod.map(|m| m.dir_path.clone()),
-                        severity: ErrorSeverity::MissingDependency,
-                        headline: tr!(
-                            "Нет или не загружена зависимость `{}`",
-                            "Dependency `{}` is missing or not loaded",
-                            "前置 `{}` 缺失或未加载",
-                            dep_id
-                        ),
-                        explanation: tr!(
-                            "Мод `{}` требует включённый мод с Package ID `{}`.",
-                            "Mod `{}` needs an enabled mod with Package ID `{}`.",
-                            "模组 `{}` 需要启用 Package ID 为 `{}` 的模组。",
-                            target_name,
-                            dep_id
-                        ),
-                        stack_trace_excerpt: line.to_string(),
-                        occurrences: 0,
+                    blame(&mut culprits_map, key, ErrorSeverity::MissingDependency, || {
+                        CrashCulprit {
+                            mod_name: target_name.clone(),
+                            package_id: matched_mod.map(|m| m.package_id.clone()),
+                            mod_dir: matched_mod.map(|m| m.dir_path.clone()),
+                            severity: ErrorSeverity::MissingDependency,
+                            headline: tr!(
+                                "Нет или не загружена зависимость `{}`",
+                                "Dependency `{}` is missing or not loaded",
+                                "前置 `{}` 缺失或未加载",
+                                dep_id
+                            ),
+                            explanation: tr!(
+                                "Мод `{}` требует включённый мод с Package ID `{}`.",
+                                "Mod `{}` needs an enabled mod with Package ID `{}`.",
+                                "模组 `{}` 需要启用 Package ID 为 `{}` 的模组。",
+                                target_name,
+                                dep_id
+                            ),
+                            stack_trace_excerpt: line.to_string(),
+                            occurrences: 0,
+                        }
                     });
-                    entry.occurrences += 1;
                 }
             }
         }
@@ -816,7 +869,7 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                     let matched_mod = matcher.find_mod(def_name);
                     if let Some(m) = matched_mod {
                         let key = m.package_id.to_lowercase();
-                        let entry = culprits_map.entry(key).or_insert_with(|| CrashCulprit {
+                        blame(&mut culprits_map, key, ErrorSeverity::DefException, || CrashCulprit {
                             mod_name: m.name.clone(),
                             package_id: Some(m.package_id.clone()),
                             mod_dir: Some(m.dir_path.clone()),
@@ -837,7 +890,6 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                             stack_trace_excerpt: excerpt.clone(),
                             occurrences: 0,
                         });
-                        entry.occurrences += 1;
                     }
                 }
             }
@@ -853,7 +905,8 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                     let class_name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
                     if let Some(matched_mod) = matcher.find_mod(class_name) {
                         let key = matched_mod.package_id.to_lowercase();
-                        let entry = culprits_map.entry(key).or_insert_with(|| CrashCulprit {
+                        blame(&mut culprits_map, key, ErrorSeverity::InstantiationError, || {
+                            CrashCulprit {
                             mod_name: matched_mod.name.clone(),
                             package_id: Some(matched_mod.package_id.clone()),
                             mod_dir: Some(matched_mod.dir_path.clone()),
@@ -870,11 +923,8 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                             .to_string(),
                             stack_trace_excerpt: line.to_string(),
                             occurrences: 0,
-                        });
-                        entry.occurrences += 1;
-                        if entry.severity < ErrorSeverity::InstantiationError {
-                            entry.severity = ErrorSeverity::InstantiationError;
                         }
+                        });
                     }
                 }
             }
@@ -900,22 +950,20 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                         .unwrap_or_else(|| format!("xref:{}", def_name.to_lowercase()));
                     let t = |k: TranslationKey| crate::i18n::text(k);
 
-                    let entry = culprits_map.entry(key).or_insert_with(|| CrashCulprit {
-                        mod_name: matched_mod
-                            .map(|m| m.name.clone())
-                            .unwrap_or_else(|| format!("{def_type} {def_name}")),
-                        package_id: matched_mod.map(|m| m.package_id.clone()),
-                        mod_dir: matched_mod.map(|m| m.dir_path.clone()),
-                        severity: ErrorSeverity::CrossReferenceError,
-                        headline: crate::i18n::fmt(t(TranslationKey::XrefHeadline), &[def_type, def_name]),
-                        explanation: crate::i18n::fmt(t(TranslationKey::XrefExplanation), &[wanter.unwrap_or("?")]),
-                        stack_trace_excerpt: line.to_string(),
-                        occurrences: 0,
+                    blame(&mut culprits_map, key, ErrorSeverity::CrossReferenceError, || {
+                        CrashCulprit {
+                            mod_name: matched_mod
+                                .map(|m| m.name.clone())
+                                .unwrap_or_else(|| format!("{def_type} {def_name}")),
+                            package_id: matched_mod.map(|m| m.package_id.clone()),
+                            mod_dir: matched_mod.map(|m| m.dir_path.clone()),
+                            severity: ErrorSeverity::CrossReferenceError,
+                            headline: crate::i18n::fmt(t(TranslationKey::XrefHeadline), &[def_type, def_name]),
+                            explanation: crate::i18n::fmt(t(TranslationKey::XrefExplanation), &[wanter.unwrap_or("?")]),
+                            stack_trace_excerpt: line.to_string(),
+                            occurrences: 0,
+                        }
                     });
-                    entry.occurrences += 1;
-                    if entry.severity < ErrorSeverity::CrossReferenceError {
-                        entry.severity = ErrorSeverity::CrossReferenceError;
-                    }
                 }
             }
         }
@@ -941,7 +989,8 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                         .map(|m| m.package_id.to_lowercase())
                         .unwrap_or_else(|| "texture_error".to_string());
 
-                    let entry = culprits_map.entry(key).or_insert_with(|| CrashCulprit {
+                    blame(&mut culprits_map, key, ErrorSeverity::BrokenTexture, || {
+                        CrashCulprit {
                         mod_name,
                         package_id: matched_mod.as_ref().map(|m| m.package_id.clone()),
                         mod_dir: matched_mod.as_ref().map(|m| m.dir_path.clone()),
@@ -958,11 +1007,8 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                         .to_string(),
                         stack_trace_excerpt: line.to_string(),
                         occurrences: 0,
-                    });
-                    entry.occurrences += 1;
-                    if entry.severity < ErrorSeverity::BrokenTexture {
-                        entry.severity = ErrorSeverity::BrokenTexture;
                     }
+                    });
                 }
             }
         }
@@ -972,7 +1018,8 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                 report.total_errors += 1;
             }
             let key = "brrainz.harmony".to_string();
-            let entry = culprits_map.entry(key).or_insert_with(|| CrashCulprit {
+            blame(&mut culprits_map, key, ErrorSeverity::PrepatcherHarmonyError, || {
+                CrashCulprit {
                 mod_name: crate::i18n::text(TranslationKey::HarmonyConflictName).to_string(),
                 package_id: Some("brrainz.harmony".to_string()),
                 mod_dir: None,
@@ -985,8 +1032,8 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                 .to_string(),
                 stack_trace_excerpt: line.to_string(),
                 occurrences: 0,
+            }
             });
-            entry.occurrences += 1;
         }
 
         if count_keyword_errors && (line.contains("Exception:") || line.contains("Error in ")) {
@@ -1569,6 +1616,122 @@ Runtime:   .NET 10.0.13-waylithclr.dev
         let prompt = generate_ai_diagnostic_prompt(&report, Language::Russian);
         assert!(prompt.contains("DXGI_ERROR_DEVICE_REMOVED"), "{prompt}");
         assert!(prompt.contains("Texture is not readable"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A mod's folder with one DLL.
+    fn mod_with_dll(base: &Path, id: &str, dll: &str) -> ModInfo {
+        let dir = base.join(id);
+        std::fs::create_dir_all(dir.join("Assemblies")).unwrap();
+        std::fs::write(dir.join("Assemblies").join(format!("{dll}.dll")), b"").unwrap();
+        test_mod(&dir, id, id)
+    }
+
+    fn analyze_text(base: &Path, log: &str, mods: &[ModInfo]) -> LogReport {
+        std::fs::create_dir_all(base).unwrap();
+        let path = base.join("Player.log");
+        std::fs::write(&path, log).unwrap();
+        analyze_rimworld_log(&path, mods)
+    }
+
+    /// The card of a mod tells about its worst error, not about its first.
+    #[test]
+    fn a_worse_error_replaces_the_text_of_the_card() {
+        let base = std::env::temp_dir().join(format!("rwmm_upgrade_{}", std::process::id()));
+        let mods = [mod_with_dll(&base, "brrainz.achtung", "AchtungMod")];
+        let fatal = "2026-10-24 12:18:30.001  FATAL [Verse] The end of it\n    at AchtungMod.Core.Explode() [0x1]\n";
+        let mild = "2026-10-24 12:18:40.001  ERROR [Verse] Afterwards\n    at AchtungMod.Late.Run() [0x1]\n";
+        let report = analyze_text(&base, &format!("{WAYLITH_LOG}{fatal}{mild}"), &mods);
+        let c = &report.culprits[0];
+        assert_eq!((c.severity, c.occurrences), (ErrorSeverity::HardCrash, 3));
+        assert!(c.headline.contains("The end of it"), "{}", c.headline);
+        assert!(c.explanation.contains("AchtungMod.Core.Explode"));
+        assert!(c.stack_trace_excerpt.contains("Explode") && !c.stack_trace_excerpt.contains("HandleDrafting"));
+
+        // The 1.6 patterns the same way, in both orders.
+        let mods = [test_mod(&base.join("moda"), "author.moda", "Mod A")];
+        let texture = "Could not load UnityEngine.Texture2D at author.moda/Textures/X\n";
+        let class = "Error while instantiating class author.moda.Component\n";
+        for log in [format!("{texture}{class}"), format!("{class}{texture}")] {
+            let report = analyze_text(&base, &log, &mods);
+            let worst = ErrorSeverity::InstantiationError.max(ErrorSeverity::BrokenTexture);
+            let own = if worst == ErrorSeverity::InstantiationError {
+                class
+            } else {
+                texture
+            };
+            let c = &report.culprits[0];
+            assert_eq!((c.severity, c.occurrences), (worst, 2));
+            assert_eq!(c.stack_trace_excerpt, own.trim_end());
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The call that crashed is at the top of a long stack, hundreds of lines above the marks
+    /// at the end; what is in those last lines is innocent.
+    #[test]
+    fn a_unity_crash_is_read_from_the_top_of_its_stack() {
+        let base = std::env::temp_dir().join(format!("rwmm_stack_{}", std::process::id()));
+        let mods = [
+            mod_with_dll(&base, "author.guilty", "GuiltyMod"),
+            mod_with_dll(&base, "author.innocent", "InnocentMod"),
+        ];
+        let dlls: String = (0..700).map(|i| format!("C:\\Windows\\lib{i}.dll: size 1\n")).collect();
+        let engine: String = (0..40)
+            .map(|i| format!("0x{i:016X} (UnityPlayer) UnityMain\n"))
+            .collect();
+        let rest: String = (0..200)
+            .map(|i| format!("0x{i:016X} (Mono JIT Code) Verse.Root:Update ()\n"))
+            .collect();
+        let log = format!(
+            "Initialize engine version: 2022.3.35f1\nThe line before the crash\nCrash!!!\n{dlls}\
+             ========== OUTPUTTING STACK TRACE ==================\n\n{engine}\
+             0x0000000000000001 (Mono JIT Code) GuiltyMod.Patch:Draw (int)\n{rest}\
+             0x0000000000000002 (Mono JIT Code) InnocentMod.Loop:Tick ()\n\
+             ========== END OF STACKTRACE ===========\n\n\
+             A crash has been intercepted by the crash handler. For call stack and other details, see the latest crash report generated in:\n\
+             \x20* C:/Users/u/AppData/Local/Temp/Ludeon Studios/Crashes\n"
+        );
+        let report = analyze_text(&base, &log, &mods);
+        assert!(report.has_hard_crash);
+        assert_eq!(report.culprits.len(), 1, "{:?}", report.culprits);
+        let c = &report.culprits[0];
+        assert_eq!(c.package_id.as_deref(), Some("author.guilty"));
+        assert_eq!(c.severity, ErrorSeverity::HardCrash);
+        assert!(
+            c.stack_trace_excerpt.contains("GuiltyMod.Patch:Draw"),
+            "{}",
+            c.stack_trace_excerpt
+        );
+        assert!(report.crash_excerpt.contains("The line before the crash"));
+
+        // No mod in the stack: lines after it blame nobody either.
+        let log = "========== OUTPUTTING STACK TRACE ==================\n\
+             0x01 (Mono JIT Code) Verse.Root:Update ()\n\
+             ========== END OF STACKTRACE ===========\n\
+             0x02 (Mono JIT Code) InnocentMod.Loop:Tick ()\n\
+             A crash has been intercepted by the crash handler.\n";
+        let report = analyze_text(&base, log, &mods);
+        assert!(
+            report.has_hard_crash && report.culprits.is_empty(),
+            "{:?}",
+            report.culprits
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The one real log in the tests' data: a loading tree, with nothing to blame anybody for.
+    #[test]
+    fn the_real_log_of_the_tests_blames_nobody() {
+        let base = std::env::temp_dir().join(format!("rwmm_real_log_{}", std::process::id()));
+        let mods = [mod_with_dll(&base, "some.mod", "SomeMod")];
+        let report = analyze_text(&base, include_str!("../tests/data/load_profile_1.7.txt"), &mods);
+        assert!(report.load_profile.is_some());
+        assert!(
+            report.culprits.is_empty() && !report.has_hard_crash,
+            "{:?}",
+            report.culprits
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

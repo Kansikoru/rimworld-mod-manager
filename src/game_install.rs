@@ -116,6 +116,10 @@ pub fn user_data_dir() -> Option<PathBuf> {
 /// The manager's own data folder (created if missing): `%LOCALAPPDATA%\RimWorldModManager`
 /// on Windows, `~/.local/share/RimWorldModManager` on Linux.
 pub fn manager_data_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = test_data_dir() {
+        return dir.to_path_buf();
+    }
     let dir = if let Some(base) = crate::platform::manager_data_base() {
         base.join("RimWorldModManager")
     } else if let Some(exe_dir) = std::env::current_exe()
@@ -128,6 +132,24 @@ pub fn manager_data_dir() -> PathBuf {
     };
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// The tests' own data folder, next to the test program and empty at first: a test must never
+/// change what the manager on this computer keeps. `None` (RWMM_REAL_DATA is set) is for the
+/// ignored tests that look at the real data.
+#[cfg(test)]
+fn test_data_dir() -> Option<&'static Path> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        if std::env::var_os("RWMM_REAL_DATA").is_some() {
+            return None;
+        }
+        let dir = std::env::current_exe().unwrap().with_extension("test_data");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Some(dir)
+    })
+    .as_deref()
 }
 
 /// Whether RimWorld is running right now (either engine).
@@ -470,5 +492,23 @@ mod tests {
         assert_eq!(game_exe_path(&dir, GameEngine::Unity), Some(dir.join(UNITY_EXE)));
         assert_eq!(game_steam_dll_path(&dir), Some(lib));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tests_keep_away_from_the_real_data() {
+        if std::env::var_os("RWMM_REAL_DATA").is_some() {
+            return;
+        }
+        let real = crate::platform::manager_data_base().map(|base| base.join("RimWorldModManager"));
+        for dir in [
+            manager_data_dir(),
+            crate::icon_cache::IconDiskCache::default_cache_dir(),
+        ] {
+            assert!(
+                !real.as_ref().is_some_and(|real| dir.starts_with(real)),
+                "{}",
+                dir.display()
+            );
+        }
     }
 }

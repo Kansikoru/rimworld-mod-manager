@@ -244,7 +244,7 @@ fn clear_on_empty_click(app: &mut App, ui: &Ui, view: egui::Rect) {
 }
 
 /// Workshop IDs of the selected mods: active ones in load order, then the available ones.
-/// Local mods have none.
+/// Local mods have one when their folder is named by it (SteamCMD downloads).
 fn selected_workshop_ids(lists: &ModLists) -> Vec<String> {
     let selected = |id: &str| lists.selected.iter().any(|s| s.eq_ignore_ascii_case(id));
     let ids = lists
@@ -254,7 +254,7 @@ fn selected_workshop_ids(lists: &ModLists) -> Vec<String> {
         .chain(lists.all.iter().map(|m| m.package_id.as_str()));
     let mut out: Vec<String> = Vec::new();
     for id in ids.filter(|id| selected(id)) {
-        if let Some(ws) = lookup_mod(lists.index, lists.all, id).and_then(|m| m.steam_item_id.clone()) {
+        if let Some(ws) = lookup_mod(lists.index, lists.all, id).and_then(workshop_id_of) {
             if !out.contains(&ws) {
                 out.push(ws);
             }
@@ -2277,7 +2277,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
 
                                 // Right-click context menu
                                 let dir_path_ctx = mod_info_opt.map(|m| m.dir_path.clone());
-                                let steam_id_ctx = mod_info_opt.and_then(|m| m.steam_item_id.clone());
+                                let steam_id_ctx = mod_info_opt.and_then(workshop_id_of);
                                 label_resp.context_menu(|ui| {
                                     if !is_protected {
                                         if ui.button(app.i18n.get(TranslationKey::ModsCtxDeactivate)).clicked() {
@@ -2973,7 +2973,7 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
 
                                     // Right-click context menu
                                     let dir_path_ctx = m.dir_path.clone();
-                                    let steam_id_ctx = m.steam_item_id.clone();
+                                    let steam_id_ctx = workshop_id_of(m);
                                     let pkg_id_ctx = m.package_id.clone();
                                     label_resp.context_menu(|ui| {
                                         if ui.button(app.i18n.get(TranslationKey::ModsCtxActivate)).clicked() {
@@ -3411,9 +3411,9 @@ fn render_mod_details_panel(app: &mut App, ui: &mut Ui, side: bool) {
                 if small_button(ui, app.i18n.get(TranslationKey::ModsBtnFolder), ButtonStyle::Secondary).clicked() {
                     open_external(&m.dir_path);
                 }
-                if let Some(ref steam_id) = m.steam_item_id {
+                if let Some(steam_id) = workshop_id_of(&m) {
                     if small_button(ui, "Workshop", ButtonStyle::Secondary).clicked() {
-                        open_in_workshop_tab(ui.ctx(), steam_id);
+                        open_in_workshop_tab(ui.ctx(), &steam_id);
                     }
                 }
             });

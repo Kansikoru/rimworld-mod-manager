@@ -71,9 +71,11 @@ impl App {
         };
         let (tx, rx) = channel();
         self.steamcmd.rx = Some(rx);
-        let kill = self.steamcmd.kill.clone();
+        let kill = self.new_steamcmd_kill();
         let ctx = self.repaint_ctx.clone();
         std::thread::spawn(move || {
+            let _repaint = repaint_on_drop(ctx.clone());
+            let tx = tx;
             let repaint = || {
                 if let Some(ctx) = &ctx {
                     ctx.request_repaint();
@@ -81,6 +83,12 @@ impl App {
             };
             crate::steamcmd::run_job(&dir, &ids, mods_dir.as_deref(), &kill, &tx, &repaint);
         });
+    }
+
+    /// Each job has its own: a late stop of the last one doesn't reach the next.
+    fn new_steamcmd_kill(&mut self) -> crate::steamcmd::KillSwitch {
+        self.steamcmd.kill = Default::default();
+        self.steamcmd.kill.clone()
     }
 
     pub fn stop_steamcmd(&mut self) {
@@ -111,9 +119,11 @@ impl App {
         let dir = self.steamcmd_dir();
         let (tx, rx) = channel();
         self.steamcmd.rx = Some(rx);
-        let kill = self.steamcmd.kill.clone();
+        let kill = self.new_steamcmd_kill();
         let ctx = self.repaint_ctx.clone();
         std::thread::spawn(move || {
+            let _repaint = repaint_on_drop(ctx.clone());
+            let tx = tx;
             let repaint = || {
                 if let Some(ctx) = &ctx {
                     ctx.request_repaint();
@@ -125,22 +135,18 @@ impl App {
 
     pub(super) fn poll_steamcmd(&mut self) {
         let Some(rx) = &self.steamcmd.rx else { return };
-        let Some(job) = self.steamcmd.job.as_mut() else { return };
-        let mut finished = false;
-        loop {
-            match rx.try_recv() {
-                Ok(msg) => {
-                    job.apply(msg);
-                    finished |= job.phase.is_finished();
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    finished = true;
-                    break;
-                }
-            }
+        let Some(job) = self.steamcmd.job.as_mut() else {
+            self.steamcmd.rx = None;
+            return;
+        };
+        let (messages, lost) = drain(rx);
+        for msg in messages {
+            job.apply(msg);
         }
-        if !finished {
+        if lost && !job.phase.is_finished() {
+            job.phase = crate::steamcmd::Phase::Failed(task_lost());
+        }
+        if !job.phase.is_finished() {
             return;
         }
         let t = self.i18n;
@@ -154,18 +160,16 @@ impl App {
                 &[&done.to_string(), &failed.to_string()],
             ),
         };
+        // The game goes on loading the user's own copy of a mod: that one is as old as before.
         let done_ids: std::collections::HashSet<String> = job
             .items
             .iter()
-            .filter(|i| {
-                matches!(
-                    i.state,
-                    crate::steamcmd::ItemState::Linked | crate::steamcmd::ItemState::OwnCopy
-                )
-            })
+            .filter(|i| i.state == crate::steamcmd::ItemState::Linked)
             .map(|i| i.id.clone())
             .collect();
         self.steamcmd.rx = None;
+        // What failed may be asked for again.
+        self.workshop.requested.clear();
         self.status_message = status;
         // Just installed: from now on every "Download" goes through SteamCMD (Settings can
         // turn it off again).
@@ -209,5 +213,56 @@ impl App {
     pub fn can_update_with_steamcmd(&self, package_id: &str) -> bool {
         self.find_mod(package_id)
             .is_some_and(|m| m.origin != crate::models::ModOrigin::Workshop && !m.frozen)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::steamcmd::{ItemState, Job, Msg, Phase};
+
+    #[test]
+    fn a_job_that_broke_down_has_failed() {
+        let mut app = App::build(None);
+        app.steamcmd.job = Some(Job::new(&["1".to_string()]));
+        app.steamcmd.rx = Some(channel().1);
+        app.poll_steamcmd();
+        assert!(!app.steamcmd_busy());
+        assert!(matches!(app.steamcmd.job.unwrap().phase, Phase::Failed(_)));
+    }
+
+    #[test]
+    fn an_own_copy_is_still_outdated_after_the_download() {
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        let update = |id: &str| crate::mod_updates::ModUpdate {
+            workshop_id: id.into(),
+            outdated: true,
+            estimated: false,
+            newer_supports_game: false,
+            remote_time: 0,
+        };
+        app.mod_updates = Some(crate::mod_updates::UpdateReport {
+            mods: [
+                ("own.copy".to_string(), update("1")),
+                ("linked".to_string(), update("2")),
+            ]
+            .into(),
+            ..Default::default()
+        });
+        app.steamcmd.job = Some(Job::new(&["1".to_string(), "2".to_string()]));
+        let (tx, rx) = channel();
+        app.steamcmd.rx = Some(rx);
+        for msg in [
+            Msg::Item("1".into(), ItemState::OwnCopy),
+            Msg::Item("2".into(), ItemState::Linked),
+            Msg::Phase(Phase::Done),
+        ] {
+            tx.send(msg).unwrap();
+        }
+        app.poll_steamcmd();
+        let left: Vec<String> = app.mod_updates.unwrap().mods.into_keys().collect();
+        assert_eq!(left, ["own.copy"]);
+        assert!(app.steamcmd.rx.is_none());
     }
 }

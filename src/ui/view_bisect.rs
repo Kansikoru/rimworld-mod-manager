@@ -361,7 +361,7 @@ fn render_result(app: &mut App, ui: &mut Ui, search: &Bisect, outcome: &Outcome)
                             .strong(),
                     );
                     ui.label(egui::RichText::new(id).color(THEME.text_muted).size(11.0));
-                    if let Some(steam_id) = app.find_mod(id).and_then(|m| m.steam_item_id.clone()) {
+                    if let Some(steam_id) = app.find_mod(id).and_then(crate::app::workshop_id_of) {
                         if icon_button(ui, ICON_STEAM, Vec2::splat(14.0), THEME.text_muted)
                             .on_hover_text(t.get(TranslationKey::SetsOpenWorkshop))
                             .clicked()

@@ -21,6 +21,14 @@ impl IconDiskCache {
 
     /// `<manager data>/cache/thumbnails`, or `<exe dir>/cache/thumbnails`.
     pub fn default_cache_dir() -> PathBuf {
+        #[cfg(test)]
+        return crate::game_install::manager_data_dir().join("cache").join("thumbnails");
+        #[cfg(not(test))]
+        Self::real_cache_dir()
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn real_cache_dir() -> PathBuf {
         if let Some(base) = crate::platform::manager_data_base() {
             return base.join("RimWorldModManager").join("cache").join("thumbnails");
         }

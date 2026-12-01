@@ -5,7 +5,6 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Text;
 using System.Threading;
 using RimWorld;
 using Verse;
@@ -17,7 +16,7 @@ namespace RimWorldModManagerCompanion
     /// a game tick the mods' own ticking code takes: every Tick / CompTick / ...ComponentTick
     /// method declared in a mod's assembly gets a timer around it (through Harmony, found by
     /// reflection). After the asked number of ticks the result is written to
-    /// %LOCALAPPDATA%\RimWorldModManager\tick_profile.json and the timers go quiet.
+    /// tick_profile.json in the folder shared with the manager (Exchange) and the timers go quiet.
     /// Without a request nothing here runs. What mods do inside their Harmony patches of the
     /// game's own methods is not measured.
     /// </summary>
@@ -33,17 +32,45 @@ namespace RimWorldModManagerCompanion
         {
             "Tick", "TickRare", "TickLong", "TickInterval",
             "CompTick", "CompTickRare", "CompTickLong", "CompTickInterval",
+            // Not the ...ComponentUpdate methods: they run every frame, on pause as well.
             "MapComponentTick", "GameComponentTick", "WorldComponentTick",
-            "MapComponentUpdate", "GameComponentUpdate", "WorldComponentUpdate",
         };
 
-        private sealed class Slot
+        /// <summary>The time of one patched method.</summary>
+        public sealed class Slot
         {
             public int Mod;
             public string Name;
             public long Time;
             public long Calls;
         }
+
+        /// <summary>A measured call, between Before and Finish. Without a slot: not measured.</summary>
+        public struct Call
+        {
+            public Slot Slot;
+            public long Start;
+            /// <summary>The thread's state before the call, put back after it.</summary>
+            public int OuterMod;
+            public int OuterDepth;
+            public long OuterNested;
+            public int Tick;
+        }
+
+        /// <summary>
+        /// How deep in measured calls this thread is, whose call is the innermost, and how much
+        /// of that call other mods' calls inside it have taken.
+        /// </summary>
+        [ThreadStatic] private static int depth;
+        [ThreadStatic] private static int currentMod;
+        [ThreadStatic] private static long nested;
+        /// <summary>The tick these are of: what was left over from another one is forgotten.</summary>
+        [ThreadStatic] private static int stateTick;
+
+        /// <summary>Inside DoSingleTick. What runs outside of it is no part of a tick.</summary>
+        private static volatile bool inTick;
+        /// <summary>Counts the ticks begun, from 1.</summary>
+        private static volatile int tickNumber;
 
         private static readonly Dictionary<MethodBase, Slot> Slots = new Dictionary<MethodBase, Slot>();
         private static readonly List<string> Errors = new List<string>();
@@ -54,22 +81,19 @@ namespace RimWorldModManagerCompanion
         private static long tickTime;
         private static int skipped;
 
-        private static string Folder =>
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RimWorldModManager");
-
         /// <summary>Called once the game has loaded. The request file holds the number of ticks.</summary>
         public static void StartIfAsked()
         {
-            string request = Path.Combine(Folder, "tick_profile.request");
-            if (!File.Exists(request)) return;
+            List<string> requests = Exchange.Folders().Select(f => Path.Combine(f, "tick_profile.request")).Where(File.Exists).ToList();
+            if (requests.Count == 0) return;
             long want = 7200;
             try
             {
-                if (long.TryParse(File.ReadAllText(request).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long asked))
+                if (long.TryParse(File.ReadAllText(requests[0]).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long asked))
                 {
                     want = Math.Max(600, Math.Min(asked, 216000));
                 }
-                File.Delete(request);
+                foreach (string request in requests) File.Delete(request);
             }
             catch (Exception e)
             {
@@ -113,20 +137,26 @@ namespace RimWorldModManagerCompanion
             });
             if (wrap == null || patch == null) throw new MissingMethodException("Harmony.Patch");
             int parameters = patch.GetParameters().Length;
+            int finalizer = Array.FindIndex(patch.GetParameters(), p => p.Name == "finalizer");
+            const int postfix = 2;
+            // As a finalizer: a method that throws ends as well (a postfix would not run). The game
+            // catches what one thing's tick throws and goes on, so it would count as still running,
+            // and the rest of its mod's calls in this tick as parts of it.
+            int end = finalizer > 0 ? finalizer : postfix;
 
             Action<MethodBase, string, string> apply = (original, before, after) =>
             {
                 var args = new object[parameters];
                 args[0] = original;
                 args[1] = wrap.Invoke(new object[] { typeof(TickProfiler).GetMethod(before) });
-                args[2] = wrap.Invoke(new object[] { typeof(TickProfiler).GetMethod(after) });
+                args[end] = wrap.Invoke(new object[] { typeof(TickProfiler).GetMethod(after) });
                 patch.Invoke(instance, args);
             };
 
             // The whole tick, to say what share of it the mods take.
             MethodInfo singleTick = typeof(TickManager).GetMethod("DoSingleTick", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
             if (singleTick == null) throw new MissingMethodException("TickManager.DoSingleTick");
-            apply(singleTick, nameof(TickBefore), nameof(TickAfter));
+            apply(singleTick, nameof(TickBefore), nameof(TickFinish));
 
             Assembly own = typeof(TickProfiler).Assembly;
             const BindingFlags declared = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.DeclaredOnly;
@@ -162,7 +192,7 @@ namespace RimWorldModManagerCompanion
                             try
                             {
                                 if (method.GetMethodBody() == null) continue;
-                                apply(method, nameof(Before), nameof(After));
+                                apply(method, nameof(Before), nameof(Finish));
                                 Slots[method] = new Slot { Mod = i, Name = type.FullName + "." + method.Name };
                             }
                             catch (Exception e)
@@ -196,29 +226,62 @@ namespace RimWorldModManagerCompanion
             }
         }
 
-        public static void Before(out long __state)
+        /// <summary>
+        /// A call inside another one of the same mod (base.CompTick()) is part of that one and
+        /// not counted again. A call of another mod inside (a Tick that ticks its comps) is that
+        /// mod's: its time is taken off the outer call.
+        /// </summary>
+        public static void Before(MethodBase __originalMethod, out Call __state)
         {
-            __state = active ? Stopwatch.GetTimestamp() : 0;
+            __state = default(Call);
+            if (!active || !inTick) return;
+            if (!Slots.TryGetValue(__originalMethod, out Slot slot)) return;
+            int tick = tickNumber;
+            if (stateTick != tick)
+            {
+                stateTick = tick;
+                depth = 0;
+                nested = 0;
+            }
+            if (depth > 0 && currentMod == slot.Mod) return;
+            __state.Slot = slot;
+            __state.Tick = tick;
+            __state.OuterMod = currentMod;
+            __state.OuterDepth = depth;
+            __state.OuterNested = nested;
+            depth++;
+            currentMod = slot.Mod;
+            nested = 0;
+            __state.Start = Stopwatch.GetTimestamp();
         }
 
-        public static void After(long __state, MethodBase __originalMethod)
+        public static void Finish(Call __state)
         {
-            if (__state == 0 || !active) return;
+            // Not measured, or begun in a tick that is over (a thread of the mod's own).
+            if (__state.Slot == null || __state.Tick != stateTick) return;
+            long elapsed = Stopwatch.GetTimestamp() - __state.Start;
+            long own = Math.Max(0, elapsed - nested);
+            depth = __state.OuterDepth;
+            currentMod = __state.OuterMod;
+            nested = __state.OuterNested + elapsed;
+            if (!active) return;
             // A mod that ticks on several threads calls this at once: the sums are added atomically.
-            if (Slots.TryGetValue(__originalMethod, out Slot slot))
-            {
-                Interlocked.Add(ref slot.Time, Stopwatch.GetTimestamp() - __state);
-                Interlocked.Increment(ref slot.Calls);
-            }
+            Interlocked.Add(ref __state.Slot.Time, own);
+            Interlocked.Increment(ref __state.Slot.Calls);
         }
 
         public static void TickBefore(out long __state)
         {
-            __state = active ? Stopwatch.GetTimestamp() : 0;
+            __state = 0;
+            if (!active) return;
+            tickNumber++;
+            inTick = true;
+            __state = Stopwatch.GetTimestamp();
         }
 
-        public static void TickAfter(long __state)
+        public static void TickFinish(long __state)
         {
+            inTick = false;
             if (__state == 0 || !active) return;
             tickTime += Stopwatch.GetTimestamp() - __state;
             ticks++;
@@ -237,17 +300,30 @@ namespace RimWorldModManagerCompanion
 
         private static void Write()
         {
-            Directory.CreateDirectory(Folder);
-            string path = Path.Combine(Folder, "tick_profile.json");
-            string tmp = path + ".tmp";
-            File.WriteAllText(tmp, Build(), new UTF8Encoding(false));
-            if (File.Exists(path)) File.Delete(path);
-            File.Move(tmp, path);
+            Exchange.Write("tick_profile.json", Build());
+        }
+
+        /// <summary>The numbers of a slot at one moment.</summary>
+        private struct Measured
+        {
+            public int Mod;
+            public string Name;
+            public long Time;
+            public long Calls;
         }
 
         private static string Build()
         {
             double perTick = 1000.0 / Stopwatch.Frequency / Math.Max(1, ticks);
+            // Copied first: mods' threads may still add to the slots, and a sort (or a sum that
+            // is taken twice) must not see the numbers change.
+            List<Measured> measured = Slots.Values.Select(s => new Measured
+            {
+                Mod = s.Mod,
+                Name = s.Name,
+                Time = Interlocked.Read(ref s.Time),
+                Calls = Interlocked.Read(ref s.Calls),
+            }).ToList();
             var json = new JsonWriter();
             json.BeginObject();
             json.Field("format", Format);
@@ -259,7 +335,7 @@ namespace RimWorldModManagerCompanion
             json.Field("skipped_methods", skipped);
             json.Name("mods");
             json.BeginArray();
-            foreach (IGrouping<int, Slot> group in Slots.Values.Where(s => s.Calls > 0).GroupBy(s => s.Mod).OrderByDescending(g => g.Sum(s => s.Time)))
+            foreach (IGrouping<int, Measured> group in measured.Where(s => s.Calls > 0).GroupBy(s => s.Mod).OrderByDescending(g => g.Sum(s => s.Time)))
             {
                 ModContentPack mod = mods[group.Key];
                 json.BeginObject();
@@ -269,7 +345,7 @@ namespace RimWorldModManagerCompanion
                 json.Field("calls", group.Sum(s => s.Calls) / (double)Math.Max(1, ticks));
                 json.Name("methods");
                 json.BeginArray();
-                foreach (Slot slot in group.OrderByDescending(s => s.Time).Take(5))
+                foreach (Measured slot in group.OrderByDescending(s => s.Time).Take(5))
                 {
                     json.BeginObject();
                     json.Field("name", slot.Name);

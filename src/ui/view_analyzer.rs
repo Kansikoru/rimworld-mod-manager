@@ -46,7 +46,7 @@ impl Section {
     }
 }
 
-/// Width of the section list on the left.
+/// The least width of the section list on the left.
 const NAV_W: f32 = 244.0;
 
 /// Where the open section is kept (egui's memory, not the app).
@@ -71,10 +71,27 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
         .as_ref()
         .map(|r| (r.culprits.len().max(usize::from(r.has_hard_crash)), true));
 
+    let count_of = |item: Section| match item {
+        Section::Errors => errors_count.filter(|(n, _)| *n > 0),
+        _ => None,
+    };
+    let groups: [(&str, &[Section]); 2] = [
+        (
+            crate::i18n::tr!("ОТЧЁТ", "REPORT", "报告"),
+            &[Section::Overview, Section::Errors, Section::FullLog],
+        ),
+        (
+            crate::i18n::tr!("ДИАГНОСТИКА", "DIAGNOSTICS", "诊断"),
+            &[Section::Changes, Section::Bisect, Section::LoadTime, Section::InGame],
+        ),
+    ];
+    let items = groups.iter().flat_map(|(_, items)| items.iter());
+    let nav_w = side_nav_width(ui, items.map(|&i| (i.title(t), count_of(i))), 34.0, NAV_W, 0.4);
+
     egui::Panel::left("analyzer_nav")
         .resizable(false)
-        .default_size(NAV_W)
-        .size_range(NAV_W..=NAV_W)
+        .default_size(nav_w)
+        .size_range(nav_w..=nav_w)
         .show_separator_line(false)
         .frame(egui::Frame {
             outer_margin: egui::Margin {
@@ -108,23 +125,10 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
             });
             ui.add_space(4.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            let groups: [(&str, &[Section]); 2] = [
-                (
-                    crate::i18n::tr!("ОТЧЁТ", "REPORT", "报告"),
-                    &[Section::Overview, Section::Errors, Section::FullLog],
-                ),
-                (
-                    crate::i18n::tr!("ДИАГНОСТИКА", "DIAGNOSTICS", "诊断"),
-                    &[Section::Changes, Section::Bisect, Section::LoadTime, Section::InGame],
-                ),
-            ];
             for (title, items) in groups {
                 side_nav_group(ui, title, false);
                 for &item in items {
-                    let count = match item {
-                        Section::Errors => errors_count.filter(|(n, _)| *n > 0),
-                        _ => None,
-                    };
+                    let count = count_of(item);
                     if side_nav_item(ui, item.icon(), item.title(t), item == section, false, count).clicked() {
                         section = item;
                     }
@@ -364,7 +368,7 @@ fn render_culprits(ui: &mut Ui, t: crate::i18n::I18n, report: &crate::analyzer::
         card_container(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.vertical(|ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.heading(
                         egui::RichText::new(&culprit.mod_name)
                             .color(THEME.text_primary)
@@ -609,7 +613,17 @@ pub fn render_last_good_card(app: &mut App, ui: &mut Ui) {
                     });
                 }
                 ui.add_space(6.0);
-                if primary_button_icon(ui, ICON_SEARCH, t.get(TranslationKey::LastGoodBtnBisect)).clicked() {
+                let idle = app.bisect.session.is_none();
+                let label = t.get(TranslationKey::LastGoodBtnBisect);
+                let mut button = button_if(ui, idle, Some(ICON_SEARCH), label, ButtonStyle::Primary);
+                if !idle {
+                    button = button.on_hover_text(crate::i18n::tr!(
+                        "Поиск сломанного мода уже идёт: сначала закончите или отмените его",
+                        "A broken-mod search is already under way: finish or cancel it first",
+                        "故障模组搜索正在进行：请先完成或取消它"
+                    ));
+                }
+                if idle && button.clicked() {
                     app.start_bisect_on_updated();
                 }
             }
@@ -876,7 +890,7 @@ fn render_tick_profile_card(app: &App, ui: &mut Ui) -> bool {
             });
             report_note(ui, t.get(TranslationKey::TickProfileHint), THEME.text_muted);
             ui.add_space(6.0);
-            let waiting = crate::tick_profile::request_path().is_file();
+            let waiting = crate::tick_profile::request_path(app.mods_config_path.as_deref()).is_file();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if button_if(
@@ -1094,10 +1108,10 @@ fn render_report_defs<'a>(
     let workshop_links = |ui: &mut Ui, p: &OverridePair| {
         let (w, l) = report.pair_ids(p);
         for (index, id) in [(p.winner, w), (p.loser, l)] {
-            if let Some(steam_id) = find_mod(id).and_then(|m| m.steam_item_id.as_deref()) {
+            if let Some(steam_id) = find_mod(id).and_then(crate::app::workshop_id_of) {
                 let text = crate::i18n::fmt(t.get(TranslationKey::CompanionDefsPage), &[report.mod_name(index)]);
                 if ui.link(egui::RichText::new(text).size(11.5)).clicked() {
-                    open_in_workshop_tab(ui.ctx(), steam_id);
+                    open_in_workshop_tab(ui.ctx(), &steam_id);
                 }
             }
         }

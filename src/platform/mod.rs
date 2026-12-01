@@ -25,7 +25,13 @@
 //! - `game_content_dirs(game_dir)`: where the game's `Data`, `Mods` and `Version.txt` may be
 //!   (inside the bundle too on macOS), most likely first;
 //! - `bundled_game_executable(game_dir)`: the game's program inside its bundle (macOS);
-//! - `extra_log_dirs()`: folders besides the data folder where the game writes `Player.log`.
+//! - `extra_log_dirs()`: folders besides the data folder where the game writes `Player.log`;
+//! - `game_local_data_dirs()`: what .NET calls `LocalApplicationData` in the game (where the
+//!   companion mod writes when it can't write into the game's data folder).
+//!
+//! `parse` has what needs no calls to the system, for every OS.
+
+pub mod parse;
 
 #[cfg(windows)]
 mod windows;

@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{home_dir, GAME_COMPANY, GAME_DATA_NAME};
+use super::{home_dir, parse, GAME_COMPANY, GAME_DATA_NAME};
 
 /// The game's bundle in its Steam folder.
 pub const GAME_BUNDLE: &str = "RimWorldMac.app";
@@ -69,21 +69,26 @@ pub fn game_content_dirs(game_dir: &Path) -> Vec<PathBuf> {
     vec![game_dir.to_path_buf(), game_dir.join(GAME_BUNDLE)]
 }
 
-/// The program inside the bundle: the known names first, else the one file in
-/// `Contents/MacOS`.
+/// The program inside the bundle: the one its `Info.plist` names, else a known name, else a
+/// file in `Contents/MacOS` that may be executed.
 pub fn bundled_game_executable(game_dir: &Path) -> Option<PathBuf> {
-    let macos = game_dir.join(GAME_BUNDLE).join("Contents").join("MacOS");
-    [UNITY_EXE, WAYLITH_EXE]
-        .iter()
-        .map(|name| macos.join(name))
-        .find(|p| p.is_file())
-        .or_else(|| {
-            std::fs::read_dir(&macos)
-                .ok()?
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.is_file())
+    use std::os::unix::fs::PermissionsExt;
+    let contents = game_dir.join(GAME_BUNDLE).join("Contents");
+    let macos = contents.join("MacOS");
+    let named = std::fs::read_to_string(contents.join("Info.plist"))
+        .ok()
+        .and_then(|plist| parse::bundle_executable_name(&plist));
+    let files: Vec<(String, bool)> = std::fs::read_dir(&macos)
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            // Of what a link leads to.
+            let meta = std::fs::metadata(e.path()).ok().filter(|m| m.is_file())?;
+            let name = e.file_name().into_string().ok()?;
+            Some((name, meta.permissions().mode() & 0o111 != 0))
         })
+        .collect();
+    parse::pick_bundle_executable(named.as_deref(), &[UNITY_EXE, WAYLITH_EXE], &files).map(|name| macos.join(name))
 }
 
 /// The Steam API library of the game. Unity (1.6) keeps it in `steam_api.bundle` among the
@@ -140,6 +145,13 @@ pub fn manager_data_base() -> Option<PathBuf> {
     application_support()
 }
 
+/// `LocalApplicationData` of the game: .NET's (1.7) and Mono's (1.6) differ here.
+pub fn game_local_data_dirs() -> Vec<PathBuf> {
+    home_dir()
+        .map(|home| parse::macos_local_data_dirs(&home))
+        .unwrap_or_default()
+}
+
 pub fn desktop_dir() -> Option<PathBuf> {
     home_dir().map(|h| h.join("Desktop"))
 }
@@ -150,27 +162,13 @@ pub fn desktop_dir() -> Option<PathBuf> {
 pub fn game_pid() -> Option<u32> {
     let out = std::process::Command::new("ps")
         .args(["-axo", "pid=,stat=,comm="])
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    find_game_pid(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// The game in `ps -axo pid=,stat=,comm=` output (`comm` is the program's full path there).
-fn find_game_pid(list: &str) -> Option<u32> {
-    list.lines().find_map(|line| {
-        let mut cols = line.split_whitespace();
-        let pid: u32 = cols.next()?.parse().ok()?;
-        let stat = cols.next()?;
-        let program = cols.collect::<Vec<_>>().join(" ");
-        if stat.starts_with('Z') {
-            return None;
-        }
-        let name = program.rsplit('/').next().unwrap_or(&program);
-        let in_bundle = program.contains(&format!("/{GAME_BUNDLE}/Contents/MacOS/"));
-        (in_bundle || name == UNITY_EXE || name == WAYLITH_EXE).then_some(pid)
-    })
+    let list = String::from_utf8_lossy(&out.stdout);
+    parse::game_in_ps(&list, GAME_BUNDLE, &[UNITY_EXE, WAYLITH_EXE])
 }
 
 /// CPU seconds and private memory of a process, from `ps` (macOS has no `/proc`). Bytes
@@ -178,22 +176,12 @@ fn find_game_pid(list: &str) -> Option<u32> {
 pub fn process_usage(pid: u32) -> Option<(f64, u64, u64)> {
     let out = std::process::Command::new("ps")
         .args(["-o", "time=,rss=", "-p", &pid.to_string()])
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()?;
-    parse_usage(&String::from_utf8_lossy(&out.stdout))
-}
-
-/// `   1:23.45   204800` (CPU time `[[hh:]mm:]ss.ss`, resident memory in KB).
-fn parse_usage(text: &str) -> Option<(f64, u64, u64)> {
-    let mut cols = text.split_whitespace();
-    let time = cols.next()?;
-    let rss_kb: u64 = cols.next()?.parse().ok()?;
-    let secs = time
-        .split(':')
-        .try_fold(0.0_f64, |acc, part| part.parse::<f64>().ok().map(|v| acc * 60.0 + v))?;
-    Some((secs, 0, rss_kb * 1024))
+    parse::usage_from_ps(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// Dedicated video memory from `system_profiler` ("VRAM (Total): 8 GB"); 0 on Apple Silicon,
@@ -201,30 +189,12 @@ fn parse_usage(text: &str) -> Option<(f64, u64, u64)> {
 pub fn dedicated_vram() -> u64 {
     std::process::Command::new("system_profiler")
         .arg("SPDisplaysDataType")
+        .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
         .ok()
-        .map(|out| vram_from_profiler(&String::from_utf8_lossy(&out.stdout)))
-        .unwrap_or(0)
-}
-
-/// The largest "VRAM ...: N GB/MB" of the cards listed.
-fn vram_from_profiler(text: &str) -> u64 {
-    text.lines()
-        .filter(|l| l.trim_start().starts_with("VRAM"))
-        .filter_map(|l| {
-            let value = l.split(':').nth(1)?.trim();
-            let mut parts = value.split_whitespace();
-            let number: f64 = parts.next()?.parse().ok()?;
-            let unit = match parts.next()? {
-                "GB" => 1024.0 * 1024.0 * 1024.0,
-                "MB" => 1024.0 * 1024.0,
-                _ => return None,
-            };
-            Some((number * unit) as u64)
-        })
-        .max()
+        .map(|out| parse::vram_from_profiler(&String::from_utf8_lossy(&out.stdout)))
         .unwrap_or(0)
 }
 
@@ -284,28 +254,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_game_and_not_the_manager_in_ps() {
-        let list = "  101 Ss   /usr/libexec/launchd\n\
-                    \x20 202 S    /Applications/RimWorldModManager.app/Contents/MacOS/RimWorldModManager\n\
-                    \x20 303 Z    /Users/u/Library/Application Support/Steam/steamapps/common/RimWorld/RimWorldMac.app/Contents/MacOS/RimWorld by Ludeon Studios\n\
-                    \x20 404 S    /Users/u/Library/Application Support/Steam/steamapps/common/RimWorld/RimWorldMac.app/Contents/MacOS/RimWorld by Ludeon Studios\n";
-        // 303 has ended (a zombie); 404 is the game.
-        assert_eq!(find_game_pid(list), Some(404));
-        assert_eq!(find_game_pid("  202 S /usr/local/bin/rimworld-mod-manager\n"), None);
-    }
-
-    #[test]
-    fn cpu_time_and_memory_from_ps() {
-        assert_eq!(parse_usage("   1:23.50   2048\n"), Some((83.5, 0, 2048 * 1024)));
-        assert_eq!(parse_usage(" 1:00:00.00 10\n"), Some((3600.0, 0, 10 * 1024)));
-        assert_eq!(parse_usage(""), None);
-    }
-
-    #[test]
-    fn vram_lines_from_system_profiler() {
-        let intel = "Graphics/Displays:\n    Radeon Pro 560X:\n      VRAM (Total): 4 GB\n    Intel UHD 630:\n      VRAM (Dynamic, Max): 1536 MB\n";
-        assert_eq!(vram_from_profiler(intel), 4 * 1024 * 1024 * 1024);
-        assert_eq!(vram_from_profiler("Apple M2:\n  Total Number of Cores: 10\n"), 0);
+    fn the_bundles_program_by_its_plist_and_by_its_rights() {
+        use std::os::unix::fs::PermissionsExt;
+        let game = std::env::temp_dir().join(format!("rwmm_bundle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&game);
+        let contents = game.join(GAME_BUNDLE).join("Contents");
+        let macos = contents.join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        for (name, mode) in [(".DS_Store", 0o644), ("libsteam_api.dylib", 0o755), ("Game", 0o755)] {
+            std::fs::write(macos.join(name), b"").unwrap();
+            std::fs::set_permissions(macos.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(bundled_game_executable(&game), Some(macos.join("Game")));
+        std::fs::write(macos.join("Other"), b"").unwrap();
+        let plist = "<plist><dict><key>CFBundleExecutable</key><string>Other</string></dict></plist>";
+        std::fs::write(contents.join("Info.plist"), plist).unwrap();
+        assert_eq!(bundled_game_executable(&game), Some(macos.join("Other")));
+        let _ = std::fs::remove_dir_all(&game);
     }
 
     #[test]

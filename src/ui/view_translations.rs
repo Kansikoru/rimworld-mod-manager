@@ -37,6 +37,7 @@ impl Section {
     }
 }
 
+/// The least width of the section list on the left.
 const NAV_W: f32 = 244.0;
 
 pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
@@ -58,10 +59,19 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
     let installed = app.translations_for_target_lang().len();
     let found: usize = app.translations.batch_results.iter().map(|r| r.items.len()).sum();
 
+    let searched = app.translations.search_results.len();
+    let count_of = |item: Section| match item {
+        Section::Batch => (found > 0).then_some((found, true)),
+        Section::Search => (searched > 0).then_some((searched, false)),
+        Section::Installed => (installed > 0).then_some((installed, false)),
+    };
+    let sections = [Section::Batch, Section::Search, Section::Installed];
+    let nav_w = side_nav_width(ui, sections.map(|i| (i.title(), count_of(i))), 34.0, NAV_W, 0.4);
+
     egui::Panel::left("translations_nav")
         .resizable(false)
-        .default_size(NAV_W)
-        .size_range(NAV_W..=NAV_W)
+        .default_size(nav_w)
+        .size_range(nav_w..=nav_w)
         .show_separator_line(false)
         .frame(egui::Frame {
             outer_margin: egui::Margin {
@@ -110,13 +120,8 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
             ui.add_space(4.0);
             ui.spacing_mut().item_spacing.y = 2.0;
             side_nav_group(ui, tr!("ПЕРЕВОДЫ", "TRANSLATIONS", "翻译"), false);
-            for item in [Section::Batch, Section::Search, Section::Installed] {
-                let count = match item {
-                    Section::Batch => (found > 0).then_some((found, true)),
-                    Section::Search => (!app.translations.search_results.is_empty())
-                        .then_some((app.translations.search_results.len(), false)),
-                    Section::Installed => (installed > 0).then_some((installed, false)),
-                };
+            for item in sections {
+                let count = count_of(item);
                 if side_nav_item(ui, item.icon(), item.title(), item == section, false, count).clicked() {
                     section = item;
                 }
@@ -229,8 +234,8 @@ fn render_installed_translations_column(app: &mut App, ui: &mut Ui) {
                             {
                                 to_delete_single = Some(m.package_id.clone());
                             }
-                            if let Some(ref sid) = m.steam_item_id {
-                                badge(ui, sid, THEME.accent_cyan.linear_multiply(0.2), THEME.accent_cyan);
+                            if let Some(sid) = crate::app::workshop_id_of(m) {
+                                badge(ui, &sid, THEME.accent_cyan.linear_multiply(0.2), THEME.accent_cyan);
                             }
                         });
                     });
@@ -426,15 +431,14 @@ fn render_batch_results(app: &mut App, ui: &mut Ui) {
             }
         });
         if found_items > 0 && !app.is_batch_searching() {
-            if small_button(ui, tr!("Отметить все", "Tick all", "全选"), ButtonStyle::Secondary).clicked()
-            {
-                for r in &app.translations.batch_results {
-                    for item in &r.items {
-                        if !app.translations.batch_subscribed.contains(&item.id) {
-                            app.translations.batch_checked.insert(item.id.clone());
-                        }
-                    }
-                }
+            let text = tr!("Отметить лучшие", "Tick the best", "选择最佳");
+            let hint = tr!(
+                "По одному переводу на каждый мод, у которого его ещё нет. Галочки, которые вы сняли сами, не возвращаются.",
+                "One translation for each mod that has none yet. The ticks you removed yourself don't come back.",
+                "为每个尚无翻译的模组选择一个翻译。您手动取消的勾选不会恢复。"
+            );
+            if small_button(ui, text, ButtonStyle::Secondary).on_hover_text(hint).clicked() {
+                app.tick_best_translations();
             }
             if small_button(ui, tr!("Снять все", "Untick all", "全不选"), ButtonStyle::Secondary).clicked() {
                 app.translations.batch_checked.clear();
@@ -472,9 +476,26 @@ fn render_batch_results(app: &mut App, ui: &mut Ui) {
                 });
                 return;
             }
+            let mut tick = None;
             for r in &app.translations.batch_results {
                 card_container(ui, |ui| {
-                    ui.label(egui::RichText::new(&r.mod_name).color(THEME.accent_cyan).strong());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(&r.mod_name).color(THEME.accent_cyan).strong());
+                        let tr = &app.translations;
+                        let taken = |id: &String| tr.batch_checked.contains(id) || tr.batch_subscribed.contains(id);
+                        let n = r.items.iter().filter(|i| taken(&i.id)).count();
+                        if n + usize::from(r.has_installed) > 1 {
+                            let text = tr!("выбрано больше одного", "more than one chosen", "选择了多个");
+                            tag(ui, text, THEME.accent_amber).on_hover_text(tr!(
+                                "Обычно нужен один перевод: два перевода одного мода — это дубль",
+                                "One translation is usually enough: two of one mod are a duplicate",
+                                "通常只需一个翻译：同一模组的两个翻译会重复"
+                            ));
+                        } else if r.has_installed {
+                            let text = tr!("перевод уже установлен", "already translated", "已安装翻译");
+                            tag(ui, text, THEME.accent_emerald);
+                        }
+                    });
                     for item in &r.items {
                         ui.horizontal(|ui| {
                             if app.translations.batch_subscribed.contains(&item.id) {
@@ -486,11 +507,7 @@ fn render_batch_results(app: &mut App, ui: &mut Ui) {
                             } else {
                                 let mut on = app.translations.batch_checked.contains(&item.id);
                                 if ui.checkbox(&mut on, "").changed() {
-                                    if on {
-                                        app.translations.batch_checked.insert(item.id.clone());
-                                    } else {
-                                        app.translations.batch_checked.remove(&item.id);
-                                    }
+                                    tick = Some((item.id.clone(), on));
                                 }
                             }
                             ui.add(
@@ -511,6 +528,9 @@ fn render_batch_results(app: &mut App, ui: &mut Ui) {
                         });
                     }
                 });
+            }
+            if let Some((id, on)) = tick {
+                app.tick_translation(&id, on);
             }
         });
 }

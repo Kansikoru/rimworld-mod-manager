@@ -18,6 +18,62 @@ const DLL_1_7: &[u8] = include_bytes!("../companion/1.7/Assemblies/RimWorldModMa
 /// The line the mod writes (`LoadTimeReporter.Marker` in companion/Source).
 const MARKER: &str = "[RimWorld Mod Manager Companion] Loading finished in ";
 
+/// The folder the mod and the manager exchange files in (`Exchange.FolderName` in
+/// companion/Source), inside the game's data folder: the one place both sides know on every OS,
+/// in a sandbox and under Proton, where each has an `AppData` of its own.
+pub const EXCHANGE_FOLDER: &str = "RimWorldModManager";
+
+/// Where the mod's files may be, the one it is asked through first. `config`: the
+/// ModsConfig.xml the game reads.
+pub fn exchange_dirs(config: Option<&Path>) -> Vec<PathBuf> {
+    // A test must not find what the game on this computer wrote.
+    let (data, local) = if cfg!(test) {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            crate::platform::game_data_dirs(),
+            crate::platform::game_local_data_dirs(),
+        )
+    };
+    exchange_dirs_from(config, &data, &crate::game_install::manager_data_dir(), &local)
+}
+
+/// In the game's data folder by its ModsConfig.xml (without one: in those there may be); where
+/// older versions of the mod wrote; where the mod writes when it can't write into the first.
+fn exchange_dirs_from(config: Option<&Path>, data: &[PathBuf], manager: &Path, local: &[PathBuf]) -> Vec<PathBuf> {
+    let own = config.and_then(|c| crate::mods_config::save_data_folder_for(c, None));
+    let data = match &own {
+        Some(own) => std::slice::from_ref(own),
+        None => data,
+    };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let inside = data.iter().chain(local).map(|dir| dir.join(EXCHANGE_FOLDER));
+    for dir in inside.chain([manager.to_path_buf()]) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Where the mod looks for a request.
+pub fn request_dir(config: Option<&Path>) -> PathBuf {
+    let own = config.and_then(|c| crate::mods_config::save_data_folder_for(c, None));
+    let data = own.or_else(|| {
+        if cfg!(test) {
+            None
+        } else {
+            crate::game_install::user_data_dir()
+        }
+    });
+    match data {
+        Some(data) => data.join(EXCHANGE_FOLDER),
+        // The game was never started, or is hidden well: the mod looks here too on Windows and
+        // Linux.
+        None => crate::game_install::manager_data_dir(),
+    }
+}
+
 /// The files of the mod: (path inside its folder, contents).
 fn files() -> [(PathBuf, &'static [u8]); 3] {
     [
@@ -133,6 +189,128 @@ mod tests {
         }
         let source = include_str!("../companion/Source/LoadTimeReporter.cs");
         assert!(source.contains(MARKER), "the mod writes the line the manager reads");
+    }
+
+    /// The dlls are built by hand (`companion/build.ps1`) and committed: a change of the source
+    /// alone would ship the old mod. What the source has, the dlls must have.
+    #[test]
+    fn the_dlls_are_built_from_the_source() {
+        let ticks = include_str!("../companion/Source/TickProfiler.cs");
+        let report = include_str!("../companion/Source/CompanionReport.cs");
+        let atomic = include_str!("../companion/Source/AtomicFile.cs");
+        let exchange = include_str!("../companion/Source/Exchange.cs");
+        assert!(ticks.contains("Exchange.Write(") && report.contains("Exchange.Write("));
+        assert!(exchange.contains("AtomicFile.Write("));
+        assert!(exchange.contains(&format!("FolderName = \"{EXCHANGE_FOLDER}\"")));
+        // A call that throws ends as well: its mod is measured on.
+        assert!(ticks.contains("int end = finalizer > 0 ? finalizer : postfix;") && ticks.contains("args[end] = "));
+        // Nobody goes past it to a folder only one side knows.
+        assert!(!ticks.contains("LocalApplicationData") && !report.contains("LocalApplicationData"));
+        assert!(atomic.contains("File.Replace(tmp, path, null)") && atomic.contains("File.Move(tmp, path)"));
+        // Names in an assembly are UTF-8, its string literals UTF-16.
+        let literal = |dll: &[u8], text: &str| {
+            let wide: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            dll.windows(wide.len()).any(|w| w == wide)
+        };
+        for (game, dll) in [("1.6", DLL_1_6), ("1.7", DLL_1_7)] {
+            let hint = format!("{game}: run companion/build.ps1");
+            for name in [
+                "AtomicFile",
+                "tickNumber",
+                "OuterNested",
+                "Measured",
+                "TickFinish",
+                "Exchange",
+                "get_SaveDataFolderPath",
+            ] {
+                assert!(contains(dll, name), "{hint}: no {name}");
+            }
+            assert!(literal(dll, "MapComponentTick"), "{hint}");
+            assert!(!literal(dll, "MapComponentUpdate"), "{hint}: frames are still timed");
+        }
+    }
+
+    /// The mod writes into `<the game's data folder>/RimWorldModManager`, else into
+    /// `<LocalApplicationData>/RimWorldModManager`: the manager must look into both, whatever
+    /// the system, and leave its requests in the first.
+    #[test]
+    fn the_mod_and_the_manager_meet() {
+        use crate::platform::parse;
+        let home = Path::new("/home/deck");
+        let manager = home.join(".local/share").join(EXCHANGE_FOLDER);
+        let config = |data: &Path| data.join("Config").join("ModsConfig.xml");
+
+        // Under Proton, on the memory card.
+        let card = PathBuf::from("/run/media/card");
+        let data = parse::proton_app_data(&card)
+            .join("LocalLow")
+            .join("Ludeon Studios/RimWorld");
+        let local = parse::linux_local_data_dirs(None, Some(home), std::slice::from_ref(&card));
+        let dirs = exchange_dirs_from(Some(&config(&data)), &[], &manager, &local);
+        assert_eq!(dirs[0], data.join(EXCHANGE_FOLDER));
+        assert!(dirs.contains(&parse::proton_app_data(&card).join("Local").join(EXCHANGE_FOLDER)));
+        assert!(dirs.contains(&manager), "what an older version wrote");
+        assert_eq!(request_dir(Some(&config(&data))), dirs[0]);
+
+        // macOS: .NET's folder and Mono's.
+        let mac = Path::new("/Users/u");
+        let support = mac.join("Library/Application Support");
+        let data = support.join("RimWorld");
+        let manager = support.join(EXCHANGE_FOLDER);
+        let dirs = exchange_dirs_from(Some(&config(&data)), &[], &manager, &parse::macos_local_data_dirs(mac));
+        assert_eq!(
+            dirs,
+            [
+                data.join(EXCHANGE_FOLDER),
+                manager.clone(),
+                mac.join(".local/share").join(EXCHANGE_FOLDER)
+            ]
+        );
+        assert_eq!(request_dir(Some(&config(&data))), dirs[0]);
+
+        // Windows: the game's folder, and the one that was the only one.
+        let app_data = Path::new("C:/Users/u/AppData");
+        let data = app_data.join("LocalLow").join("Ludeon Studios/RimWorld");
+        let manager = app_data.join("Local").join(EXCHANGE_FOLDER);
+        let dirs = exchange_dirs_from(Some(&config(&data)), &[], &manager, &[app_data.join("Local")]);
+        assert_eq!(dirs, [data.join(EXCHANGE_FOLDER), manager.clone()]);
+
+        // No ModsConfig.xml yet, or one that isn't in a Config folder: where the game may be.
+        for config in [None, Some(Path::new("/tmp/ModsConfig.xml"))] {
+            let dirs = exchange_dirs_from(config, std::slice::from_ref(&data), &manager, &[]);
+            assert_eq!(dirs, [data.join(EXCHANGE_FOLDER), manager.clone()]);
+        }
+        // Another installation's folder is no place for this one's report.
+        let other = [PathBuf::from("/other")];
+        let dirs = exchange_dirs_from(Some(&config(&data)), &other, &manager, &[]);
+        assert!(!dirs.contains(&other[0].join(EXCHANGE_FOLDER)));
+    }
+
+    #[test]
+    fn the_newest_of_the_mods_files_is_taken() {
+        let root = temp_dir("newest");
+        let dirs = [root.join("a"), root.join("b"), root.join("missing")];
+        let write = |dir: &Path, written: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            for file in ["companion_report.json", "tick_profile.json"] {
+                let text = format!(r#"{{"format":1,"written_unix":{written}}}"#);
+                std::fs::write(dir.join(file), text).unwrap();
+            }
+        };
+        let seen = || {
+            let report = crate::companion_report::load_in(&dirs).map(|r| r.written_unix);
+            (report, crate::tick_profile::load_in(&dirs).map(|t| t.written_unix))
+        };
+        assert_eq!(seen(), (None, None));
+        write(&dirs[0], "1");
+        write(&dirs[1], "2");
+        assert_eq!(seen(), (Some(2), Some(2)));
+        write(&dirs[0], "3");
+        assert_eq!(seen(), (Some(3), Some(3)));
+        // Half-written: the other one.
+        write(&dirs[0], "");
+        assert_eq!(seen(), (Some(2), Some(2)));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

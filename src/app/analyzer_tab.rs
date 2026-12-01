@@ -39,6 +39,30 @@ pub struct AnalyzerState {
     pub(super) initial_log_checked: bool,
 }
 
+impl AnalyzerState {
+    /// Reads what the companion mod wrote since. A file that can't be read at this moment (it
+    /// is being replaced, or was written by another version) takes nothing away.
+    /// Nor does an older one, found in another place meanwhile, replace it.
+    pub(super) fn reload_companion_files(&mut self, config: Option<&Path>) {
+        self.reload_companion_files_from(&crate::companion::exchange_dirs(config));
+    }
+
+    fn reload_companion_files_from(&mut self, dirs: &[PathBuf]) {
+        if let Some(new) = crate::companion_report::load_in(dirs) {
+            let old = self.companion_report.as_ref();
+            if old.is_none_or(|old| old.written_unix <= new.written_unix) {
+                self.companion_report = Some(new);
+            }
+        }
+        if let Some(new) = crate::tick_profile::load_in(dirs) {
+            let old = self.tick_profile.as_ref();
+            if old.is_none_or(|old| old.written_unix <= new.written_unix) {
+                self.tick_profile = Some(new);
+            }
+        }
+    }
+}
+
 impl App {
     // ----- Companion mod (F11) -----
 
@@ -59,11 +83,11 @@ impl App {
                 return;
             }
         }
-        self.status_message =
-            match crate::tick_profile::request_at(&crate::tick_profile::request_path(), crate::tick_profile::TICKS) {
-                Ok(()) => t.get(TranslationKey::TickProfileRequested).to_string(),
-                Err(e) => fmt(t.get(TranslationKey::TickProfileError), &[&e.to_string()]),
-            };
+        let request = crate::tick_profile::request_path(self.mods_config_path.as_deref());
+        self.status_message = match crate::tick_profile::request_at(&request, crate::tick_profile::TICKS) {
+            Ok(()) => t.get(TranslationKey::TickProfileRequested).to_string(),
+            Err(e) => fmt(t.get(TranslationKey::TickProfileError), &[&e.to_string()]),
+        };
     }
 
     /// Puts the companion mod into the game's Mods folder and turns it on (at the end of the
@@ -128,9 +152,9 @@ impl App {
     /// that isn't a power of two, in the background (cached per mod, so only the first time
     /// reads every texture header).
     pub(super) fn poll_odd_textures(&mut self) {
-        if let Some(rx) = &self.analyzer.odd_textures_rx {
-            if let Ok((counts, fresh)) = rx.try_recv() {
-                self.analyzer.odd_textures_rx = None;
+        if self.analyzer.odd_textures_rx.is_some() {
+            // Broken down: not counted again for this log.
+            if let Some(Ok((counts, fresh))) = take_finished(&mut self.analyzer.odd_textures_rx) {
                 let cache = self.analyzer.texture_sides_cache.get_or_insert_with(HashMap::new);
                 if !fresh.is_empty() {
                     for (dir, fp, odd, all) in fresh {
@@ -209,10 +233,8 @@ impl App {
     }
 
     pub(super) fn poll_last_good_diff(&mut self) {
-        let Some(rx) = &self.analyzer.last_good_rx else { return };
-        if let Ok(diff) = rx.try_recv() {
-            self.analyzer.last_good_rx = None;
-            self.analyzer.last_good_diff = Some(diff);
+        if let Some(result) = take_finished(&mut self.analyzer.last_good_rx) {
+            self.analyzer.last_good_diff = result.ok();
             if std::mem::take(&mut self.analyzer.last_good_rerun) {
                 self.refresh_last_good_diff();
             }
@@ -241,11 +263,7 @@ impl App {
     }
 
     pub(super) fn poll_last_good_save(&mut self) {
-        let Some(rx) = &self.analyzer.last_good_save_rx else {
-            return;
-        };
-        if let Ok(snap) = rx.try_recv() {
-            self.analyzer.last_good_save_rx = None;
+        if let Some(Ok(snap)) = take_finished(&mut self.analyzer.last_good_save_rx) {
             self.analyzer.last_good = Some(snap);
             self.refresh_last_good_diff();
         }
@@ -381,5 +399,52 @@ impl App {
         } else {
             self.i18n.get(TranslationKey::CrashSummaryClean).to_string()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unreadable_companion_file_takes_nothing_away() {
+        let dir = std::env::temp_dir().join(format!("rwmm_companion_files_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (report, ticks) = (dir.join("companion_report.json"), dir.join("tick_profile.json"));
+        let dirs = [dir.clone()];
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        app.analyzer.companion_report = None;
+        app.analyzer.tick_profile = None;
+        let write = |written: u64| {
+            std::fs::write(&report, format!(r#"{{"format":1,"written_unix":{written}}}"#)).unwrap();
+            std::fs::write(&ticks, format!(r#"{{"format":1,"written_unix":{written}}}"#)).unwrap();
+        };
+        let seen = |app: &App| {
+            let report = app.analyzer.companion_report.as_ref().map(|r| r.written_unix);
+            (report, app.analyzer.tick_profile.as_ref().map(|t| t.written_unix))
+        };
+        write(1);
+        app.analyzer.reload_companion_files_from(&dirs);
+        assert_eq!(seen(&app), (Some(1), Some(1)));
+        // Half a file, another format, no file at all.
+        for text in [Some("{\"format\":1,"), Some("{\"format\":2,\"written_unix\":2}"), None] {
+            for path in [&report, &ticks] {
+                match text {
+                    Some(text) => std::fs::write(path, text).unwrap(),
+                    None => std::fs::remove_file(path).unwrap(),
+                }
+            }
+            app.analyzer.reload_companion_files_from(&dirs);
+            assert_eq!(seen(&app), (Some(1), Some(1)), "{text:?}");
+        }
+        write(3);
+        app.analyzer.reload_companion_files_from(&dirs);
+        assert_eq!(seen(&app), (Some(3), Some(3)));
+        // An older one (the new one is being replaced, another place has this) changes nothing.
+        write(2);
+        app.analyzer.reload_companion_files_from(&dirs);
+        assert_eq!(seen(&app), (Some(3), Some(3)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

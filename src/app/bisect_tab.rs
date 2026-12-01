@@ -21,47 +21,48 @@ pub struct BisectUiState {
 impl App {
     /// RimWorld closed after a bisect launch: answer the step from its log when the log is clear.
     pub(super) fn poll_bisect_watch(&mut self) {
-        if let Some(rx) = &self.bisect.watch_rx {
-            if let Ok(opt_report) = rx.try_recv() {
-                self.bisect.watch_rx = None;
-                if let Some(report) = opt_report {
-                    // Only a clear log answers by itself: a crash = "still there", not a single
-                    // error = "gone". Errors without a crash are in almost every RimWorld log,
-                    // working ones too, so then the player answers (the search would otherwise
-                    // end on an innocent mod).
-                    let answer = if report.has_hard_crash {
-                        Some(true)
-                    } else if report.total_errors == 0 && report.culprits.is_empty() {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                    let errors = report.total_errors;
-                    self.analyzer.report = Some(report);
-                    self.analyzer.companion_report = crate::companion_report::load();
-                    self.analyzer.tick_profile = crate::tick_profile::load();
-                    if self
-                        .bisect
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.applied && s.outcome().is_none())
-                    {
-                        let note = match answer {
-                            Some(problem) => {
-                                self.bisect_answer(problem);
-                                let key = if problem {
-                                    TranslationKey::BisectAutoYes
-                                } else {
-                                    TranslationKey::BisectAutoNo
-                                };
-                                self.i18n.get(key).to_string()
-                            }
-                            None => fmt(self.i18n.get(TranslationKey::BisectAutoUnsure), &[&errors.to_string()]),
-                        };
-                        self.bisect.note = Some(note);
-                    }
-                }
+        let report = match take_finished(&mut self.bisect.watch_rx) {
+            Some(Ok(Some(report))) => report,
+            // The player answers this step.
+            Some(Err(TaskLost)) => {
+                self.bisect.note = Some(task_lost());
+                return;
             }
+            Some(Ok(None)) | None => return,
+        };
+        // Only a clear log answers by itself: a crash = "still there", not a single
+        // error = "gone". Errors without a crash are in almost every RimWorld log,
+        // working ones too, so then the player answers (the search would otherwise
+        // end on an innocent mod).
+        let answer = if report.has_hard_crash {
+            Some(true)
+        } else if report.total_errors == 0 && report.culprits.is_empty() {
+            Some(false)
+        } else {
+            None
+        };
+        let errors = report.total_errors;
+        self.analyzer.report = Some(report);
+        self.analyzer.reload_companion_files(self.mods_config_path.as_deref());
+        if self
+            .bisect
+            .session
+            .as_ref()
+            .is_some_and(|s| s.applied && s.outcome().is_none())
+        {
+            let note = match answer {
+                Some(problem) => {
+                    self.bisect_answer(problem);
+                    let key = if problem {
+                        TranslationKey::BisectAutoYes
+                    } else {
+                        TranslationKey::BisectAutoNo
+                    };
+                    self.i18n.get(key).to_string()
+                }
+                None => fmt(self.i18n.get(TranslationKey::BisectAutoUnsure), &[&errors.to_string()]),
+            };
+            self.bisect.note = Some(note);
         }
     }
 
@@ -158,10 +159,14 @@ impl App {
             self.bisect.note = Some(why);
             return;
         }
-        let keep: Vec<String> = self.bisect.keep.clone().unwrap_or_default().into_iter().collect();
         let original = self.saved_active_mods.clone();
+        // At the end nobody could bring it back.
+        if let Err(e) = crate::mods_config::require_core(&original) {
+            self.bisect.note = Some(e);
+            return;
+        }
         let requires = self.bisect_requirements(&original);
-        let search = crate::bisect::Bisect::new(&original, &keep, &requires);
+        let search = new_search(&original, self.bisect.keep.clone().unwrap_or_default(), &requires);
 
         // "Before the search" modpack (overwritten each time).
         if let Some(dir) = self.modlists_folder() {
@@ -216,7 +221,7 @@ impl App {
 
     /// F8: watches for the game process to exit after a bisect launch, then analyzes Player.log.
     pub(super) fn start_bisect_game_watch(&mut self) {
-        self.bisect.watch_rx = self.spawn_game_log_watch();
+        self.bisect.watch_rx = Some(self.spawn_game_log_watch());
     }
 
     pub fn bisect_watching_game(&self) -> bool {
@@ -289,7 +294,11 @@ impl App {
 
     /// Launches a bisect search over the mods updated or added since the last good run (F9);
     /// the rest stay on as the base.
+    /// A search under way is never replaced: its original order would be lost with it.
     pub fn start_bisect_on_updated(&mut self) {
+        if self.bisect.session.is_some() {
+            return;
+        }
         let Some(diff) = &self.analyzer.last_good_diff else {
             return;
         };
@@ -303,17 +312,36 @@ impl App {
             .map(|id| id.to_lowercase())
             .collect();
 
-        let mut keep = std::collections::HashSet::new();
-        for id in &self.active_mods {
-            let key = id.to_lowercase();
-            if !suspects.contains(&key) {
-                keep.insert(key);
-            }
-        }
-        self.bisect.keep = Some(keep);
+        self.bisect.keep = Some(keep_all_but(&self.active_mods, &suspects));
         self.start_bisect();
         self.bisect.open = true;
     }
+}
+
+/// Everything but the suspects stays on; Core does even as one (a game update "updates" it).
+fn keep_all_but(active: &[String], suspects: &HashSet<String>) -> HashSet<String> {
+    active
+        .iter()
+        .map(|id| id.to_lowercase())
+        .filter(|id| !suspects.contains(id) || is_protected_package_id(id))
+        .collect()
+}
+
+fn new_search(
+    original: &[String],
+    keep: HashSet<String>,
+    requires: &std::collections::BTreeMap<String, Vec<String>>,
+) -> crate::bisect::Bisect {
+    crate::bisect::Bisect::new(original, &with_protected(keep, original), requires)
+}
+
+/// The mods kept on, with those the game can't start without, whatever was ticked.
+fn with_protected(keep: HashSet<String>, original: &[String]) -> Vec<String> {
+    let protected = original.iter().filter(|id| is_protected_package_id(id));
+    let mut keep: Vec<String> = keep.into_iter().chain(protected.map(|id| id.to_lowercase())).collect();
+    keep.sort();
+    keep.dedup();
+    keep
 }
 
 fn bisect_session_path() -> PathBuf {
@@ -323,5 +351,108 @@ fn bisect_session_path() -> PathBuf {
 /// An unfinished broken-mod search from an earlier run, if any.
 pub(super) fn load_bisect_session() -> Option<crate::bisect::Bisect> {
     let text = std::fs::read_to_string(bisect_session_path()).ok()?;
-    serde_json::from_str(&text).ok()
+    read_search(&text)
+}
+
+/// A search whose original order has no Core is none: that order is never written back, and the
+/// window would have no way out.
+fn read_search(text: &str) -> Option<crate::bisect::Bisect> {
+    let search: crate::bisect::Bisect = serde_json::from_str(text).ok()?;
+    crate::mods_config::require_core(&search.original).ok()?;
+    Some(search)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_stays_on_also_as_a_suspect() {
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let active = ids(&["brrainz.harmony", "Ludeon.RimWorld", "a.mod"]);
+        let suspects: HashSet<String> = ids(&["ludeon.rimworld", "a.mod"]).into_iter().collect();
+        let keep = keep_all_but(&active, &suspects);
+        assert_eq!(keep, ids(&["brrainz.harmony", "ludeon.rimworld"]).into_iter().collect());
+        // Unticked by hand: kept all the same.
+        assert_eq!(with_protected(HashSet::new(), &active), ["ludeon.rimworld"]);
+        let kept = with_protected(["a.mod".to_string()].into(), &active);
+        assert_eq!(kept, ["a.mod", "ludeon.rimworld"]);
+    }
+
+    #[test]
+    fn a_search_under_way_is_not_replaced() {
+        let mut app = App::build(None);
+        let order = ["ludeon.rimworld", "a.mod", "b.mod"].map(String::from);
+        let search = crate::bisect::Bisect::new(&order, &order[..1], &Default::default());
+        app.bisect.session = Some(search.clone());
+        app.bisect.keep = None;
+        app.analyzer.last_good_diff = Some(crate::last_good::LastGoodDiff {
+            updated: vec!["a.mod".into()],
+            added: Vec::new(),
+            removed: Vec::new(),
+            order_changed: false,
+        });
+        // A search saved on this computer would have opened it.
+        app.bisect.open = false;
+        app.start_bisect_on_updated();
+        assert_eq!(app.bisect.session, Some(search));
+        assert!(app.bisect.keep.is_none() && !app.bisect.open);
+    }
+
+    #[test]
+    fn a_search_that_can_not_be_undone_is_none() {
+        let text = |order: &[&str]| {
+            let order: Vec<String> = order.iter().map(|s| s.to_string()).collect();
+            serde_json::to_string(&crate::bisect::Bisect::new(&order, &[], &Default::default())).unwrap()
+        };
+        assert!(read_search(&text(&["Ludeon.RimWorld", "a.mod"])).is_some());
+        for bad in [text(&[]), text(&["a.mod", "b.mod"]), "{}".into(), String::new()] {
+            assert!(read_search(&bad).is_none(), "{bad}");
+        }
+
+        // Nor is one begun: no search, and no modpack "before the search" of a list that is none.
+        for order in [vec![], vec!["a.mod".to_string()]] {
+            let mut app = App::build(None);
+            app.bisect.session = None;
+            app.active_mods = order.clone();
+            app.remember_saved_order(&order);
+            app.bisect.keep = Some(HashSet::new());
+            app.start_bisect();
+            assert!(app.bisect.session.is_none() && app.bisect.note.is_some());
+            assert!(!bisect_session_path().exists());
+            let name = app.i18n.get(TranslationKey::BisectBackupSetName);
+            assert!(app
+                .modlists_folder()
+                .is_none_or(|dir| !crate::modlists::path_for(&dir, name).exists()));
+        }
+    }
+
+    /// The game has closed, and its report is not there (being written): the one shown stays.
+    #[test]
+    fn a_closed_game_takes_no_report_away() {
+        let mut app = App::build(None);
+        app.bisect.session = None;
+        app.analyzer.companion_report = Some(Default::default());
+        app.analyzer.tick_profile = Some(Default::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Some(LogReport::default())).unwrap();
+        app.bisect.watch_rx = Some(rx);
+        app.poll_bisect_watch();
+        assert!(app.analyzer.report.is_some() && app.bisect.watch_rx.is_none());
+        assert!(app.analyzer.companion_report.is_some() && app.analyzer.tick_profile.is_some());
+    }
+
+    #[test]
+    fn core_is_on_in_every_test() {
+        let order = ["brrainz.harmony", "Ludeon.RimWorld", "a.mod", "b.mod", "c.mod"].map(String::from);
+        // Every way to answer the first five tests, with nothing ticked to stay on.
+        for answers in 0..32u32 {
+            let mut search = new_search(&order, HashSet::new(), &Default::default());
+            for step in 0..5 {
+                let enabled = search.enabled();
+                assert!(enabled.iter().any(|id| id == "ludeon.rimworld"), "{enabled:?}");
+                search.answer(answers & (1 << step) != 0);
+            }
+        }
+    }
 }
