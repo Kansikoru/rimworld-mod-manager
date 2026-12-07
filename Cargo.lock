@@ -2912,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "rimworld-mod-manager"
-version = "2.2.3"
+version = "2.2.4"
 dependencies = [
  "chrono",
  "eframe",
