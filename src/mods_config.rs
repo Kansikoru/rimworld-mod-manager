@@ -160,9 +160,20 @@ pub fn config_path_to_create() -> Option<PathBuf> {
     crate::game_install::user_data_dir().map(|dir| dir.join("Config").join("ModsConfig.xml"))
 }
 
+/// The DLCs in the order they came out (`ModsConfig.ExpansionsInReleaseOrder`).
+const EXPANSIONS_IN_RELEASE_ORDER: [&str; 5] = [
+    "ludeon.rimworld.royalty",
+    "ludeon.rimworld.ideology",
+    "ludeon.rimworld.biotech",
+    "ludeon.rimworld.anomaly",
+    "ludeon.rimworld.odyssey",
+];
+
 /// Makes a ModsConfig.xml the way the game writes it, with no mods yet; saving the order
-/// then fills it in as usual. `game_version` is the game's Version.txt line.
-pub fn create_config(path: &Path, game_version: Option<&str>) -> Result<(), String> {
+/// then fills it in as usual. `game_version` is the game's Version.txt line. `dlcs`: the
+/// installed DLCs. They go into `knownExpansions`: a DLC the game doesn't know it takes for
+/// new and turns on at its start, one the player left off here too.
+pub fn create_config(path: &Path, game_version: Option<&str>, dlcs: &[String]) -> Result<(), String> {
     let failed = |e: std::io::Error| {
         tr!(
             "Не удалось создать {}: {}",
@@ -180,14 +191,28 @@ pub fn create_config(path: &Path, game_version: Option<&str>) -> Result<(), Stri
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
+    let mut known: Vec<String> = dlcs
+        .iter()
+        .map(|id| id.trim().to_lowercase())
+        .filter(|id| id.starts_with("ludeon.rimworld."))
+        .collect();
+    known.sort_by_key(|id| {
+        EXPANSIONS_IN_RELEASE_ORDER
+            .iter()
+            .position(|e| e == id)
+            .unwrap_or(usize::MAX)
+    });
+    known.dedup();
+    let known: String = known.iter().map(|id| format!("    <li>{id}</li>\n")).collect();
     let text = format!(
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ModsConfigData>\n  <version>{version}</version>\n  <activeMods>\n  </activeMods>\n  <knownExpansions>\n  </knownExpansions>\n</ModsConfigData>\n"
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ModsConfigData>\n  <version>{version}</version>\n  <activeMods>\n  </activeMods>\n  <knownExpansions>\n{known}  </knownExpansions>\n</ModsConfigData>\n"
     );
     crate::fs_util::write_atomic(path, text).map_err(failed)
 }
 
-pub fn save_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(), String> {
-    save_active_mods_with_backup(config_path, active_mods, &backups_dir())
+/// `game_version`: the installed game's Version.txt line (see `write_active_mods`).
+pub fn save_active_mods(config_path: &Path, active_mods: &[String], game_version: Option<&str>) -> Result<(), String> {
+    save_active_mods_with_backup(config_path, active_mods, game_version, &backups_dir())
 }
 
 /// Folder with copies of ModsConfig.xml made before each save.
@@ -269,6 +294,7 @@ pub fn diff_lists(current: &[String], other: &[String]) -> ListDiff {
 pub fn save_active_mods_with_backup(
     config_path: &Path,
     active_mods: &[String],
+    game_version: Option<&str>,
     backup_dir: &Path,
 ) -> Result<(), String> {
     if !config_path.exists() {
@@ -290,7 +316,7 @@ pub fn save_active_mods_with_backup(
             e
         )
     })?;
-    write_active_mods(config_path, active_mods)
+    write_active_mods(config_path, active_mods, game_version)
 }
 
 /// The game doesn't run without Core. A list without it is one that wasn't read (or a mistake),
@@ -331,9 +357,21 @@ fn write_active_mods_block(writer: &mut Writer<Cursor<Vec<u8>>>, active_mods: &[
     Ok(())
 }
 
+/// The version a ModsConfig.xml is marked with: the game's own way of writing it, "1.7.5031
+/// rev1344" (Version.txt has the same line). `None` for what is no game version.
+fn config_version(game_version: Option<&str>) -> Option<&str> {
+    let line = game_version?.trim();
+    crate::game_install::major_minor(line).map(|_| line)
+}
+
 /// Writes the active list without a backup copy. For the broken-mod search: one backup
 /// is made when it starts, so its many test launches don't push real backups out.
-pub fn write_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(), String> {
+///
+/// `game_version`: the installed game's Version.txt line. The file is marked with it, as the
+/// game marks it when it saves: a game of another version (1.7 after 1.6) resets a list whose
+/// version is not its own to Core and the DLCs, the order made here for it included.
+pub fn write_active_mods(config_path: &Path, active_mods: &[String], game_version: Option<&str>) -> Result<(), String> {
+    let version = config_version(game_version);
     if !config_path.exists() {
         return Err(tr!(
             "Файл не найден: {}",
@@ -361,6 +399,8 @@ pub fn write_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(
 
     let mut in_active_mods = false;
     let mut found_active_mods = false;
+    // Inside the root's `version`, whose text is replaced.
+    let mut in_version = false;
     // Open tags: the reader itself takes a file that is cut off for a finished one. The list
     // is only the `activeMods` right inside the root, and the root is one `ModsConfigData`.
     let mut depth = 0usize;
@@ -383,12 +423,21 @@ pub fn write_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(
                         found_active_mods = true;
                         write_active_mods_block(&mut writer, active_mods)?;
                     }
+                } else if let Some(version) = version.filter(|_| depth == 2 && tag.eq_ignore_ascii_case("version")) {
+                    in_version = true;
+                    writer.write_event(Event::Start(e.clone())).map_err(|e| e.to_string())?;
+                    writer
+                        .write_event(Event::Text(BytesText::new(version)))
+                        .map_err(|e| e.to_string())?;
                 } else if !in_active_mods {
                     writer.write_event(Event::Start(e.clone())).map_err(|e| e.to_string())?;
                 }
             }
             Ok(Event::End(ref e)) => {
-                if depth == 2 && in_active_mods {
+                if depth == 2 && in_version {
+                    in_version = false;
+                    writer.write_event(Event::End(e.clone())).map_err(|e| e.to_string())?;
+                } else if depth == 2 && in_active_mods {
                     in_active_mods = false;
                 } else if !in_active_mods {
                     if depth == 1 && !found_active_mods {
@@ -406,6 +455,17 @@ pub fn write_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(
                         found_active_mods = true;
                         write_active_mods_block(&mut writer, active_mods)?;
                     }
+                } else if let Some(version) = version.filter(|_| depth == 1 && tag.eq_ignore_ascii_case("version")) {
+                    // `<version/>`
+                    writer
+                        .write_event(Event::Start(BytesStart::new(tag.as_str())))
+                        .map_err(|e| e.to_string())?;
+                    writer
+                        .write_event(Event::Text(BytesText::new(version)))
+                        .map_err(|e| e.to_string())?;
+                    writer
+                        .write_event(Event::End(BytesEnd::new(tag.as_str())))
+                        .map_err(|e| e.to_string())?;
                 } else if depth == 0 {
                     if root_seen || !tag.eq_ignore_ascii_case("modsconfigdata") {
                         return Err(damaged());
@@ -423,7 +483,8 @@ pub fn write_active_mods(config_path: &Path, active_mods: &[String]) -> Result<(
             }
             Ok(Event::Eof) => break,
             Ok(event) => {
-                if !in_active_mods {
+                // The old version's text (or comments in it) goes with it.
+                if !in_active_mods && !in_version {
                     writer.write_event(event).map_err(|e| e.to_string())?;
                 }
             }
@@ -514,15 +575,81 @@ mod tests {
         dir
     }
 
+    /// Saved for another version than the one installed (the game was switched from 1.6 to
+    /// 1.7): the game would reset the list on its start. Marked as the game marks it.
+    #[test]
+    fn the_list_is_marked_with_the_installed_games_version() {
+        let dir = temp_dir("version");
+        let cfg = dir.join("ModsConfig.xml");
+        let mods = vec!["brrainz.harmony".to_string(), "ludeon.rimworld".to_string()];
+        let old = SAMPLE.replace("1.7.4985 rev1269", "1.6.4871 rev591");
+        std::fs::write(&cfg, &old).unwrap();
+        write_active_mods(&cfg, &mods, Some(" 1.7.5031 rev1344\n")).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text.contains("<version>1.7.5031 rev1344</version>"), "{text}");
+        assert!(!text.contains("1.6.4871"));
+        assert_eq!(load_active_mods(&cfg), mods);
+        assert!(
+            text.contains("<knownExpansions>\n    <li>ludeon.rimworld.royalty</li>"),
+            "{text}"
+        );
+
+        // Nothing is known of the game: the file keeps its own.
+        for unknown in [None, Some(""), Some("not a version")] {
+            std::fs::write(&cfg, &old).unwrap();
+            write_active_mods(&cfg, &mods, unknown).unwrap();
+            assert!(std::fs::read_to_string(&cfg)
+                .unwrap()
+                .contains("<version>1.6.4871 rev591</version>"));
+        }
+        // An empty one, one with a comment, none at all (then the game resets nothing either).
+        for (before, after) in [
+            ("<version/>", "<version>1.7.5031 rev1344</version>"),
+            ("<version></version>", "<version>1.7.5031 rev1344</version>"),
+            (
+                "<version>1.6<!-- x --></version>",
+                "<version>1.7.5031 rev1344</version>",
+            ),
+            ("", ""),
+        ] {
+            let text = format!("<ModsConfigData>{before}<activeMods><li>a.b</li></activeMods></ModsConfigData>");
+            std::fs::write(&cfg, text).unwrap();
+            write_active_mods(&cfg, &mods, Some("1.7.5031 rev1344")).unwrap();
+            let text = std::fs::read_to_string(&cfg).unwrap();
+            assert!(
+                text.contains(after) && text.matches("version").count() == after.matches("version").count(),
+                "{text}"
+            );
+            assert_eq!(load_active_mods(&cfg), mods, "{before}");
+        }
+        // Only the root's own: a mod's ID or another tag named so is left alone.
+        let text = "<ModsConfigData><version>1.6</version><knownExpansions><li><version>x</version></li></knownExpansions><activeMods/></ModsConfigData>";
+        std::fs::write(&cfg, text).unwrap();
+        save_active_mods_with_backup(&cfg, &mods, Some("1.7.5031 rev1344"), &dir.join("backups")).unwrap();
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        assert!(
+            text.contains("<version>1.7.5031 rev1344</version><knownExpansions><li><version>x</version>"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_made_config_takes_the_order() {
         let dir = std::env::temp_dir().join(format!("rwmm_new_config_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let config = dir.join("Config").join("ModsConfig.xml");
-        create_config(&config, Some("1.7.5021 rev1365")).unwrap();
+        let dlcs = ["Ludeon.RimWorld.Biotech", "ludeon.rimworld.royalty", "some.mod"].map(String::from);
+        create_config(&config, Some("1.7.5021 rev1365"), &dlcs).unwrap();
+        // The installed DLCs, in their order: the game turns on none the player left off.
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(
+            text.contains("<knownExpansions>\n    <li>ludeon.rimworld.royalty</li>\n    <li>ludeon.rimworld.biotech</li>\n  </knownExpansions>"),
+            "{text}"
+        );
         assert!(load_active_mods(&config).is_empty());
         let mods = vec!["brrainz.harmony".to_string(), "ludeon.rimworld".to_string()];
-        write_active_mods(&config, &mods).unwrap();
+        write_active_mods(&config, &mods, None).unwrap();
         assert_eq!(load_active_mods(&config), mods);
         let text = std::fs::read_to_string(&config).unwrap();
         assert!(text.contains("<version>1.7.5021 rev1365</version>") && text.contains("<knownExpansions>"));
@@ -558,7 +685,7 @@ mod tests {
         .collect();
         // Backups go to the test folder, never to the user's real backups.
         let backups = dir.join("backups");
-        save_active_mods_with_backup(&cfg, &mods, &backups).unwrap();
+        save_active_mods_with_backup(&cfg, &mods, None, &backups).unwrap();
 
         assert_eq!(
             load_active_mods(&cfg),
@@ -576,7 +703,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
 
         // Without a backup: the list changes, the backups stay as they were.
-        write_active_mods(&cfg, &["ludeon.rimworld".to_string()]).unwrap();
+        write_active_mods(&cfg, &["ludeon.rimworld".to_string()], None).unwrap();
         assert_eq!(load_active_mods(&cfg), vec!["ludeon.rimworld"]);
         assert_eq!(std::fs::read_dir(&backups).unwrap().count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -595,7 +722,7 @@ mod tests {
         }
         // Really empty: the one the manager makes for a game that was never started.
         std::fs::remove_file(&cfg).unwrap();
-        create_config(&cfg, None).unwrap();
+        create_config(&cfg, None, &[]).unwrap();
         assert_eq!(read_active_mods(&cfg), Ok(Vec::new()));
         std::fs::write(&cfg, format!("\u{feff}{SAMPLE}")).unwrap();
         assert_eq!(
@@ -613,12 +740,12 @@ mod tests {
         let backups = dir.join("backups");
         std::fs::write(&cfg, SAMPLE).unwrap();
         for list in [vec![], vec!["brrainz.harmony".to_string()]] {
-            assert!(write_active_mods(&cfg, &list).is_err());
-            assert!(save_active_mods_with_backup(&cfg, &list, &backups).is_err());
+            assert!(write_active_mods(&cfg, &list, None).is_err());
+            assert!(save_active_mods_with_backup(&cfg, &list, None, &backups).is_err());
         }
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), SAMPLE);
         assert!(!backups.exists(), "a refused list pushes no real backup out");
-        write_active_mods(&cfg, &["Ludeon.RimWorld".to_string()]).unwrap();
+        write_active_mods(&cfg, &["Ludeon.RimWorld".to_string()], None).unwrap();
         assert_eq!(read_active_mods(&cfg).unwrap(), ["ludeon.rimworld"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -731,12 +858,12 @@ mod tests {
 
         // 0-byte file must return Err instead of silently succeeding with an empty file.
         std::fs::write(&cfg, "").unwrap();
-        assert!(write_active_mods(&cfg, &mods).is_err());
+        assert!(write_active_mods(&cfg, &mods, None).is_err());
 
         // Truncated file with unclosed <activeMods> must return Err and keep original bytes.
         let broken = "<ModsConfigData><activeMods><li>ludeon.rimworld</li>";
         std::fs::write(&cfg, broken).unwrap();
-        assert!(write_active_mods(&cfg, &mods).is_err());
+        assert!(write_active_mods(&cfg, &mods, None).is_err());
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken);
 
         // Cut off anywhere, a second root, or the list outside the root: an error, the file stays.
@@ -752,23 +879,23 @@ mod tests {
         for text in cuts.chain(wrong) {
             std::fs::write(&cfg, &text).unwrap();
             assert!(read_active_mods(&cfg).is_err(), "{text}");
-            assert!(write_active_mods(&cfg, &mods).is_err(), "{text}");
+            assert!(write_active_mods(&cfg, &mods, None).is_err(), "{text}");
             assert_eq!(std::fs::read_to_string(&cfg).unwrap(), text);
         }
         std::fs::write(&cfg, full).unwrap();
         assert_eq!(read_active_mods(&cfg).unwrap(), ["a.b"]);
-        write_active_mods(&cfg, &mods).unwrap();
+        write_active_mods(&cfg, &mods, None).unwrap();
         let text = std::fs::read_to_string(&cfg).unwrap();
         assert!(text.contains("<li>x.y</li>") && !text.contains("a.b"));
 
         // The closing tag is spelled like the opening one.
         std::fs::write(&cfg, "<modsconfigdata/>").unwrap();
-        write_active_mods(&cfg, &mods).unwrap();
+        write_active_mods(&cfg, &mods, None).unwrap();
         assert!(std::fs::read_to_string(&cfg).unwrap().ends_with("</modsconfigdata>"));
 
         // Self-closing <ModsConfigData/> expands cleanly.
         std::fs::write(&cfg, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ModsConfigData/>").unwrap();
-        write_active_mods(&cfg, &mods).unwrap();
+        write_active_mods(&cfg, &mods, None).unwrap();
         assert_eq!(load_active_mods(&cfg), mods);
         let _ = std::fs::remove_dir_all(&dir);
     }

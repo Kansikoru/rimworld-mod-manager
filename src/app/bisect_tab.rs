@@ -196,9 +196,9 @@ impl App {
         // One backup at the first launch; later steps don't push real backups out.
         let first = search.history.is_empty() && !search.applied;
         let written = if first {
-            save_active_mods(&config, &enabled)
+            save_active_mods(&config, &enabled, self.steam_paths.game_version.as_deref())
         } else {
-            crate::mods_config::write_active_mods(&config, &enabled)
+            crate::mods_config::write_active_mods(&config, &enabled, self.steam_paths.game_version.as_deref())
         };
         if let Err(e) = written {
             self.bisect.note = Some(e);
@@ -270,7 +270,7 @@ impl App {
                 message = fmt(t.get(TranslationKey::BisectTurnedOff), &[&off.len().to_string()]);
             }
         }
-        if let Err(e) = save_active_mods(&config, &order) {
+        if let Err(e) = save_active_mods(&config, &order, self.steam_paths.game_version.as_deref()) {
             self.bisect.note = Some(e);
             return;
         }

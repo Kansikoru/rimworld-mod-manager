@@ -6,14 +6,25 @@
 use crate::game_install::GameEngine;
 use crate::models::ModInfo;
 
-/// Whether a mod declares support for `game_mm` ("1.7"). None when it can't be told
-/// (version unknown, mod lists no versions, or an official Core/DLC package).
+/// "1.7", "1.07" or "1.7.5031" -> (1, 7), as the game reads a version
+/// (`VersionControl.TryParseVersionString`: the first two numbers).
+fn major_minor(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.trim().split('.');
+    let major = parts.next()?.trim().parse().ok()?;
+    let minor = parts.next()?.trim().parse().ok()?;
+    Some((major, minor))
+}
+
+/// Whether a mod declares support for `game_mm` ("1.7"), the way the game decides it
+/// (`ModMetaData.VersionCompatible`): one of its versions has the game's major and minor
+/// number. A mod that lists none supports none. `None` when it can't be told: the game's
+/// version is unknown, or it is official content (Core and the DLCs come with the game).
 pub fn supports_version(m: &ModInfo, game_mm: Option<&str>) -> Option<bool> {
-    let game_mm = game_mm?;
-    if m.supported_versions.is_empty() || m.package_id.to_lowercase().starts_with("ludeon.rimworld") {
+    let game = major_minor(game_mm?)?;
+    if m.package_id.to_lowercase().starts_with("ludeon.rimworld") {
         return None;
     }
-    Some(m.supported_versions.iter().any(|v| v.trim() == game_mm))
+    Some(m.supported_versions.iter().any(|v| major_minor(v) == Some(game)))
 }
 
 /// Newest version the mod declares, e.g. "1.6".
@@ -84,6 +95,17 @@ mod tests {
         assert_eq!(supports_version(&old, Some("1.6")), Some(true));
         assert_eq!(supports_version(&old, None), None);
         assert_eq!(supports_version(&m("ludeon.rimworld", &["1.6"]), Some("1.7")), None);
+        // As the game reads versions: numbers, the first two of them.
+        assert_eq!(supports_version(&m("a.b", &["1.07"]), Some("1.7")), Some(true));
+        assert_eq!(supports_version(&m("a.b", &[" 1.7.5031 "]), Some("1.7")), Some(true));
+        assert_eq!(
+            supports_version(&m("a.b", &["1.7"]), Some("1.7.5031 rev1344")),
+            Some(true)
+        );
+        assert_eq!(supports_version(&m("a.b", &["1.70", "1"]), Some("1.7")), Some(false));
+        // None listed: the game takes it for a mod of no version it runs.
+        assert_eq!(supports_version(&m("a.b", &[]), Some("1.7")), Some(false));
+        assert_eq!(supports_version(&m("a.b", &[]), None), None);
         assert_eq!(
             newest_supported(&m("a.b", &["1.10", "1.9", "1.6"])).as_deref(),
             Some("1.10")

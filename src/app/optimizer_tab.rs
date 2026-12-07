@@ -546,6 +546,15 @@ impl App {
             .map(|m| (m.name.clone(), m.dir_path.clone()))
             .collect();
 
+        // For `IfModActive` in loadFolders.xml: the game asks without `_steam`.
+        let active_ids: std::collections::HashSet<String> = self
+            .active_mods
+            .iter()
+            .map(|id| {
+                let id = id.trim().to_lowercase();
+                id.strip_suffix("_steam").map_or(id.clone(), str::to_string)
+            })
+            .collect();
         let engine = self.steam_paths.engine;
         let version = self.steam_paths.game_version.clone();
         let cache = self.optimizer.vram_cache.clone();
@@ -558,7 +567,7 @@ impl App {
         self.optimizer.vram_rx = Some(self.spawn_task(move || {
             let game_compresses = crate::optimizer::game_compresses_textures(config_dir.as_deref());
             let (tx, rx) = channel();
-            crate::optimizer::check_vram_async(active_mods, engine, version, game_compresses, cache, tx);
+            crate::optimizer::check_vram_async(active_mods, active_ids, engine, version, game_compresses, cache, tx);
             rx.recv().map_err(|_| ())
         }));
     }

@@ -2060,7 +2060,7 @@ impl App {
         // Keep IDs that were not found on disk: they stay in ModsConfig.xml on save
         // and are shown as "not on disk" instead of being silently dropped.
         let on_disk = match read_active_mods(&config_p) {
-            Ok(on_disk) => on_disk,
+            Ok(on_disk) => self.ids_for_folder_names(on_disk),
             Err(e) => {
                 self.config_unread = Some((std::time::Instant::now() + CONFIG_READ_PAUSE, tries_left));
                 return Err(e);
@@ -2075,6 +2075,24 @@ impl App {
         self.reload_active_from_disk = false;
         self.remember_saved_order(&on_disk);
         Ok(())
+    }
+
+    /// The game takes a mod's folder name in ModsConfig.xml for the mod when no mod has it as its
+    /// ID (`ModsConfig`, at the game's start), and writes the ID in its place: the same here.
+    fn ids_for_folder_names(&self, list: Vec<String>) -> Vec<String> {
+        list.into_iter()
+            .map(|id| {
+                if self.find_mod(&id).is_some() {
+                    return id;
+                }
+                let by_folder = self.all_mods.iter().find(|m| {
+                    m.dir_path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy() == id.as_str())
+                });
+                by_folder.map_or(id, |m| m.package_id.to_lowercase())
+            })
+            .collect()
     }
 
     /// Another try at a ModsConfig.xml that could not be read.
@@ -2319,7 +2337,13 @@ impl App {
         // data folder now (as the game would), and the order goes into it.
         if self.mods_config_path.is_none() {
             if let Some(path) = crate::mods_config::config_path_to_create() {
-                match crate::mods_config::create_config(&path, self.steam_paths.game_version.as_deref()) {
+                let dlcs: Vec<String> = self
+                    .all_mods
+                    .iter()
+                    .filter(|m| self.is_official_mod(m))
+                    .map(|m| m.package_id.clone())
+                    .collect();
+                match crate::mods_config::create_config(&path, self.steam_paths.game_version.as_deref(), &dlcs) {
                     Ok(()) => self.mods_config_path = Some(path),
                     Err(e) => {
                         self.status_message = e;
@@ -2348,7 +2372,7 @@ impl App {
             self.validate_deps();
             return false;
         }
-        match save_active_mods(&config_p, &self.active_mods) {
+        match save_active_mods(&config_p, &self.active_mods, self.steam_paths.game_version.as_deref()) {
             Ok(_) => {
                 let saved = self.active_mods.clone();
                 self.remember_saved_order(&saved);
@@ -5778,6 +5802,48 @@ mod tests {
         app.active_mods.clear();
         assert!(!app.save_config());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
+    }
+
+    /// A folder name in ModsConfig.xml stands for the mod in that folder, as in the game.
+    #[test]
+    fn a_folder_name_in_the_config_is_its_mod() {
+        let (mut app, config) = app_in("folder_names");
+        std::fs::write(
+            &config,
+            config_text(&["ludeon.rimworld", "2009463077", "Gone", "a.mod"]),
+        )
+        .unwrap();
+        let installed = |id: &str, folder: &str| ModInfo {
+            package_id: id.into(),
+            name: id.into(),
+            dir_path: PathBuf::from("mods").join(folder),
+            ..Default::default()
+        };
+        // A mod whose folder has another mod's ID as its name keeps its own.
+        let mods = [
+            installed("brrainz.Harmony", "2009463077"),
+            installed("a.mod", "a.mod.folder"),
+            installed("b.mod", "a.mod"),
+        ];
+        app.apply_rescan(scanned(&mods));
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "brrainz.harmony", "Gone", "a.mod"]);
+        assert!(!app.has_unsaved_changes(), "the game writes it so itself");
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
+    }
+
+    /// The game was switched to another version: what is saved now is for that one.
+    #[test]
+    fn a_saved_list_is_for_the_installed_game() {
+        let (mut app, config) = app_in("game_version");
+        let text = config_text(&["ludeon.rimworld", "b.mod"])
+            .replace("<activeMods>", "<version>1.6.4871 rev591</version><activeMods>");
+        std::fs::write(&config, &text).unwrap();
+        app.apply_rescan(scanned(&[]));
+        app.steam_paths.game_version = Some("1.7.5031 rev1344".into());
+        assert!(app.save_config());
+        let saved = std::fs::read_to_string(&config).unwrap();
+        assert!(saved.contains("<version>1.7.5031 rev1344</version>"), "{saved}");
         let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
     }
 

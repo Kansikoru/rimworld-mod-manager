@@ -594,8 +594,7 @@ impl Downloads {
         if !self.done.contains(id) {
             return Err(self.reasons.get(id).cloned().unwrap_or_default());
         }
-        let about = content_dir(dir).join(id).join("About").join("About.xml");
-        if about.is_file() {
+        if crate::scanner::about_xml(&content_dir(dir).join(id)).is_some() {
             Ok(())
         } else {
             Err("About.xml not found".to_string())

@@ -10,6 +10,8 @@ pub enum DependencyProblem {
         required_id: String,
         /// The name and Workshop item the dependent mod's About.xml gives for it, if any.
         required_info: crate::models::DependencyInfo,
+        /// The game leaves this dependency out (About.xml doesn't name it in full).
+        game_ignores: bool,
     },
     /// The dependency is installed but not in the active list.
     Disabled {
@@ -32,6 +34,9 @@ pub enum DependencyProblem {
         other_name: String,
         other_id: String,
     },
+    /// Both copies of a mod are on, the one in the Mods folder and the Workshop one
+    /// (`<id>_steam`): the game turns the Workshop copy off when it starts.
+    BothCopies { name: String, steam_id: String },
 }
 
 impl DependencyProblem {
@@ -42,6 +47,7 @@ impl DependencyProblem {
             | DependencyProblem::Disabled { dependent_id, .. }
             | DependencyProblem::WrongOrder { dependent_id, .. }
             | DependencyProblem::Incompatible { dependent_id, .. } => dependent_id,
+            DependencyProblem::BothCopies { steam_id, .. } => steam_id,
         }
     }
 }
@@ -75,6 +81,17 @@ impl DependencyReport {
             .iter()
             .filter(|p| matches!(p, DependencyProblem::WrongOrder { .. }))
             .count()
+    }
+
+    /// Mods on twice (`BothCopies`): (the Workshop copy's ID, the name).
+    pub fn both_copies(&self) -> Vec<(String, String)> {
+        self.problems
+            .iter()
+            .filter_map(|p| match p {
+                DependencyProblem::BothCopies { name, steam_id } => Some((steam_id.clone(), name.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn incompatible_count(&self) -> usize {
@@ -154,6 +171,7 @@ impl DependencyReport {
                     dependent_id,
                     required_id,
                     required_info,
+                    game_ignores,
                 } => seen
                     .insert((dependent_id.to_lowercase(), required_id.to_lowercase()))
                     .then(|| MissingDependency {
@@ -161,6 +179,7 @@ impl DependencyReport {
                         dependent_name: dependent_name.clone(),
                         required_id: required_id.clone(),
                         required_info: required_info.clone(),
+                        game_ignores: *game_ignores,
                     }),
                 _ => None,
             })
@@ -175,6 +194,8 @@ pub struct MissingDependency {
     pub dependent_name: String,
     pub required_id: String,
     pub required_info: crate::models::DependencyInfo,
+    /// The game leaves it out: About.xml doesn't name it in full.
+    pub game_ignores: bool,
 }
 
 impl MissingDependency {
@@ -226,6 +247,25 @@ pub fn validate_dependencies(active_package_ids: &[String], all_mods: &[ModInfo]
         .collect();
 
     let mut seen_problems: HashSet<(String, String)> = HashSet::new();
+
+    // The game turns the second of two enabled copies off (`ModsConfig`: "more than one
+    // enabled instance"), and that is the Workshop one: it adds the Mods folder's first.
+    let active_lower: HashSet<String> = active_package_ids.iter().map(|id| id.trim().to_lowercase()).collect();
+    for id in active_package_ids {
+        let lower = id.trim().to_lowercase();
+        let Some(base) = lower.strip_suffix("_steam") else {
+            continue;
+        };
+        if active_lower.contains(base) && seen_problems.insert((lower.clone(), "both".into())) {
+            let name = installed_map
+                .get(base)
+                .map_or_else(|| base.to_string(), |m| m.name.clone());
+            report.problems.push(DependencyProblem::BothCopies {
+                name,
+                steam_id: id.clone(),
+            });
+        }
+    }
 
     for (current_idx, active_id) in active_package_ids.iter().enumerate() {
         let active_lower = canonical(active_id);
@@ -308,6 +348,7 @@ pub fn validate_dependencies(active_package_ids: &[String], all_mods: &[ModInfo]
                     dependent_id: mod_info.package_id.clone(),
                     required_id: dep_raw.clone(),
                     required_info: mod_info.dependency_info.get(&dep_lower).cloned().unwrap_or_default(),
+                    game_ignores: mod_info.unchecked_dependencies.contains(&dep_lower),
                 });
             }
         }
@@ -367,6 +408,37 @@ mod tests {
             has_other_content: true,
             ..Default::default()
         }
+    }
+
+    /// A dependency About.xml doesn't name in full is missing all the same, marked as one the
+    /// game doesn't check.
+    #[test]
+    fn a_missing_dependency_the_game_leaves_out_is_marked() {
+        let mut a = m("a.mod", &["Some.Lib", "other.lib"]);
+        a.unchecked_dependencies = vec!["some.lib".into()];
+        let report = validate_dependencies(&ids(&["a.mod"]), &[a]);
+        let marked: Vec<(String, bool)> = report
+            .missing_list()
+            .into_iter()
+            .map(|d| (d.required_id, d.game_ignores))
+            .collect();
+        assert_eq!(
+            marked,
+            [("Some.Lib".to_string(), true), ("other.lib".to_string(), false)]
+        );
+    }
+
+    #[test]
+    fn both_copies_on_are_found() {
+        let mods = [m("a.lib", &[])];
+        let report = validate_dependencies(&ids(&["a.lib", "A.Lib_steam", "a.lib_steam", "b.mod_steam"]), &mods);
+        assert_eq!(report.both_copies(), [("A.Lib_steam".to_string(), "a.lib".to_string())]);
+        assert!(validate_dependencies(&ids(&["a.lib_steam"]), &mods)
+            .both_copies()
+            .is_empty());
+        // Whatever the letter case of either.
+        let report = validate_dependencies(&ids(&["A.LIB", "a.lib_steam"]), &mods);
+        assert_eq!(report.both_copies().len(), 1);
     }
 
     #[test]

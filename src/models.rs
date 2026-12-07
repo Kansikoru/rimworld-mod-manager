@@ -85,6 +85,10 @@ pub struct ModInfo {
     /// a name the player can find, and downloaded even without the Workshop database.
     #[serde(default)]
     pub dependency_info: std::collections::HashMap<String, DependencyInfo>,
+    /// Dependencies (lowercase) About.xml doesn't name in full, so the game leaves them out:
+    /// the mod may need them all the same, but the game won't say so.
+    #[serde(default)]
+    pub unchecked_dependencies: Vec<String>,
     /// Raw `*ByVersion` blocks from About.xml (resolved into the lists above after scanning).
     #[serde(default)]
     pub by_version: VersionedLists,

@@ -33,7 +33,7 @@ pub fn look(dirs: &[PathBuf]) -> Snapshot {
     entries
         .filter_map(|entry| {
             let dir = entry.path();
-            let about = std::fs::metadata(dir.join("About").join("About.xml")).ok()?;
+            let about = std::fs::metadata(crate::scanner::about_xml(&dir)?).ok()?;
             Some((dir, (about.len(), about.modified().ok())))
         })
         .collect()

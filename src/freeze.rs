@@ -138,12 +138,12 @@ fn original_dir(frozen: &Frozen, workshop_dir: Option<&Path>) -> Option<PathBuf>
         .as_deref()
         .filter(|id| crate::modlists::is_workshop_id(id))?;
     let dir = workshop_dir?.join(id);
-    dir.join("About").join("About.xml").is_file().then_some(dir)
+    crate::scanner::about_xml(&dir).map(|_| dir)
 }
 
 /// The packageId in a mod's About.xml, lowercase.
 fn package_id(dir: &Path) -> Option<String> {
-    let xml = std::fs::read(dir.join("About").join("About.xml")).ok()?;
+    let xml = std::fs::read(crate::scanner::about_xml(dir)?).ok()?;
     let meta = crate::scanner::parse_about_xml(&String::from_utf8_lossy(&xml))?;
     Some(meta.package_id.trim().to_lowercase()).filter(|id| !id.is_empty())
 }

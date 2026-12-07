@@ -1496,103 +1496,239 @@ fn detect_vram_registry() -> Option<u64> {
     (max_vram > 0).then_some(max_vram)
 }
 
-/// (major, minor) of a folder or section name like "1.6" / "v1.6".
-fn version_of(name: &str) -> Option<(u32, u32)> {
-    let name = name.trim().trim_start_matches(['v', 'V']);
-    let (major, minor) = name.split_once('.')?;
-    Some((major.parse().ok()?, minor.parse().ok()?))
+/// A version as the game compares them (`System.Version`): a missing part counts as less than
+/// any number, so 1.7 < 1.7.0 < 1.7.5031.
+type GameVersion = [i64; 4];
+
+/// `VersionControl.TryParseVersionString`: the first two numbers ("1.6", "1.6.4633" -> 1.6).
+fn two_numbers(text: &str) -> Option<GameVersion> {
+    let mut parts = text.split('.');
+    let major = parts.next()?.trim().parse::<u32>().ok()?;
+    let minor = parts.next()?.trim().parse::<u32>().ok()?;
+    Some([i64::from(major), i64::from(minor), -1, -1])
 }
 
-/// Folders of `<loadFolders>` for `version` (exact, else `default`, else the newest older one).
-fn load_folders_from_xml(xml: &str, version: Option<(u32, u32)>) -> Option<Vec<String>> {
-    static RE_OPEN: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"<([vV]\d+\.\d+|default)\s*>").unwrap());
-    static RE_LI: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"(?s)<li\b[^>]*>(.*?)</li>").unwrap());
-    let (re_open, re_li) = (&*RE_OPEN, &*RE_LI);
-    let mut sections: Vec<(String, &str)> = Vec::new();
-    for c in re_open.captures_iter(xml) {
-        let (Some(whole), Some(name)) = (c.get(0), c.get(1)) else {
-            continue;
-        };
-        let body = &xml[whole.end()..];
-        if let Some(len) = body.find(&format!("</{}>", name.as_str())) {
-            sections.push((name.as_str().to_string(), &body[..len]));
-        }
+/// `VersionControl.VersionFromString`: up to three numbers, the missing ones 0.
+fn up_to_three_numbers(text: &str) -> Option<GameVersion> {
+    let parts: Vec<&str> = text.split('.').collect();
+    if text.is_empty() || parts.len() > 3 {
+        return None;
     }
-    let pick = |name: &dyn Fn(&str) -> bool| sections.iter().find(|(n, _)| name(n)).map(|(_, body)| *body);
-    let body = version
-        .and_then(|v| pick(&|n| version_of(n) == Some(v)))
-        .or_else(|| pick(&|n| n.eq_ignore_ascii_case("default")))
-        .or_else(|| {
-            sections
-                .iter()
-                .filter_map(|(n, body)| Some((version_of(n)?, *body)))
-                .filter(|(v, _)| version.is_none_or(|want| *v <= want))
-                .max_by_key(|(v, _)| *v)
-                .map(|(_, body)| body)
-        })?;
-    Some(
-        re_li
-            .captures_iter(body)
-            .filter_map(|c| c.get(1))
-            .map(|m| m.as_str().trim().to_string())
-            .collect(),
-    )
+    let mut v = [0, 0, 0, -1];
+    for (i, part) in parts.iter().enumerate() {
+        v[i] = i64::from(part.trim().parse::<u32>().ok()?);
+    }
+    Some(v)
 }
 
-/// The folders the game loads from a mod (V2): those of `loadFolders.xml` for this version,
-/// else the mod root, `Common` and the best version folder (the game's own, or the newest
-/// older one).
-pub fn mod_load_folders(mod_dir: &Path, game_version: Option<&str>) -> Vec<PathBuf> {
-    let version = game_version
-        .and_then(crate::game_install::major_minor)
-        .and_then(|v| version_of(&v));
-    let xml = ["loadFolders.xml", "LoadFolders.xml"]
-        .iter()
-        .find_map(|n| std::fs::read_to_string(mod_dir.join(n)).ok());
-    if let Some(folders) = xml.and_then(|x| load_folders_from_xml(&x, version)) {
-        if !folders.is_empty() {
-            let mut out: Vec<PathBuf> = Vec::new();
-            for f in folders {
-                let rel = f.trim_matches(['/', '\\']);
-                let dir = if rel.is_empty() {
-                    mod_dir.to_path_buf()
-                } else {
-                    mod_dir.join(rel)
-                };
-                if !out.contains(&dir) {
-                    out.push(dir);
+/// One `<li>` of `loadFolders.xml`, with its conditions on other mods.
+#[derive(Debug, Clone, PartialEq)]
+struct LoadFolder {
+    /// As written ("" for the mod's own folder).
+    folder: String,
+    any_of: Option<Vec<String>>,
+    all_of: Option<Vec<String>>,
+    none_of: Option<Vec<String>>,
+}
+
+impl LoadFolder {
+    /// `LoadFolder.ShouldLoad`. `active`: the IDs of the mods on, in lower case and without
+    /// `_steam`; without it every folder is taken.
+    fn should_load(&self, active: Option<&HashSet<String>>) -> bool {
+        let Some(active) = active else {
+            return true;
+        };
+        let on = |id: &String| active.contains(&id.trim().to_lowercase());
+        let any = self
+            .any_of
+            .as_ref()
+            .is_none_or(|ids| ids.is_empty() || ids.iter().any(on));
+        let all = self
+            .all_of
+            .as_ref()
+            .is_none_or(|ids| ids.is_empty() || ids.iter().all(on));
+        let none = self
+            .none_of
+            .as_ref()
+            .is_none_or(|ids| ids.is_empty() || !ids.iter().any(on));
+        any && all && none
+    }
+}
+
+/// `ModLoadFolders.LoadDataFromXmlCustom`: the version names (lower case, without a leading
+/// "v") in the file's order, each with its folders. `None`: not a file the game can read.
+fn parse_load_folders(xml: &str) -> Option<Vec<(String, Vec<LoadFolder>)>> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml.trim_start_matches('\u{feff}'));
+    let mut sections: Vec<(String, Vec<LoadFolder>)> = Vec::new();
+    let mut depth = 0usize;
+    let mut current: Option<usize> = None;
+    let mut folder: Option<(LoadFolder, usize)> = None;
+    /// A version's element (depth 2) becomes `current`; a folder's (depth 3) is returned.
+    fn start(
+        e: &quick_xml::events::BytesStart,
+        depth: usize,
+        sections: &mut Vec<(String, Vec<LoadFolder>)>,
+        current: &mut Option<usize>,
+    ) -> Option<LoadFolder> {
+        let ids = |name: &str| -> Option<Vec<String>> {
+            let value = e.try_get_attribute(name).ok()??.unescape_value().ok()?;
+            Some(value.split(',').map(|s| s.trim().to_string()).collect())
+        };
+        if depth == 2 {
+            let name = String::from_utf8_lossy(e.name().as_ref()).to_lowercase();
+            let key = name.strip_prefix('v').unwrap_or(&name).to_string();
+            *current = Some(match sections.iter().position(|(k, _)| *k == key) {
+                Some(i) => i,
+                None => {
+                    sections.push((key, Vec::new()));
+                    sections.len() - 1
+                }
+            });
+        }
+        (depth == 3).then(|| LoadFolder {
+            folder: String::new(),
+            any_of: ids("IfModActive"),
+            all_of: ids("IfModActiveAll"),
+            none_of: ids("IfModNotActive"),
+        })
+    }
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) => {
+                depth += 1;
+                if let Some(f) = start(&e, depth, &mut sections, &mut current) {
+                    folder = Some((f, depth));
                 }
             }
-            return out;
+            Event::Empty(e) => {
+                if let Some(f) = start(&e, depth + 1, &mut sections, &mut current) {
+                    if let Some(i) = current {
+                        sections[i].1.push(f);
+                    }
+                }
+            }
+            Event::Text(text) => {
+                if let Some((f, _)) = folder.as_mut() {
+                    f.folder.push_str(&text.unescape().ok()?);
+                }
+            }
+            Event::CData(text) => {
+                if let Some((f, _)) = folder.as_mut() {
+                    f.folder.push_str(&String::from_utf8_lossy(&text));
+                }
+            }
+            Event::End(_) => {
+                if folder.as_ref().is_some_and(|(_, d)| *d == depth) {
+                    let (mut f, _) = folder.take()?;
+                    // The mod's own folder; else its path with this system's separators.
+                    if f.folder == "/" || f.folder == "\\" {
+                        f.folder.clear();
+                    }
+                    if let Some(i) = current {
+                        sections[i].1.push(f);
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Eof => break,
+            _ => {}
         }
     }
-    let mut out = vec![mod_dir.to_path_buf()];
+    Some(sections)
+}
+
+/// The folders the game loads from a mod, most important first (`ModContentPack.InitLoadFolders`):
+/// those `loadFolders.xml` names for this game (the exact version, else the newest one not after
+/// it, else `default`), else the folder of the game's version (or the best other one), `Common`
+/// and the mod's own folder. `active`: see `LoadFolder::should_load`.
+pub fn mod_load_folders(mod_dir: &Path, game_version: Option<&str>, active: Option<&HashSet<String>>) -> Vec<PathBuf> {
+    // "1.7.5031 rev1344" -> "1.7.5031" (`CurrentVersionString`) and 1.7.5031.
+    let full = game_version.and_then(|v| v.split_whitespace().next()).unwrap_or("");
+    let current = up_to_three_numbers(full).map(|[a, b, c, _]| [a, b, c, 0]);
+    let join = |folder: &str| {
+        if folder.is_empty() {
+            mod_dir.to_path_buf()
+        } else {
+            mod_dir.join(folder)
+        }
+    };
+    let xml = std::fs::read_dir(mod_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case("loadfolders.xml"))
+        .and_then(|e| std::fs::read_to_string(e.path()).ok());
+    let sections = xml.and_then(|x| parse_load_folders(&x)).unwrap_or_default();
+    if !sections.is_empty() {
+        let get = |key: &str| sections.iter().find(|(k, _)| k == key).map(|(_, f)| f);
+        let exact = get(full).filter(|folders| !folders.is_empty());
+        let not_after = || {
+            sections
+                .iter()
+                .filter(|(k, _)| k != "default" && k.contains('.'))
+                .filter(|(k, _)| match (up_to_three_numbers(k), current) {
+                    (Some(v), Some(cur)) => v <= cur,
+                    (Some(_), None) => true,
+                    _ => false,
+                })
+                .max_by(|(a, _), (b, _)| a.cmp(b))
+                .map(|(_, f)| f)
+        };
+        if let Some(folders) = exact.or_else(not_after).or_else(|| get("default")) {
+            // Added from the last to the first: the last one wins.
+            return folders
+                .iter()
+                .rev()
+                .filter(|f| f.should_load(active))
+                .map(|f| join(&f.folder))
+                .collect();
+        }
+    }
+    let mut out = Vec::new();
+    let own = full.split('.').take(2).collect::<Vec<_>>().join(".");
+    if !own.is_empty() && mod_dir.join(&own).is_dir() {
+        out.push(mod_dir.join(&own));
+    } else {
+        // The newest not after the game, else the oldest after it.
+        let mut versions: Vec<(GameVersion, PathBuf)> = std::fs::read_dir(mod_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| Some((two_numbers(&e.file_name().to_string_lossy())?, e.path())))
+            .collect();
+        versions.sort();
+        let current = current.unwrap_or([i64::MAX; 4]);
+        let mut best: Option<(GameVersion, PathBuf)> = None;
+        for (v, dir) in versions {
+            let chosen = best.as_ref().map_or([0, 0, -1, -1], |(b, _)| *b);
+            if (v > chosen || chosen > current) && (v <= current || chosen[0] == 0) {
+                best = Some((v, dir));
+            }
+        }
+        if let Some((_, dir)) = best.filter(|(v, _)| v[0] > 0) {
+            out.push(dir);
+        }
+    }
     let common = mod_dir.join("Common");
     if common.is_dir() {
         out.push(common);
     }
-    let best_version_dir = std::fs::read_dir(mod_dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .filter_map(|e| Some((version_of(&e.file_name().to_string_lossy())?, e.path())))
-        .filter(|(v, _)| version.is_none_or(|want| *v <= want))
-        .max_by_key(|(v, _)| *v);
-    if let Some((_, dir)) = best_version_dir {
-        out.push(dir);
-    }
+    out.push(mod_dir.to_path_buf());
     out
 }
 
 /// Texture files the game loads from one mod: everything under `<load folder>/Textures`
 /// (apparel, bodies and UI too: they fill video memory like any other).
-fn mod_texture_files(mod_dir: &Path, game_version: Option<&str>) -> Vec<(PathBuf, std::fs::Metadata)> {
+fn mod_texture_files(
+    mod_dir: &Path,
+    game_version: Option<&str>,
+    active: Option<&HashSet<String>>,
+) -> Vec<(PathBuf, std::fs::Metadata)> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for folder in mod_load_folders(mod_dir, game_version) {
+    for folder in mod_load_folders(mod_dir, game_version, active) {
         let Ok(entries) = std::fs::read_dir(&folder) else {
             continue;
         };
@@ -1718,7 +1854,7 @@ fn estimate_texture_bytes(
 /// second time with fewer mipmaps: slower to load and blurrier from afar ("…is being reloaded
 /// with reduced mipmap count…" in a verbose log).
 pub fn non_power_of_two_textures(mod_dir: &Path, game_version: Option<&str>) -> (u32, u32) {
-    count_non_power_of_two(&mod_texture_files(mod_dir, game_version))
+    count_non_power_of_two(&mod_texture_files(mod_dir, game_version, None))
 }
 
 fn count_non_power_of_two(files: &[(PathBuf, std::fs::Metadata)]) -> (u32, u32) {
@@ -1751,7 +1887,7 @@ pub fn estimate_mod_vram(
     game_version: Option<&str>,
     game_compresses: bool,
 ) -> u64 {
-    estimate_texture_bytes(&mod_texture_files(mod_dir, game_version), engine, game_compresses)
+    estimate_texture_bytes(&mod_texture_files(mod_dir, game_version, None), engine, game_compresses)
 }
 
 /// Evaluates active mod texture memory against dedicated video memory (V2).
@@ -1760,6 +1896,7 @@ pub fn estimate_mod_vram(
 /// (fingerprint, bytes)); returns the new cache entries too.
 pub fn check_vram_usage(
     active_mods: &[(String, PathBuf)],
+    active_ids: &HashSet<String>,
     engine: crate::game_install::GameEngine,
     game_version: Option<&str>,
     game_compresses: bool,
@@ -1772,7 +1909,7 @@ pub fn check_vram_usage(
     let per_mod: Vec<(u64, Option<CacheEntry>, u64)> = active_mods
         .par_iter()
         .map(|(_, dir)| {
-            let files = mod_texture_files(dir, game_version);
+            let files = mod_texture_files(dir, game_version, Some(active_ids));
             let newest = files
                 .iter()
                 .filter_map(|(_, meta)| meta.modified().ok())
@@ -1830,7 +1967,7 @@ pub fn non_power_of_two_by_mod(
     let per_mod: Vec<(String, (u32, u32), Option<TextureSidesEntry>)> = mods
         .par_iter()
         .map(|(id, dir)| {
-            let files = mod_texture_files(dir, game_version);
+            let files = mod_texture_files(dir, game_version, None);
             let fp = texture_fingerprint(&files, engine, true);
             match cache.get(dir) {
                 Some(&(cached_fp, odd, all)) if cached_fp == fp => (id.clone(), (odd, all), None),
@@ -1879,6 +2016,7 @@ pub fn write_texture_sides_cache(path: &Path, cache: &HashMap<PathBuf, (u64, u32
 /// Asynchronous VRAM check for active mods (V2).
 pub fn check_vram_async(
     active_mods: Vec<(String, PathBuf)>,
+    active_ids: HashSet<String>,
     engine: crate::game_install::GameEngine,
     game_version: Option<String>,
     game_compresses: bool,
@@ -1886,7 +2024,14 @@ pub fn check_vram_async(
     tx: mpsc::Sender<VramCheckResult>,
 ) {
     std::thread::spawn(move || {
-        let res = check_vram_usage(&active_mods, engine, game_version.as_deref(), game_compresses, &cache);
+        let res = check_vram_usage(
+            &active_mods,
+            &active_ids,
+            engine,
+            game_version.as_deref(),
+            game_compresses,
+            &cache,
+        );
         let _ = tx.send(res);
     });
 }
@@ -2207,6 +2352,80 @@ mod tests {
         let back = fix_orientation_with_manifest(&manifest, false, 2, &tx, &stop);
         assert_eq!(back.fixed, 1);
         assert_eq!(detect_orientation(&dds, &png).unwrap(), Orientation::AsSource);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the game loads, as decompiled from 1.7.5031 (`ModContentPack.InitLoadFolders`,
+    /// `ModLoadFolders`, `LoadFolder.ShouldLoad`).
+    #[test]
+    fn the_folders_the_game_loads() {
+        let dir = temp_dir("load_folders");
+        let m = dir.join("Mod");
+        for sub in ["1.5", "1.6", "1.8", "Common", "a", "b", "c"] {
+            std::fs::create_dir_all(m.join(sub)).unwrap();
+        }
+        let names = |game: Option<&str>, active: Option<&[&str]>| -> Vec<String> {
+            let active: Option<HashSet<String>> = active.map(|a| a.iter().map(|s| s.to_string()).collect());
+            mod_load_folders(&m, game, active.as_ref())
+                .into_iter()
+                .map(|p| {
+                    let rel = p.strip_prefix(&m).unwrap().to_string_lossy().replace('\\', "/");
+                    if rel.is_empty() {
+                        "/".to_string()
+                    } else {
+                        rel
+                    }
+                })
+                .collect()
+        };
+        const G: Option<&str> = Some("1.7.5031 rev1344");
+        // No loadFolders.xml: the newest version folder not after the game, Common, the mod.
+        assert_eq!(names(G, None), ["1.6", "Common", "/"]);
+        assert_eq!(names(Some("1.5.4409"), None), ["1.5", "Common", "/"]);
+        // Only newer ones: the oldest of them.
+        assert_eq!(names(Some("1.4.1"), None), ["1.5", "Common", "/"]);
+
+        let write = |xml: &str| std::fs::write(m.join("LOADFOLDERS.xml"), xml).unwrap();
+        // The newest section not after the game wins over `default`; the last folder first.
+        write("<loadFolders><default><li>c</li></default><v1.5><li>a</li></v1.5><v1.6><li>/</li><li>b</li></v1.6><v1.8><li>c</li></v1.8></loadFolders>");
+        assert_eq!(names(G, None), ["b", "/"]);
+        // `default` only without any.
+        write("<loadFolders><default><li>c</li></default><v1.8><li>a</li></v1.8></loadFolders>");
+        assert_eq!(names(G, None), ["c"]);
+        // A section of the full version ("1.7.5031") goes first, when it has folders.
+        write("<loadFolders><v1.7.5031><li>a</li></v1.7.5031><v1.7><li>b</li></v1.7></loadFolders>");
+        assert_eq!(names(G, None), ["a"]);
+        // ...and when it has none, it is still the newest section not after the game (as text,
+        // "1.7.5031" > "1.7"): the mod loads nothing.
+        write("<loadFolders><v1.7.5031/><v1.7><li>b</li></v1.7></loadFolders>");
+        assert!(names(G, None).is_empty());
+        // An empty section of the full version is no first choice: "1.7.6" comes after it as text.
+        write("<loadFolders><v1.7.5031/><v1.7.6><li>b</li></v1.7.6></loadFolders>");
+        assert_eq!(names(G, None), ["b"]);
+        // An empty section is one: the mod then loads nothing.
+        write("<loadFolders><v1.6/><v1.5><li>a</li></v1.5></loadFolders>");
+        assert!(names(G, None).is_empty());
+        // Sections are compared as text, as the game sorts them: 1.5 comes after 1.06.
+        write("<loadFolders><v1.06><li>a</li></v1.06><v1.5><li>b</li></v1.5></loadFolders>");
+        assert_eq!(names(G, None), ["b"]);
+
+        // Conditions on other mods (IDs without `_steam`, in lower case).
+        write(
+            r#"<loadFolders><v1.7>
+              <li>/</li>
+              <li IfModActive="X.Y, z.w">a</li>
+              <li IfModActiveAll="x.y,z.w">b</li>
+              <li IfModNotActive="x.y">c</li>
+            </v1.7></loadFolders>"#,
+        );
+        assert_eq!(names(G, Some(&[])), ["c", "/"]);
+        assert_eq!(names(G, Some(&["x.y"])), ["a", "/"]);
+        assert_eq!(names(G, Some(&["x.y", "z.w"])), ["b", "a", "/"]);
+        // Unknown which mods are on: all of them.
+        assert_eq!(names(G, None), ["c", "b", "a", "/"]);
+        // None of a section's folders loads: nothing is.
+        write(r#"<loadFolders><v1.7><li IfModActive="x.y">a</li></v1.7></loadFolders>"#);
+        assert!(names(G, Some(&[])).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3123,7 +3342,7 @@ mod tests {
         let mut cache = HashMap::new();
 
         // 1st pass: cache miss, calculates usage
-        let (report1, new_cache) = check_vram_usage(&mods, GameEngine::Unity, None, false, &cache);
+        let (report1, new_cache) = check_vram_usage(&mods, &HashSet::new(), GameEngine::Unity, None, false, &cache);
         assert!(report1.estimated_used_bytes > 0);
         assert_eq!(new_cache.len(), 1);
 
@@ -3132,7 +3351,7 @@ mod tests {
         }
 
         // 2nd pass: cache hit, gives exact same used bytes
-        let (report2, new_cache2) = check_vram_usage(&mods, GameEngine::Unity, None, false, &cache);
+        let (report2, new_cache2) = check_vram_usage(&mods, &HashSet::new(), GameEngine::Unity, None, false, &cache);
         assert_eq!(report1.estimated_used_bytes, report2.estimated_used_bytes);
         assert_eq!(new_cache2.len(), 0, "no new items should be cached on cache hit");
 
@@ -3140,7 +3359,7 @@ mod tests {
         let deep = tex_dir.join("Things").join("Item");
         std::fs::create_dir_all(&deep).unwrap();
         write_png(&deep.join("new.png"), 128, 128, 255);
-        let (report3, new_cache3) = check_vram_usage(&mods, GameEngine::Unity, None, false, &cache);
+        let (report3, new_cache3) = check_vram_usage(&mods, &HashSet::new(), GameEngine::Unity, None, false, &cache);
         assert_eq!(new_cache3.len(), 1);
         assert!(report3.estimated_used_bytes > report2.estimated_used_bytes);
         for (p, mtime, bytes) in new_cache3 {
@@ -3148,7 +3367,7 @@ mod tests {
         }
 
         // The game's texture compression turned on: the same files are estimated anew.
-        let (report4, new_cache4) = check_vram_usage(&mods, GameEngine::Unity, None, true, &cache);
+        let (report4, new_cache4) = check_vram_usage(&mods, &HashSet::new(), GameEngine::Unity, None, true, &cache);
         assert_eq!(new_cache4.len(), 1);
         assert!(report4.estimated_used_bytes < report3.estimated_used_bytes);
 

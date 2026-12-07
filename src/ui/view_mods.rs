@@ -730,6 +730,7 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
         let disabled = app.dependency_report.disabled_count();
         let order = app.dependency_report.order_count();
         let incompatible = app.dependency_report.incompatible_count();
+        let both_copies = app.dependency_report.both_copies().len();
 
         card_container(ui, |ui| {
             ui.horizontal(|ui| {
@@ -750,6 +751,14 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
                             ", {} {}",
                             incompatible,
                             t.get(TranslationKey::DepIncompatible)
+                        ));
+                    }
+                    if both_copies > 0 {
+                        summary.push_str(&crate::i18n::tr!(
+                            ", {} включены дважды",
+                            ", {} on twice",
+                            "，{} 个重复启用",
+                            both_copies
                         ));
                     }
                     ui.label(egui::RichText::new(summary).color(THEME.accent_amber).strong());
@@ -809,6 +818,33 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
                     }
                 });
             }
+            // Both copies of a mod on: the game itself turns the Workshop one off when it starts.
+            for (steam_id, name) in app.dependency_report.both_copies().into_iter().take(5) {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    ui.label(
+                        egui::RichText::new(crate::i18n::tr!(
+                            "Включены обе копии «{}», из папки Mods и из Workshop: игра при запуске выключит копию из Workshop",
+                            "Both copies of \"{}\" are on, from the Mods folder and from the Workshop: the game turns the Workshop one off when it starts",
+                            "「{}」的两个副本都已启用（Mods 文件夹和创意工坊）：游戏启动时会关闭创意工坊副本",
+                            name
+                        ))
+                        .color(THEME.text_secondary)
+                        .size(12.0),
+                    )
+                    .on_hover_text(steam_id.as_str());
+                    if small_button(
+                        ui,
+                        crate::i18n::tr!("Выключить копию из Workshop", "Turn the Workshop copy off", "关闭创意工坊副本"),
+                        ButtonStyle::Primary,
+                    )
+                    .clicked()
+                    {
+                        turn_off = Some(steam_id.clone());
+                    }
+                });
+            }
             // Dependencies that aren't installed: auto-fix can't enable them. The player
             // installs the mod (the Workshop database finds some, button above) or turns off
             // the mod that needs it — often a translation of a mod that isn't in the list.
@@ -836,6 +872,23 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
                         .size(12.0),
                     )
                     .on_hover_text(format!("packageId: {}", dep.required_id));
+                    // About.xml names it, but not in full: the game itself says nothing about it.
+                    if dep.game_ignores {
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr!(
+                                "(игра это не проверяет)",
+                                "(the game doesn't check this)",
+                                "（游戏不检查此项）"
+                            ))
+                            .color(THEME.text_muted)
+                            .size(12.0),
+                        )
+                        .on_hover_text(crate::i18n::tr!(
+                            "В About.xml мода эта зависимость записана не полностью: нет названия, ссылки на Workshop или ссылки для скачивания. Такую зависимость игра пропускает и в своём списке модов не показывает. Мод она всё равно может требовать на деле.",
+                            "The mod's About.xml doesn't name this dependency in full: it has no name, Workshop link or download link. The game skips such a dependency and doesn't show it in its mod list. The mod may need it all the same.",
+                            "该模组的 About.xml 没有完整写出这个依赖：缺少名称、创意工坊链接或下载链接。游戏会跳过这样的依赖，也不会在模组列表中显示。但模组实际上可能仍然需要它。"
+                        ));
+                    }
                     // On the Workshop: its page when the ID is known, else a search by the name.
                     if small_button(
                         ui,
@@ -889,7 +942,14 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
                         .color(THEME.text_secondary)
                         .size(12.0),
                     )
-                    .on_hover_text(format!("{dep_id} → {req_id}"));
+                    .on_hover_text(format!(
+                        "{dep_id} → {req_id}\n\n{}",
+                        crate::i18n::tr!(
+                            "Сама игра порядок зависимостей не проверяет, только loadAfter и loadBefore. Но мод, загруженный раньше того, что ему нужно, часто работает с ошибками.",
+                            "The game itself doesn't check the order of dependencies, only loadAfter and loadBefore. But a mod loaded before what it needs often runs into errors.",
+                            "游戏本身不检查前置的顺序，只检查 loadAfter 和 loadBefore。但先于其前置加载的模组常常会出错。"
+                        )
+                    ));
                     if small_button(
                         ui,
                         crate::i18n::tr!("Поставить после", "Move after it", "移到其后"),
@@ -2490,8 +2550,18 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                         DependencyProblem::Missing {
                                             required_id,
                                             required_info,
+                                            game_ignores,
                                             ..
                                         } => {
+                                            let game_note = if *game_ignores {
+                                                crate::i18n::tr!(
+                                                    "\nИгра эту зависимость не проверяет: в About.xml она записана не полностью",
+                                                    "\nThe game doesn't check this dependency: About.xml doesn't name it in full",
+                                                    "\n游戏不检查此前置：About.xml 没有完整写出它"
+                                                )
+                                            } else {
+                                                ""
+                                            };
                                             let dep_name = if required_info.name.is_empty() {
                                                 workshop_index
                                                     .as_ref()
@@ -2505,7 +2575,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                                 app.i18n.get(TranslationKey::ModsDepNotFound),
                                                 THEME.accent_rose,
                                             ) {
-                                                resp.on_hover_text(format!("{dep_name} ({required_id})"));
+                                                resp.on_hover_text(format!("{dep_name} ({required_id}){game_note}"));
                                             }
                                             if let Some(ws_id) = workshop_index
                                                 .as_ref()
@@ -2543,6 +2613,20 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                                 THEME.accent_rose,
                                             ) {
                                                 resp.on_hover_text(other_name.as_str());
+                                            }
+                                        }
+                                        // The Workshop copy of a mod whose Mods folder copy is on too.
+                                        DependencyProblem::BothCopies { .. } => {
+                                            if let Some(resp) = tag_if_fits(
+                                                ui,
+                                                crate::i18n::tr!("вторая копия", "second copy", "第二个副本"),
+                                                THEME.accent_amber,
+                                            ) {
+                                                resp.on_hover_text(crate::i18n::tr!(
+                                                    "Копия из папки Mods тоже включена: эту, из Workshop, игра при запуске выключит",
+                                                    "The copy in the Mods folder is on too: the game turns this Workshop one off when it starts",
+                                                    "Mods 文件夹中的副本也已启用：游戏启动时会关闭这个创意工坊副本"
+                                                ));
                                             }
                                         }
                                     }

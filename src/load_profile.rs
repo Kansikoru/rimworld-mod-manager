@@ -312,7 +312,7 @@ pub fn mod_assemblies(mods: &[crate::models::ModInfo], game_version: Option<&str
     mods.iter()
         .filter_map(|m| {
             let mut dlls: Vec<String> = Vec::new();
-            for folder in crate::optimizer::mod_load_folders(&m.dir_path, game_version) {
+            for folder in crate::optimizer::mod_load_folders(&m.dir_path, game_version, None) {
                 let Ok(entries) = std::fs::read_dir(&folder) else {
                     continue;
                 };
