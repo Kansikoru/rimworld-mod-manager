@@ -320,6 +320,65 @@ impl App {
             return;
         };
         self.active_mods.insert(target + 1, moved);
+        let pair = (id.to_lowercase(), after.to_lowercase());
+        if !self.order_moves.contains(&pair) {
+            self.order_moves.push(pair);
+        }
+        self.validate_deps();
+    }
+
+    /// The wrong order of `id` above `required` comes back after "Move after it" already
+    /// moved one of the two after the other: the moves go round in a circle.
+    pub fn order_goes_round(&self, id: &str, required: &str) -> bool {
+        let (id, required) = (id.to_lowercase(), required.to_lowercase());
+        self.order_moves
+            .iter()
+            .any(|(moved, after)| (*moved == id && *after == required) || (*moved == required && *after == id))
+    }
+
+    /// "Don't show again": the order of these two mods is never reported again (until the
+    /// player takes it back in Settings).
+    pub fn ignore_order_for_good(&mut self, a_id: &str, a_name: &str, b_id: &str, b_name: &str) {
+        let mut pairs = self.ignored_order.clone();
+        crate::dependency_ignore::add(
+            &mut pairs,
+            crate::dependency_ignore::IgnoredPair::new(a_id, a_name, b_id, b_name),
+        );
+        if let Err(e) = crate::dependency_ignore::save(&crate::dependency_ignore::path(), &pairs) {
+            self.status_message = tr!(
+                "Не удалось запомнить: {}",
+                "Could not remember it: {}",
+                "无法保存：{}",
+                e
+            );
+            return;
+        }
+        self.ignored_order = pairs;
+        self.validate_deps();
+        self.status_message = tr!(
+            "Порядок «{}» и «{}» больше не проверяется. Вернуть можно в Настройках, «Порядок загрузки»",
+            "The order of \"{}\" and \"{}\" is no longer checked. Take it back in Settings, \"Load order\"",
+            "不再检查「{}」和「{}」的顺序。可在设置的“加载顺序”中恢复",
+            a_name,
+            b_name
+        );
+    }
+
+    /// Settings: the order of the pair at `index` is checked again; `None`, of every pair.
+    pub fn unignore_order(&mut self, index: Option<usize>) {
+        let mut pairs = self.ignored_order.clone();
+        match index {
+            Some(i) if i < pairs.len() => {
+                pairs.remove(i);
+            }
+            Some(_) => return,
+            None => pairs.clear(),
+        }
+        if let Err(e) = crate::dependency_ignore::save(&crate::dependency_ignore::path(), &pairs) {
+            self.status_message = tr!("Не удалось сохранить: {}", "Could not save: {}", "无法保存：{}", e);
+            return;
+        }
+        self.ignored_order = pairs;
         self.validate_deps();
     }
 
@@ -339,6 +398,10 @@ impl App {
 
     pub fn validate_deps(&mut self) {
         self.dependency_report = validate_dependencies(&self.active_mods, &self.all_mods);
+        let hidden = &self.ignored_order;
+        self.dependency_report
+            .problems
+            .retain(|p| !crate::dependency_ignore::hides(hidden, p));
         self.trigger_vram_check();
         self.refresh_last_good_diff();
     }
@@ -580,6 +643,67 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #5 as the player meets it: the warning that "Move after it" only turns around is
+    /// seen for what it is, and "Don't show again" is remembered.
+    #[test]
+    fn moves_that_go_round_and_a_pair_hidden_for_good() {
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        let m = |id: &str, deps: &[&str]| ModInfo {
+            package_id: id.into(),
+            name: id.into(),
+            name_lower: id.into(),
+            dependencies: deps.iter().map(|d| d.to_string()).collect(),
+            ..Default::default()
+        };
+        // Two mods that need each other: the check finds the loop by itself.
+        app.all_mods = vec![m("round.a", &["round.b"]), m("round.b", &["round.a"])];
+        app.active_mods = vec!["round.a".into(), "round.b".into()];
+        app.validate_deps();
+        assert_eq!(app.dependency_report.loop_list().len(), 1, "a loop is found by itself");
+        assert_eq!(app.dependency_report.order_count(), 0);
+
+        // A loop the check can't see (one that runs through a mod it doesn't know of, say):
+        // the clicks themselves show that they go round.
+        app.all_mods = vec![m("round.a", &["round.b"]), m("round.b", &[])];
+        app.active_mods = vec!["round.a".into(), "round.b".into()];
+        app.validate_deps();
+        assert!(!app.order_goes_round("round.a", "round.b"), "nothing moved yet");
+        app.move_mod_after("round.a", "round.b");
+        assert_eq!(app.active_mods, ["round.b", "round.a"]);
+        // The other mod now needs the moved one: the warning turned around.
+        app.all_mods = vec![
+            m("round.a", &["round.b"]),
+            m("round.b", &["round.c"]),
+            m("round.c", &[]),
+        ];
+        app.active_mods = vec!["round.b".into(), "round.a".into()];
+        assert!(
+            app.order_goes_round("Round.B", "round.a"),
+            "either way round, any letter case"
+        );
+        assert!(!app.order_goes_round("round.b", "round.c"));
+
+        let before = app.ignored_order.len();
+        app.all_mods = vec![m("round.a", &["round.b"]), m("round.b", &["round.a"])];
+        app.active_mods = vec!["round.a".into(), "round.b".into()];
+        app.ignore_order_for_good("round.a", "A", "round.b_steam", "B");
+        assert!(app.dependency_report.is_empty(), "hidden at once");
+        app.active_mods = vec!["round.b".into(), "round.a".into()];
+        app.validate_deps();
+        assert!(app.dependency_report.is_empty(), "in either order");
+        let stored = crate::dependency_ignore::load(&crate::dependency_ignore::path());
+        assert!(stored.iter().any(|p| p.is("round.b", "round.a")), "remembered");
+        assert_eq!(App::build(None).ignored_order.len(), before + 1, "after a restart too");
+
+        let index = app.ignored_order.iter().position(|p| p.is("round.a", "round.b"));
+        app.unignore_order(index);
+        assert_eq!(app.dependency_report.loop_list().len(), 1, "back again");
+        assert!(!crate::dependency_ignore::load(&crate::dependency_ignore::path())
+            .iter()
+            .any(|p| p.is("round.a", "round.b")));
+    }
 
     #[test]
     fn undo_redo_of_the_active_list() {

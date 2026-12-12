@@ -528,6 +528,8 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                             community_db_card(app, ui);
                             ui.add_space(8.0);
                             own_order_rules_card(app, ui);
+                            ui.add_space(8.0);
+                            ignored_order_card(app, ui);
                         }
                         Section::Mods => mods_section(app, ui),
                         Section::About => about_section(app, ui),
@@ -1155,6 +1157,96 @@ fn feedback_url(template: &str, game_version: Option<&str>) -> String {
         url.push_str(&format!("&game-version={}", encode(game)));
     }
     url
+}
+
+/// Pairs of mods whose order the player hid with "Don't show again", each with a button
+/// that brings the check back.
+fn ignored_order_card(app: &mut App, ui: &mut Ui) {
+    let mut bring_back: Option<Option<usize>> = None;
+    full_card(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.heading(
+                egui::RichText::new(crate::i18n::tr!(
+                    "Скрытые предупреждения о порядке",
+                    "Hidden order warnings",
+                    "已隐藏的顺序警告"
+                ))
+                .color(THEME.text_primary)
+                .size(15.0)
+                .strong(),
+            );
+            ui.add_space(6.0);
+            hint(
+                ui,
+                crate::i18n::tr!(
+                    "Пары модов, для которых вы нажали «Больше не показывать»: менеджер не предупреждает об их порядке. Сортировка их всё равно учитывает.",
+                    "Pairs of mods you pressed \"Don't show again\" for: the manager doesn't warn about their order. The sort still takes them into account.",
+                    "你点过“不再显示”的模组对：管理器不再提示它们的顺序。排序仍会考虑它们。"
+                ),
+            );
+            ui.add_space(4.0);
+            let pairs = &app.ignored_order;
+            if pairs.is_empty() {
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr!("Скрытых нет", "None hidden", "没有隐藏项"))
+                        .color(THEME.text_muted)
+                        .size(12.0),
+                );
+            }
+            // Today's name of an installed mod, else the one it had when it was hidden.
+            let name = |id: &str, stored: &str| {
+                crate::app::lookup_mod(&app.mod_index, &app.all_mods, id).map_or_else(
+                    || {
+                        if stored.is_empty() {
+                            id.to_string()
+                        } else {
+                            stored.to_string()
+                        }
+                    },
+                    |m| m.name.clone(),
+                )
+            };
+            for (i, pair) in pairs.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if icon_button(ui, ICON_TRASH, egui::Vec2::splat(14.0), THEME.text_muted)
+                        .on_hover_text(crate::i18n::tr!(
+                            "Снова проверять порядок этой пары",
+                            "Check the order of this pair again",
+                            "重新检查这一对的顺序"
+                        ))
+                        .clicked()
+                    {
+                        bring_back = Some(Some(i));
+                    }
+                    ui.label(format!(
+                        "«{}» ⇄ «{}»",
+                        name(&pair.a, &pair.a_name),
+                        name(&pair.b, &pair.b_name)
+                    ))
+                    .on_hover_text(format!("{} ⇄ {}", pair.a, pair.b));
+                });
+            }
+            if pairs.len() > 1 {
+                ui.add_space(8.0);
+                if secondary_button(
+                    ui,
+                    &crate::i18n::tr!(
+                        "Снова проверять все ({})",
+                        "Check all again ({})",
+                        "全部重新检查（{}）",
+                        pairs.len()
+                    ),
+                )
+                .clicked()
+                {
+                    bring_back = Some(None);
+                }
+            }
+        });
+    });
+    if let Some(index) = bring_back {
+        app.unignore_order(index);
+    }
 }
 
 /// The player's own "this mod after that one" rules, each with a button that removes it.

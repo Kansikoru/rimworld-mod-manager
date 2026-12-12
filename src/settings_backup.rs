@@ -9,10 +9,11 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Files the player made (settings, own rules, colours, tags, categories, hidden copies...).
-pub const FILES: [&str; 9] = [
+pub const FILES: [&str; 10] = [
     "settings.json",
     "ui_prefs.json",
     "user_order_rules.json",
+    "ignored_order_warnings.json",
     "mod_colors.json",
     "modlist_tags.json",
     "category_overrides.json",

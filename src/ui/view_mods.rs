@@ -578,9 +578,18 @@ fn render_dependency_alert(app: &mut App, ui: &mut Ui) {
             both_copies
         ));
     }
+    let loops = report.loop_list().len();
+    if loops > 0 {
+        counts.push(crate::i18n::tr!(
+            "Нужны друг другу: {}",
+            "Need each other: {}",
+            "互相依赖：{}",
+            loops
+        ));
+    }
     let summary = format!("{} · {}", t.get(TranslationKey::TabDependencies), counts.join(" · "));
     let downloadable = app.missing_dependency_workshop_ids().len();
-    let has_details = missing + order + incompatible + both_copies > 0;
+    let has_details = missing + order + incompatible + both_copies + loops > 0;
     let mut details = ui.data_mut(|data| data.get_temp::<bool>(details_id));
 
     card_container(ui, |ui| {
@@ -771,46 +780,104 @@ fn render_dependency_details(app: &mut App, ui: &mut Ui) {
     }
     // Mods above a dependency they need: which ones, and a button that puts each right
     // after its dependency (the sort does it too, this is for the one pair).
-    // Mods above a dependency they need: which ones, and a button that puts each right
-    // after its dependency (the sort does it too, this is for the one pair).
+    // A pair that came back after "Move after it", or mods that need each other, can't be put
+    // right by moving: the manager says so and offers to stop warning about the pair.
     let order = app.dependency_report.order_list();
     let mut move_after: Option<(String, String)> = None;
+    let mut hide_pair: Option<(String, String, String, String)> = None;
+    let dont_show = crate::i18n::tr!("Больше не показывать", "Don't show again", "不再显示");
+    let dont_show_hint = crate::i18n::tr!(
+        "Порядок этих двух модов больше не будет проверяться, и это запомнится. Вернуть проверку можно в Настройках, «Порядок загрузки».",
+        "The order of these two mods won't be checked any more, and this is remembered. Take it back in Settings, \"Load order\".",
+        "将不再检查这两个模组的顺序，并会记住此选择。可在设置的“加载顺序”中恢复检查。"
+    );
     for (dep_id, dep_name, req_id, req_name) in order.iter().take(5) {
+        let goes_round = app.order_goes_round(dep_id, req_id);
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            ui.label(
-                egui::RichText::new(crate::i18n::tr!(
+            let text = if goes_round {
+                crate::i18n::tr!(
+                    "«{}» снова выше «{}»: перестановки ходят по кругу, этот порядок, похоже, не исправить",
+                    "\"{}\" is above \"{}\" again: the moves go round in a circle, this order can't be put right, it seems",
+                    "「{}」又在「{}」之上：调整在原地打转，这个顺序似乎无法修正",
+                    dep_name,
+                    req_name
+                )
+            } else {
+                crate::i18n::tr!(
                     "«{}» стоит выше «{}», а должен грузиться после него",
                     "\"{}\" is above \"{}\" but has to load after it",
                     "「{}」在「{}」之上，但应在其后加载",
                     dep_name,
                     req_name
+                )
+            };
+            ui.label(egui::RichText::new(text).color(THEME.text_secondary).size(12.0))
+                .on_hover_text(format!(
+                    "{dep_id} → {req_id}\n\n{}",
+                    crate::i18n::tr!(
+                        "Сама игра порядок зависимостей не проверяет, только loadAfter и loadBefore. Но мод, загруженный раньше того, что ему нужно, часто работает с ошибками.",
+                        "The game itself doesn't check the order of dependencies, only loadAfter and loadBefore. But a mod loaded before what it needs often runs into errors.",
+                        "游戏本身不检查前置的顺序，只检查 loadAfter 和 loadBefore。但先于其前置加载的模组常常会出错。"
+                    )
+                ));
+            if !goes_round
+                && small_button(
+                    ui,
+                    crate::i18n::tr!("Поставить после", "Move after it", "移到其后"),
+                    ButtonStyle::Primary,
+                )
+                .clicked()
+            {
+                move_after = Some((dep_id.clone(), req_id.clone()));
+            }
+            let style = if goes_round {
+                ButtonStyle::Primary
+            } else {
+                ButtonStyle::Secondary
+            };
+            if small_button(ui, dont_show, style).on_hover_text(dont_show_hint).clicked() {
+                hide_pair = Some((dep_id.clone(), dep_name.clone(), req_id.clone(), req_name.clone()));
+            }
+        });
+    }
+    for (a_id, a_name, b_id, b_name) in app.dependency_report.loop_list().into_iter().take(5) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.label(
+                egui::RichText::new(crate::i18n::tr!(
+                    "«{}» и «{}» нужны друг другу: каждый не может грузиться после другого, переставлять их бесполезно",
+                    "\"{}\" and \"{}\" need each other: each can't load after the other, moving them doesn't help",
+                    "「{}」和「{}」互相依赖：不可能各自都在对方之后加载，调整顺序没有用",
+                    a_name,
+                    b_name
                 ))
                 .color(THEME.text_secondary)
                 .size(12.0),
             )
             .on_hover_text(format!(
-                "{dep_id} → {req_id}\n\n{}",
+                "{a_id} ⇄ {b_id}\n\n{}",
                 crate::i18n::tr!(
-                    "Сама игра порядок зависимостей не проверяет, только loadAfter и loadBefore. Но мод, загруженный раньше того, что ему нужно, часто работает с ошибками.",
-                    "The game itself doesn't check the order of dependencies, only loadAfter and loadBefore. But a mod loaded before what it needs often runs into errors.",
-                    "游戏本身不检查前置的顺序，只检查 loadAfter 和 loadBefore。但先于其前置加载的模组常常会出错。"
+                    "В About.xml каждый из них записан зависимостью другого, напрямую или через другие включённые моды. Игра порядок зависимостей не проверяет: их порядок решают loadAfter и loadBefore модов, по ним же сортирует менеджер.",
+                    "Each one's About.xml lists the other as a dependency, straight away or through other enabled mods. The game doesn't check the order of dependencies: the mods' loadAfter and loadBefore decide it, and the manager sorts by them too.",
+                    "它们的 About.xml 互相把对方列为依赖（直接或通过其他已启用的模组）。游戏不检查依赖的顺序：顺序由模组的 loadAfter 和 loadBefore 决定，管理器也按它们排序。"
                 )
             ));
-            if small_button(
-                ui,
-                crate::i18n::tr!("Поставить после", "Move after it", "移到其后"),
-                ButtonStyle::Primary,
-            )
-            .clicked()
+            if small_button(ui, dont_show, ButtonStyle::Primary)
+                .on_hover_text(dont_show_hint)
+                .clicked()
             {
-                move_after = Some((dep_id.clone(), req_id.clone()));
+                hide_pair = Some((a_id.clone(), a_name.clone(), b_id.clone(), b_name.clone()));
             }
         });
     }
     if let Some((dep_id, req_id)) = move_after {
         app.move_mod_after(&dep_id, &req_id);
+    }
+    if let Some((a_id, a_name, b_id, b_name)) = hide_pair {
+        app.ignore_order_for_good(&a_id, &a_name, &b_id, &b_name);
     }
     if missing.len() > 5 {
         ui.label(
@@ -2615,6 +2682,21 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                                 app.i18n.get(TranslationKey::ModsDepOrder),
                                                 THEME.accent_amber,
                                             );
+                                        }
+                                        // Mods that need each other: no order is right.
+                                        DependencyProblem::DependencyLoop { required_name, .. } => {
+                                            if let Some(resp) = tag_if_fits(
+                                                ui,
+                                                crate::i18n::tr!("петля", "loop", "循环"),
+                                                THEME.accent_amber,
+                                            ) {
+                                                resp.on_hover_text(crate::i18n::tr!(
+                                                    "Этот мод и «{}» нужны друг другу: порядка без предупреждения нет",
+                                                    "This mod and \"{}\" need each other: no order is free of the warning",
+                                                    "此模组与「{}」互相依赖：没有不报警的顺序",
+                                                    required_name
+                                                ));
+                                            }
                                         }
                                         DependencyProblem::Incompatible { other_name, .. } => {
                                             if let Some(resp) = tag_if_fits(

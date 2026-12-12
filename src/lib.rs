@@ -8,6 +8,7 @@ pub mod community_rules;
 pub mod companion;
 pub mod companion_report;
 pub mod dependencies;
+pub mod dependency_ignore;
 pub mod fonts;
 pub mod freeze;
 pub mod fs_util;

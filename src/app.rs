@@ -537,6 +537,11 @@ pub struct App {
     /// Problems the player hid with "Ignore" on the dependency alert. The alert stays hidden
     /// while it has no other problems, until the next sort or the end of the session.
     pub dep_alert_ignored: Vec<DependencyProblem>,
+    /// Pairs of mods whose order the player hid for good (`ignored_order_warnings.json`).
+    pub ignored_order: Vec<crate::dependency_ignore::IgnoredPair>,
+    /// "Move after it" clicks of this session: (the moved mod, the one it went after), lower
+    /// case. A warning that comes back for a pair already moved means the moves go round.
+    pub order_moves: Vec<(String, String)>,
     pub is_details_panel_collapsed: bool,
     pub is_details_panel_visible: bool,
 
@@ -894,6 +899,8 @@ impl App {
             active_search_query: String::new(),
             dependency_report: DependencyReport::default(),
             dep_alert_ignored: Vec::new(),
+            ignored_order: crate::dependency_ignore::load(&crate::dependency_ignore::path()),
+            order_moves: Vec::new(),
             is_details_panel_collapsed: false,
             is_details_panel_visible: true,
 

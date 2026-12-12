@@ -27,6 +27,16 @@ pub enum DependencyProblem {
         required_name: String,
         required_id: String,
     },
+    /// The dependency, in its turn, needs the mod that needs it: straight away or through
+    /// other active mods. No order puts each of them after what it needs, so moving one only
+    /// turns the warning around. The game doesn't check the order of dependencies: the mods'
+    /// `loadAfter` / `loadBefore` and the sort decide it.
+    DependencyLoop {
+        dependent_name: String,
+        dependent_id: String,
+        required_name: String,
+        required_id: String,
+    },
     /// The mod declares `incompatibleWith` a mod that is also active.
     Incompatible {
         dependent_name: String,
@@ -46,6 +56,7 @@ impl DependencyProblem {
             DependencyProblem::Missing { dependent_id, .. }
             | DependencyProblem::Disabled { dependent_id, .. }
             | DependencyProblem::WrongOrder { dependent_id, .. }
+            | DependencyProblem::DependencyLoop { dependent_id, .. }
             | DependencyProblem::Incompatible { dependent_id, .. } => dependent_id,
             DependencyProblem::BothCopies { steam_id, .. } => steam_id,
         }
@@ -161,6 +172,28 @@ impl DependencyReport {
             .collect()
     }
 
+    /// Pairs of mods that need each other (`DependencyLoop`): `(the upper mod's ID, its name,
+    /// the lower one's ID, its name)`.
+    pub fn loop_list(&self) -> Vec<(String, String, String, String)> {
+        self.problems
+            .iter()
+            .filter_map(|p| match p {
+                DependencyProblem::DependencyLoop {
+                    dependent_name,
+                    dependent_id,
+                    required_name,
+                    required_id,
+                } => Some((
+                    dependent_id.clone(),
+                    dependent_name.clone(),
+                    required_id.clone(),
+                    required_name.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn missing_list(&self) -> Vec<MissingDependency> {
         let mut seen = HashSet::new();
         self.problems
@@ -248,6 +281,33 @@ pub fn validate_dependencies(active_package_ids: &[String], all_mods: &[ModInfo]
 
     let mut seen_problems: HashSet<(String, String)> = HashSet::new();
 
+    // What each active mod needs, to find dependencies that need, straight away or through
+    // other active mods, the mod that needs them. A mod that is off has no entry: a path
+    // ends there.
+    let needs_active: HashMap<&str, Vec<String>> = active_indices
+        .keys()
+        .filter_map(|id| {
+            let m = installed_map.get(id)?;
+            let deps = m.dependencies.iter().map(|d| d.trim().to_lowercase()).collect();
+            Some((id.as_str(), deps))
+        })
+        .collect();
+    let needs = |from: &str, to: &str| -> bool {
+        let mut seen: HashSet<&str> = HashSet::from([from]);
+        let mut stack = vec![from];
+        while let Some(at) = stack.pop() {
+            for next in needs_active.get(at).into_iter().flatten() {
+                if next == to {
+                    return true;
+                }
+                if seen.insert(next.as_str()) {
+                    stack.push(next.as_str());
+                }
+            }
+        }
+        false
+    };
+
     // The game turns the second of two enabled copies off (`ModsConfig`: "more than one
     // enabled instance"), and that is the Workshop one: it adds the Mods folder's first.
     let active_lower: HashSet<String> = active_package_ids.iter().map(|id| id.trim().to_lowercase()).collect();
@@ -326,7 +386,14 @@ pub fn validate_dependencies(active_package_ids: &[String], all_mods: &[ModInfo]
             // 2. Regular mods.
             if let Some(dep_mod) = installed_map.get(&dep_lower) {
                 if let Some(&dep_idx) = active_indices.get(&dep_lower) {
-                    if dep_idx > current_idx {
+                    if dep_idx > current_idx && needs(&dep_lower, &active_lower) {
+                        report.problems.push(DependencyProblem::DependencyLoop {
+                            dependent_name: mod_info.name.clone(),
+                            dependent_id: mod_info.package_id.clone(),
+                            required_name: dep_mod.name.clone(),
+                            required_id: dep_mod.package_id.clone(),
+                        });
+                    } else if dep_idx > current_idx {
                         report.problems.push(DependencyProblem::WrongOrder {
                             dependent_name: mod_info.name.clone(),
                             dependent_id: mod_info.package_id.clone(),
@@ -439,6 +506,48 @@ mod tests {
         // Whatever the letter case of either.
         let report = validate_dependencies(&ids(&["A.LIB", "a.lib_steam"]), &mods);
         assert_eq!(report.both_copies().len(), 1);
+    }
+
+    /// Issue #5: Layered Wall Destruction and its Additional Patches need each other, and
+    /// "Move after it" only turned the warning around.
+    #[test]
+    fn mods_that_need_each_other_are_a_loop_in_any_order() {
+        let mods = [
+            m(
+                "keshash.layeredwalldestruction",
+                &["seromas.layereddestruction.patches"],
+            ),
+            m(
+                "seromas.layereddestruction.patches",
+                &["Keshash.LayeredWallDestruction"],
+            ),
+            m("other.mod", &["keshash.layeredwalldestruction"]),
+        ];
+        for order in [
+            ["keshash.layeredwalldestruction", "seromas.layereddestruction.patches"],
+            ["seromas.layereddestruction.patches", "keshash.layeredwalldestruction"],
+        ] {
+            let report = validate_dependencies(&ids(&order), &mods);
+            assert_eq!(report.order_count(), 0, "{order:?}");
+            assert_eq!(
+                report.loop_list(),
+                [(
+                    order[0].to_string(),
+                    order[0].to_string(),
+                    order[1].to_string(),
+                    order[1].to_string()
+                )],
+                "the upper one is shown, once"
+            );
+        }
+        // Through a third mod too, and the Workshop copy of one is the same mod.
+        let mods = [m("a.a", &["b.b"]), m("b.b", &["c.c"]), m("c.c", &["a.a"])];
+        let report = validate_dependencies(&ids(&["a.a_steam", "b.b", "c.c"]), &mods);
+        assert_eq!((report.order_count(), report.loop_list().len()), (0, 2));
+        // A plain wrong order stays one, and a loop through a mod that is off is none yet.
+        let mods = [m("a.a", &["b.b"]), m("b.b", &["c.c"]), m("c.c", &["a.a"])];
+        let report = validate_dependencies(&ids(&["a.a", "b.b"]), &mods);
+        assert_eq!((report.order_count(), report.loop_list().len()), (1, 0));
     }
 
     #[test]
