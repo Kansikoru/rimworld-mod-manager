@@ -40,7 +40,7 @@ body:
     attributes:
       label: Версия программы / Manager version
       description: Видна в шапке программы, рядом с названием / Shown in the program's header, next to its name
-      placeholder: "2.1.1"
+      placeholder: "2.2.5"
     validations:
       required: true
 
@@ -49,7 +49,7 @@ body:
     attributes:
       label: Версия RimWorld / RimWorld version
       description: Видна в главном меню игры или в файле Version.txt в папке игры / In the game's main menu or Version.txt in the game folder
-      placeholder: "1.6.4871 / 1.7.4984"
+      placeholder: "1.6.4871 / 1.7.5031"
     validations:
       required: true
 
@@ -61,6 +61,7 @@ body:
         - Windows
         - Linux
         - Steam Deck (SteamOS)
+        - macOS
     validations:
       required: true
 

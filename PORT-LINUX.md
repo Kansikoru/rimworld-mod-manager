@@ -38,11 +38,11 @@ RimWorld и Steam проверялись в CachyOS под WSL. Проверки
 ## Сборка в WSL (CachyOS)
 
 Linux-версия собирается и запускается в WSL с CachyOS (`wsl -d cachyos`). Исходники берутся
-из этой папки (`/mnt/d/1/3.1-linux`), а сборка лежит внутри Linux (`~/rwmm-target`): так
+из папки проекта (`/mnt/d/1/3`), а сборка лежит внутри Linux (`~/rwmm-target`): так
 быстрее, и она не смешивается с Windows-сборкой в `target/`.
 
 ```sh
-cd /mnt/d/1/3.1-linux
+cd /mnt/d/1/3
 CARGO_TARGET_DIR=~/rwmm-target cargo build      # или test, clippy --all-targets
 ~/rwmm-target/debug/rimworld-mod-manager
 ```

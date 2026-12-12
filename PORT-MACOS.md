@@ -6,7 +6,6 @@
 
 ## Что сделано
 
-- [x] `port/macos` догнала `main` (модуль `src/platform/` уже есть).
 - [x] `src/platform/macos.rs` под `#[cfg(target_os = "macos")]`, подключён в `platform/mod.rs`.
 - [x] Пути:
 
