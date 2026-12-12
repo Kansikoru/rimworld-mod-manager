@@ -1,5 +1,7 @@
 # Что за что отвечает
 
+[English](ARCHITECTURE.md) · **Русский**
+
 RimWorld Mod Manager: программа на Rust (окно на egui/eframe), которая управляет модами RimWorld 1.6 и 1.7. Здесь описано, где что лежит и что делает каждый файл.
 
 - [Как всё устроено в целом](#как-всё-устроено-в-целом)
@@ -104,7 +106,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | Файл | За что отвечает |
 |---|---|
 | [sorter.rs](src/sorter.rs) | Автосортировка |
-| [dependencies.rs](src/dependencies.rs) | Проверка зависимостей: нет, выключена, стоит не там, несовместима |
+| [dependencies.rs](src/dependencies.rs) | Проверка зависимостей: нет, выключена, стоит не там, несовместима, моды нужны друг другу |
 | [community_rules.rs](src/community_rules.rs) | Правила порядка: встроенные и база RimSort |
 | [user_order.rs](src/user_order.rs) | Правила пользователя: «Запомнить место в порядке» |
 | [dependency_ignore.rs](src/dependency_ignore.rs) | Пары модов, чей порядок пользователь скрыл кнопкой «Больше не показывать» |
@@ -277,11 +279,10 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | `data/` | Встроенные правила порядка |
 | `tests/` | [steam_helper.rs](tests/steam_helper.rs): проверка процесса-помощника. `data/`: образцы логов и отчётов. Остальные тесты лежат внутри самих модулей. Настоящие данные менеджера и игры они не трогают: у них своя папка рядом с программой тестов (ручным `live_*` тестам нужна переменная `RWMM_REAL_DATA=1`) |
 | `packaging/` | Упаковка для Linux и macOS |
-| `docs/` | Скриншоты для README |
+| `docs/` | Скриншоты для README, план |
 | `.github/workflows/` | Проверки и релизы |
 | [build.rs](build.rs) | Иконка в exe, библиотеки C++ для Linux и macOS |
 | [README.md](README.md), [README.ru.md](README.ru.md) | Описание для пользователей |
-| `promo/`, `PLAN.md`, `PORT-*.md`, `run_rust.bat` | Личное: материалы, план, заметки о портах, свой запуск. В git не попадает |
 | `target/` | Результат сборки, в git не попадает |
 
 ## Сборка, проверки, релиз
@@ -312,7 +313,7 @@ cargo test --lib real_order_complaints -- --ignored --nocapture
 
 | Файл | Когда срабатывает |
 |---|---|
-| [ci.yml](.github/workflows/ci.yml) | На push и pull request: Windows, Linux, macOS |
+| [ci.yml](.github/workflows/ci.yml) | На push в `main` и на pull request: Windows, Linux, macOS |
 | [release.yml](.github/workflows/release.yml) | На тег `v*`: exe, страница релиза, Nexus (если в коммите версии нет `Skip-Nexus: true`), затем Linux и macOS |
 | [linux-release.yml](.github/workflows/linux-release.yml) | AppImage и tar.gz. Можно запустить вручную |
 | [macos-release.yml](.github/workflows/macos-release.yml) | zip с приложением. Можно запустить вручную |
