@@ -30,6 +30,7 @@ use crate::workshop_search::{search_steam_workshop, WorkshopItemResult};
 mod analyzer_tab;
 mod bisect_tab;
 mod modpacks_tab;
+mod mods;
 mod optimizer_tab;
 pub mod pack_delete;
 mod saves_tab;
@@ -40,6 +41,7 @@ mod workshop_tab;
 pub use analyzer_tab::AnalyzerState;
 pub use bisect_tab::BisectUiState;
 pub use modpacks_tab::ModpacksState;
+pub use mods::ActiveHistory;
 pub use optimizer_tab::OptimizerState;
 pub use saves_tab::SavesState;
 pub use steamcmd_tab::SteamCmdState;
@@ -213,63 +215,6 @@ pub fn dlc_name(id: &str) -> String {
         .next()
         .map(|c| c.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
-}
-
-/// Undo / redo of the active list (F9 of the plan, item 23).
-#[derive(Debug, Default)]
-pub struct ActiveHistory {
-    /// Earlier orders, oldest first; undone ones.
-    pub undo: Vec<Vec<String>>,
-    pub redo: Vec<Vec<String>>,
-    /// The list as of the last look (`None` before the first one: nothing to compare).
-    seen: Option<Vec<String>>,
-}
-
-impl ActiveHistory {
-    const MAX_STEPS: usize = 100;
-
-    /// Looks at the list once a frame; a change becomes an undo step (and drops the redo
-    /// steps). Returns the list as it was before the change.
-    pub fn observe(&mut self, current: &[String]) -> Option<Vec<String>> {
-        let Some(seen) = self.seen.as_ref() else {
-            self.seen = Some(current.to_vec());
-            return None;
-        };
-        if seen == current {
-            return None;
-        }
-        let before = self.seen.replace(current.to_vec())?;
-        self.undo.push(before.clone());
-        if self.undo.len() > Self::MAX_STEPS {
-            self.undo.remove(0);
-        }
-        self.redo.clear();
-        Some(before)
-    }
-
-    /// The list read from disk, not an edit: nothing to undo for it.
-    pub fn settle(&mut self, current: &[String]) {
-        self.seen = Some(current.to_vec());
-    }
-
-    pub fn can_undo(&self) -> bool {
-        !self.undo.is_empty()
-    }
-
-    /// The list before the last change; `current` becomes a redo step.
-    pub fn undo(&mut self, current: &[String]) -> Option<Vec<String>> {
-        let prev = self.undo.pop()?;
-        self.redo.push(current.to_vec());
-        self.seen = Some(prev.clone());
-        Some(prev)
-    }
-
-    pub fn redo(&mut self, current: &[String]) -> Option<Vec<String>> {
-        let next = self.redo.pop()?;
-        self.undo.push(current.to_vec());
-        self.seen = Some(next.clone());
-        Some(next)
-    }
 }
 
 /// Mods of `before` that are not in `now` and that a save's `save_ids` lists (Core is never
@@ -801,6 +746,8 @@ pub struct App {
     rescan_keep_status: bool,
     /// A rescan was requested while one was running: run again when it finishes.
     rescan_again: bool,
+    /// The paths changed during this scan, so its result must be discarded.
+    rescan_paths_changed: bool,
 
     /// Lowercase packageId -> index in `all_mods` (M1: no linear search per row).
     pub mod_index: std::collections::HashMap<String, usize>,
@@ -1195,6 +1142,7 @@ impl App {
             rescan_rx: None,
             rescan_keep_status: false,
             rescan_again: false,
+            rescan_paths_changed: false,
             mod_index: std::collections::HashMap::new(),
             active_row_height: 34.0,
             inactive_row_height: 34.0,
@@ -1395,20 +1343,7 @@ impl App {
             }
         }
         self.poll_saves();
-        match take_finished(&mut self.rescan_rx) {
-            Some(Ok(res)) => self.apply_rescan(res),
-            // The mods read before stay. Not read again by itself, or it would never end.
-            Some(Err(TaskLost)) => {
-                self.scan_took = self.scan_started.elapsed();
-                self.status_is_count = false;
-                self.rescan_keep_status = false;
-                self.status_message = task_lost();
-                if std::mem::take(&mut self.rescan_again) {
-                    self.rescan_mods();
-                }
-            }
-            None => {}
-        }
+        self.poll_rescan();
         self.poll_translation_search();
         // Before the queue is told whether mods are being deleted.
         self.poll_delete_job();
@@ -1510,20 +1445,6 @@ impl App {
             self.status_message.clone_from(&done.message);
         }
         self.rescan_mods_keep_status();
-    }
-
-    /// The load order differs from ModsConfig.xml on disk.
-    pub fn has_unsaved_changes(&self) -> bool {
-        self.active_mods.len() != self.saved_active_mods.len()
-            || self
-                .active_mods
-                .iter()
-                .zip(&self.saved_active_mods)
-                .any(|(a, s)| !a.eq_ignore_ascii_case(s))
-    }
-
-    fn remember_saved_order(&mut self, on_disk: &[String]) {
-        self.saved_active_mods = on_disk.iter().map(|s| s.to_lowercase()).collect();
     }
 
     pub fn is_rescanning(&self) -> bool {
@@ -1853,7 +1774,7 @@ impl App {
         self.custom_game_path = Some(folder.clone());
         self.steam_paths.set_game_dir(folder);
         self.forget_saves_and_history();
-        self.rescan_mods();
+        self.rescan_after_path_change();
     }
 
     /// Another folder: its saves are other ones, and "undo" must not bring back a list of the
@@ -1874,7 +1795,7 @@ impl App {
         self.custom_workshop_path = Some(folder.clone());
         self.steam_paths.workshop_path = Some(folder);
         self.forget_saves_and_history();
-        self.rescan_mods();
+        self.rescan_after_path_change();
     }
 
     pub fn set_mods_config_path(&mut self, file: PathBuf) {
@@ -1882,7 +1803,8 @@ impl App {
         self.mods_config_path = Some(file);
         self.forget_saves_and_history();
         self.reload_active_from_disk = true;
-        self.rescan_mods();
+        self.config_unread = None;
+        self.rescan_after_path_change();
     }
 
     /// Forgets hand-picked paths and detects everything again via Steam.
@@ -1894,7 +1816,8 @@ impl App {
         self.mods_config_path = get_default_mods_config_path();
         self.forget_saves_and_history();
         self.reload_active_from_disk = true;
-        self.rescan_mods();
+        self.config_unread = None;
+        self.rescan_after_path_change();
     }
 
     fn settings_snapshot(&self) -> crate::settings::AppSettings {
@@ -1967,6 +1890,11 @@ impl App {
     pub fn save_data_folder(&self) -> Option<PathBuf> {
         let config = self.mods_config_path.as_deref()?;
         crate::mods_config::save_data_folder_for(config, crate::mods_config::default_save_data_dir().as_deref())
+    }
+
+    fn rescan_after_path_change(&mut self) {
+        self.rescan_paths_changed = self.is_rescanning();
+        self.rescan_mods();
     }
 
     /// Starts a background scan of the mod folders (S5). If one is already running,
@@ -2119,6 +2047,26 @@ impl App {
         }
     }
 
+    fn poll_rescan(&mut self) {
+        let Some(result) = take_finished(&mut self.rescan_rx) else {
+            return;
+        };
+        if !std::mem::take(&mut self.rescan_paths_changed) {
+            match result {
+                Ok(res) => self.apply_rescan(res),
+                Err(TaskLost) => {
+                    self.scan_took = self.scan_started.elapsed();
+                    self.status_is_count = false;
+                    self.rescan_keep_status = false;
+                    self.status_message = task_lost();
+                }
+            }
+        }
+        if std::mem::take(&mut self.rescan_again) {
+            self.rescan_mods();
+        }
+    }
+
     fn apply_rescan(&mut self, res: RescanResult) {
         self.scan_took = self.scan_started.elapsed();
         // Overrides may have changed while scanning: apply the current ones.
@@ -2189,11 +2137,6 @@ impl App {
         if let Some(e) = config_error {
             self.status_message = e;
         }
-
-        if self.rescan_again {
-            self.rescan_again = false;
-            self.rescan_mods();
-        }
     }
 
     /// After a rescan: nothing is kept about mods that are gone. `before`: the Workshop IDs on
@@ -2231,197 +2174,6 @@ impl App {
         };
         self.selected_mod_ids.retain(has_row);
         self.selected_mod_id = self.selected_mod_id.take().filter(has_row);
-    }
-
-    pub fn validate_deps(&mut self) {
-        self.dependency_report = validate_dependencies(&self.active_mods, &self.all_mods);
-        self.trigger_vram_check();
-        self.refresh_last_good_diff();
-    }
-
-    pub fn sort_active_mods(&mut self) {
-        self.active_mods = sort_load_order_with_db(&self.active_mods, &self.all_mods, Some(&self.community_db));
-        self.dep_alert_ignored.clear();
-        self.validate_deps();
-        self.status_message = self.i18n.get(TranslationKey::AppSortedMsg).to_string();
-    }
-
-    /// "Ignore" on the dependency alert: hides it for its current problems.
-    pub fn ignore_dependency_alert(&mut self) {
-        self.dep_alert_ignored = self.dependency_report.problems.clone();
-    }
-
-    /// The dependency alert is shown: there are problems, and not only ignored ones.
-    pub fn dependency_alert_shown(&self) -> bool {
-        !self.dependency_report.is_empty()
-            && !self
-                .dependency_report
-                .problems
-                .iter()
-                .all(|p| self.dep_alert_ignored.contains(p))
-    }
-
-    /// Name of an installed mod, or the ID as given.
-    fn mod_name_or_id(&self, id: &str) -> String {
-        lookup_mod(&self.mod_index, &self.all_mods, id).map_or_else(|| id.to_string(), |m| m.name.clone())
-    }
-
-    /// "Remember this place in the load order": own rules that make every sort leave the
-    /// active mod `id` where it stands now (`user_order::pin_place`).
-    pub fn pin_mod_place(&mut self, id: &str) {
-        use crate::user_order::PinOutcome;
-        let name = self.mod_name_or_id(id);
-        let t = self.i18n;
-        let outcome = crate::user_order::pin_place(&self.active_mods, &self.all_mods, &mut self.community_db, id);
-        self.status_message = match outcome {
-            PinOutcome::AlreadyThere => fmt(t.get(TranslationKey::OrderPinAlreadyThere), &[&name]),
-            PinOutcome::Added(_) => {
-                if !self.save_order_rules() {
-                    return;
-                }
-                fmt(
-                    t.get(TranslationKey::OrderPinned),
-                    &[&name, &self.community_db.user_order.len().to_string()],
-                )
-            }
-            PinOutcome::Blocked { blocker } => fmt(
-                t.get(TranslationKey::OrderPinBlocked),
-                &[&name, &self.mod_name_or_id(&blocker)],
-            ),
-            PinOutcome::TooFar => fmt(t.get(TranslationKey::OrderPinTooFar), &[&name]),
-        };
-    }
-
-    /// Forgets every own order rule that names `id`.
-    pub fn forget_order_rules_of(&mut self, id: &str) {
-        let removed = crate::user_order::remove_for(&mut self.community_db.user_order, id);
-        if removed > 0 && self.save_order_rules() {
-            self.status_message = fmt(
-                self.i18n.get(TranslationKey::OrderForgot),
-                &[&self.mod_name_or_id(id), &removed.to_string()],
-            );
-        }
-    }
-
-    /// Removes one own order rule (the list in Settings).
-    pub fn remove_order_rule(&mut self, index: usize) {
-        if index < self.community_db.user_order.len() {
-            self.community_db.user_order.remove(index);
-            self.save_order_rules();
-        }
-    }
-
-    /// Removes every own order rule (the button at the bottom of their card in Settings).
-    pub fn reset_order_rules(&mut self) {
-        let removed = self.community_db.user_order.len();
-        self.community_db.user_order.clear();
-        if self.save_order_rules() {
-            self.status_message = fmt(self.i18n.get(TranslationKey::OrderResetDone), &[&removed.to_string()]);
-        }
-    }
-
-    /// Writes the own order rules; on failure says so in the status line.
-    fn save_order_rules(&mut self) -> bool {
-        match crate::user_order::save(&crate::user_order::rules_path(), &self.community_db.user_order) {
-            Ok(()) => true,
-            Err(e) => {
-                self.status_message = fmt(self.i18n.get(TranslationKey::OrderSaveFailed), &[&e.to_string()]);
-                false
-            }
-        }
-    }
-
-    /// Writes the load order to ModsConfig.xml. Returns whether it was saved.
-    pub fn save_config(&mut self) -> bool {
-        // A game that was never started has no ModsConfig.xml yet: it is made in the game's
-        // data folder now (as the game would), and the order goes into it.
-        if self.mods_config_path.is_none() {
-            if let Some(path) = crate::mods_config::config_path_to_create() {
-                let dlcs: Vec<String> = self
-                    .all_mods
-                    .iter()
-                    .filter(|m| self.is_official_mod(m))
-                    .map(|m| m.package_id.clone())
-                    .collect();
-                match crate::mods_config::create_config(&path, self.steam_paths.game_version.as_deref(), &dlcs) {
-                    Ok(()) => self.mods_config_path = Some(path),
-                    Err(e) => {
-                        self.status_message = e;
-                        return false;
-                    }
-                }
-            }
-        }
-        let Some(config_p) = self.mods_config_path.clone() else {
-            // Usually a game that was never started: it makes the file on its first start.
-            self.status_message = tr!(
-                "ModsConfig.xml не найден: запустите RimWorld один раз или укажите файл в Настройках",
-                "ModsConfig.xml not found: start RimWorld once or set the file in Settings",
-                "找不到 ModsConfig.xml：先启动一次 RimWorld，或在设置中指定文件"
-            )
-            .to_string();
-            return false;
-        };
-        // The list on the screen isn't the one of this file, so it must not replace it.
-        if self.config_unread.is_some() && self.reload_active_from_disk {
-            self.status_message = match self.read_config(0) {
-                // The list has just changed to the one of the file: there is nothing to save yet.
-                Ok(()) => self.mods_count_status(),
-                Err(e) => e,
-            };
-            self.validate_deps();
-            return false;
-        }
-        match save_active_mods(&config_p, &self.active_mods, self.steam_paths.game_version.as_deref()) {
-            Ok(_) => {
-                let saved = self.active_mods.clone();
-                self.remember_saved_order(&saved);
-                self.status_message = if crate::game_install::is_game_running() {
-                    tr!(
-                        "ModsConfig.xml сохранён, но RimWorld запущен: порядок применится после перезапуска игры, а изменения модов в самой игре перезапишут этот файл",
-                        "ModsConfig.xml saved, but RimWorld is running: the order applies after a game restart, and changing mods inside the game will overwrite this file", "ModsConfig.xml 已保存，但 RimWorld 正在运行：排序会在重启游戏后生效，在游戏内修改模组会覆盖此文件"
-                    )
-                    .to_string()
-                } else {
-                    tr!(
-                        "ModsConfig.xml сохранён",
-                        "ModsConfig.xml saved",
-                        "ModsConfig.xml 已保存"
-                    )
-                    .to_string()
-                };
-                true
-            }
-            Err(e) => {
-                self.status_message = tr!(
-                    "Ошибка сохранения ModsConfig.xml: {}",
-                    "Could not save ModsConfig.xml: {}",
-                    "无法保存 ModsConfig.xml：{}",
-                    e
-                );
-                false
-            }
-        }
-    }
-
-    /// Mouse button released while dragging mods: move, enable or disable them,
-    /// depending on where they were dropped. Dropped anywhere else: nothing changes.
-    pub fn finish_mod_drag(&mut self) {
-        let Some(drag) = self.mod_drag.take() else {
-            return;
-        };
-        match self.drop_target.take() {
-            Some(DropTarget::Active(to)) => {
-                move_mods(&mut self.active_mods, &drag.ids, to);
-                if !drag.from_active {
-                    self.warn_no_version(&drag.ids);
-                }
-            }
-            Some(DropTarget::Available) if drag.from_active => {
-                remove_mods(&mut self.active_mods, &drag.ids);
-            }
-            _ => {}
-        }
     }
 
     // ----- Change notes of a Workshop mod (`changelog.rs`) -----
@@ -3077,45 +2829,6 @@ impl App {
             .and_then(|r| r.mods.get(&package_id.to_lowercase()))
     }
 
-    /// A mod of the game's Mods folder: not from Workshop and not Core/DLC.
-    pub fn is_local_mod(&self, m: &ModInfo) -> bool {
-        m.origin == crate::models::ModOrigin::Local && !self.is_official_mod(m)
-    }
-
-    /// The "updates", "no support for this version" and "local" filters of the mod lists.
-    pub fn passes_extra_filters(&self, m: Option<&ModInfo>, game_mm: Option<&str>) -> bool {
-        let has_update = m.is_some_and(|m| self.mod_update(&m.package_id).is_some());
-        let lacks_version = m.is_some_and(|m| crate::version_check::supports_version(m, game_mm) == Some(false));
-        let local = m.is_some_and(|m| self.is_local_mod(m));
-        let workshop = m.is_some_and(|m| self.is_workshop_mod(m));
-        let colored = self.color_filter.is_empty()
-            || m.and_then(|m| self.mod_colors.get(&m.package_id.to_lowercase()))
-                .is_some_and(|c| self.color_filter.contains(c));
-        (has_update || !self.filter_updates)
-            && (lacks_version || !self.filter_no_version)
-            && (local || !self.filter_local)
-            && (workshop || !self.filter_workshop)
-            && colored
-            && (self.dlc_filter.is_empty()
-                || m.is_some_and(|m| required_dlcs(m).iter().any(|d| self.dlc_filter.contains(d))))
-    }
-
-    /// A Steam Workshop subscription (not Core/DLC).
-    pub fn is_workshop_mod(&self, m: &ModInfo) -> bool {
-        m.origin == crate::models::ModOrigin::Workshop && !self.is_official_mod(m)
-    }
-
-    /// Some chip filter is on: "Enable All" / "Disable All" act on the shown mods only.
-    pub fn filters_on(&self) -> bool {
-        !self.category_filter.is_empty()
-            || self.filter_updates
-            || self.filter_no_version
-            || self.filter_local
-            || self.filter_workshop
-            || !self.color_filter.is_empty()
-            || !self.dlc_filter.is_empty()
-    }
-
     // ----- Duplicates the player hid (F9 of the plan) -----
 
     /// Duplicates to show: not hidden, or hidden with other folders than now.
@@ -3199,44 +2912,6 @@ impl App {
         }
     }
 
-    // ----- Undo / redo of the active list (F9 of the plan, item 23) -----
-
-    /// Called once a frame: remembers each change of the active list for undo, and warns
-    /// when an edit turns off mods the newest save is made with (item 24).
-    fn track_active_changes(&mut self) {
-        let whole_list = std::mem::take(&mut self.skip_save_check);
-        if let Some(before) = self.active_history.observe(&self.active_mods) {
-            if !whole_list {
-                self.warn_removed_from_save(&before);
-            }
-        }
-    }
-
-    pub fn can_undo(&self) -> bool {
-        self.active_history.can_undo()
-    }
-
-    /// Ctrl+Z: the active list as it was before the last change.
-    pub fn undo_active(&mut self) {
-        if let Some(prev) = self.active_history.undo(&self.active_mods) {
-            self.active_mods = prev;
-            self.after_history_jump(TranslationKey::UndoDone, self.active_history.undo.len());
-        }
-    }
-
-    /// Ctrl+Y / Ctrl+Shift+Z: the change undone last, again.
-    pub fn redo_active(&mut self) {
-        if let Some(next) = self.active_history.redo(&self.active_mods) {
-            self.active_mods = next;
-            self.after_history_jump(TranslationKey::RedoDone, self.active_history.redo.len());
-        }
-    }
-
-    fn after_history_jump(&mut self, key: TranslationKey, left: usize) {
-        self.validate_deps();
-        self.status_message = fmt(self.i18n.get(key), &[&left.to_string()]);
-    }
-
     /// Shows every hidden duplicate again.
     pub fn show_ignored_duplicates(&mut self) {
         self.ignored_duplicates.clear();
@@ -3246,117 +2921,6 @@ impl App {
     fn save_ignored_duplicates(&mut self) {
         if let Err(e) = save_ignored_duplicates(&ignored_duplicates_path(), &self.ignored_duplicates) {
             self.status_message = fmt(self.i18n.get(TranslationKey::DuplicatesSaveFailed), &[&e.to_string()]);
-        }
-    }
-
-    /// The mod passes the chips and the search text `query` (lower case) of a list, as the
-    /// list draws it: the available list also searches authors (`by_author`).
-    fn mod_shown(&self, m: Option<&ModInfo>, id: &str, query: &str, game_mm: Option<&str>, by_author: bool) -> bool {
-        let text_ok = query.is_empty()
-            || id.to_lowercase().contains(query)
-            || m.is_some_and(|m| {
-                m.name.to_lowercase().contains(query) || (by_author && m.author.to_lowercase().contains(query))
-            });
-        text_ok && passes_category_filter(&self.category_filter, m) && self.passes_extra_filters(m, game_mm)
-    }
-
-    // ----- Colour marks (F9 of the plan) -----
-
-    /// Gives the mods `ids` the colour `color` (`None` takes it away) and saves the marks.
-    pub fn set_mod_color(&mut self, ids: &[String], color: Option<crate::mod_colors::ModColor>) {
-        crate::mod_colors::set(&mut self.mod_colors, ids, color);
-        if let Err(e) = crate::mod_colors::save(&crate::mod_colors::marks_path(), &self.mod_colors) {
-            self.status_message = fmt(self.i18n.get(TranslationKey::ColorSaveFailed), &[&e.to_string()]);
-        }
-        // A colour nobody has any more can't stay a filter.
-        let used: std::collections::HashSet<_> = self.mod_colors.values().copied().collect();
-        self.color_filter.retain(|c| used.contains(c));
-    }
-
-    pub fn mod_color(&self, id: &str) -> Option<crate::mod_colors::ModColor> {
-        self.mod_colors.get(&id.to_lowercase()).copied()
-    }
-
-    /// Installed mods (not Core/DLC) with the colour `color`, for deleting a whole group.
-    pub fn mods_with_color(&self, color: crate::mod_colors::ModColor) -> Vec<String> {
-        self.all_mods
-            .iter()
-            .filter(|m| !self.is_official_mod(m) && self.mod_color(&m.package_id) == Some(color))
-            .map(|m| m.package_id.clone())
-            .collect()
-    }
-
-    // ----- Order of the available mods (F9 of the plan) -----
-
-    /// Chooses the order; loads what it needs the first time (Steam's Workshop details,
-    /// folder sizes in the background, folder dates at once).
-    pub fn set_inactive_sort(&mut self, sort: InactiveSort) {
-        self.inactive_sort = sort;
-        if sort.needs_workshop() && self.workshop_stats.is_none() && self.workshop_stats_rx.is_none() {
-            let ids: Vec<String> = self
-                .all_mods
-                .iter()
-                .filter(|m| !self.is_official_mod(m))
-                .filter_map(workshop_id_of)
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if ids.is_empty() {
-                self.workshop_stats = Some(HashMap::new());
-            } else {
-                self.workshop_stats_rx = Some(self.spawn_task(move || crate::mod_updates::fetch_details(&ids)));
-            }
-        }
-        if sort == InactiveSort::Size && self.mod_sizes.is_none() && self.mod_sizes_rx.is_none() {
-            let dirs: Vec<(String, PathBuf)> = self
-                .all_mods
-                .iter()
-                .map(|m| (m.package_id.to_lowercase(), m.dir_path.clone()))
-                .collect();
-            self.mod_sizes_rx =
-                Some(self.spawn_task(move || dirs.into_iter().map(|(id, dir)| (id, folder_size(&dir))).collect()));
-        }
-        if sort == InactiveSort::Added && self.mod_added.is_none() {
-            self.mod_added = Some(
-                self.all_mods
-                    .iter()
-                    .filter_map(|m| Some((m.package_id.to_lowercase(), folder_added(&m.dir_path)?)))
-                    .collect(),
-            );
-        }
-    }
-
-    /// The data for the chosen order is still loading.
-    pub fn inactive_sort_loading(&self) -> bool {
-        match self.inactive_sort {
-            s if s.needs_workshop() => self.workshop_stats_rx.is_some(),
-            InactiveSort::Size => self.mod_sizes_rx.is_some(),
-            _ => false,
-        }
-    }
-
-    /// The number the chosen order sorts `m` by (bigger first); `None` goes to the end.
-    pub fn inactive_sort_value(&self, m: &ModInfo) -> Option<u64> {
-        let remote = || {
-            let id = workshop_id_of(m)?;
-            self.workshop_stats.as_ref()?.get(&id)
-        };
-        let key = m.package_id.to_lowercase();
-        match self.inactive_sort {
-            InactiveSort::Default | InactiveSort::Name => None,
-            InactiveSort::Subscribers => remote().map(|r| r.subscriptions),
-            InactiveSort::Updated => remote().map(|r| r.time_updated),
-            InactiveSort::Size => self.mod_sizes.as_ref()?.get(&key).copied(),
-            InactiveSort::Added => self.mod_added.as_ref()?.get(&key).copied(),
-        }
-    }
-
-    /// Puts the available mods in the chosen order (stable: equal ones keep their place).
-    pub fn sort_inactive(&self, mods: &mut [&ModInfo]) {
-        match self.inactive_sort {
-            InactiveSort::Default => {}
-            InactiveSort::Name => mods.sort_by(|a, b| a.name_lower.cmp(&b.name_lower)),
-            _ => mods.sort_by_key(|m| std::cmp::Reverse(self.inactive_sort_value(m))),
         }
     }
 
@@ -3503,84 +3067,6 @@ impl App {
             "已从 {} 加载排序 — 请点击「保存排序」让游戏使用它",
             crate::ui::components::local_date_time(backup.saved_at)
         );
-    }
-
-    /// Adds a mod to the end of the load order unless it is already there (IDs are
-    /// compared case-insensitively and stored in lower case, like ModsConfig.xml does).
-    /// Returns whether it was added.
-    pub fn activate_mod(&mut self, id: &str) -> bool {
-        add_active_id(&mut self.active_mods, id)
-    }
-
-    /// "Enable All": every mod, or only the available mods the chips and the search show.
-    pub fn activate_all_mods(&mut self) {
-        let ids: Vec<String> = if self.filters_on() {
-            let game_mm = self.steam_paths.game_major_minor();
-            let query = self.mod_search_query.trim().to_lowercase();
-            self.all_mods
-                .iter()
-                .filter(|m| self.mod_shown(Some(m), &m.package_id, &query, game_mm.as_deref(), true))
-                .map(|m| m.package_id.clone())
-                .collect()
-        } else {
-            self.all_mods.iter().map(|m| m.package_id.clone()).collect()
-        };
-        for id in ids {
-            self.activate_mod(&id);
-        }
-        self.validate_deps();
-    }
-
-    /// "Disable All": every mod but Core, or only the active mods the chips and the search show.
-    pub fn deactivate_all_mods(&mut self) {
-        if self.filters_on() {
-            let game_mm = self.steam_paths.game_major_minor();
-            let query = self.active_search_query.trim().to_lowercase();
-            let shown: std::collections::HashSet<String> = self
-                .active_mods
-                .iter()
-                .filter(|id| {
-                    let m = lookup_mod(&self.mod_index, &self.all_mods, id);
-                    self.mod_shown(m, id, &query, game_mm.as_deref(), false)
-                })
-                .map(|id| id.to_lowercase())
-                .collect();
-            self.active_mods
-                .retain(|id| is_protected_package_id(id) || !shown.contains(&id.to_lowercase()));
-        } else {
-            self.active_mods.retain(|id| is_protected_package_id(id));
-        }
-        self.validate_deps();
-    }
-
-    /// Turns one mod off (incompatible pair in the dependency bar).
-    pub fn deactivate_mod(&mut self, id: &str) {
-        let before = self.active_mods.len();
-        self.active_mods.retain(|a| !a.eq_ignore_ascii_case(id));
-        if self.active_mods.len() != before {
-            self.validate_deps();
-            let name = self.mod_display_name(id);
-            self.status_message = fmt(self.i18n.get(TranslationKey::DepTurnedOff), &[&name]);
-        }
-    }
-
-    /// Puts an active mod right after another one (a dependency it has to load after), then
-    /// checks the dependencies again. The `_steam` copy of either counts as the same mod.
-    pub fn move_mod_after(&mut self, id: &str, after: &str) {
-        let same = |a: &str, b: &str| {
-            let (a, b) = (a.to_lowercase(), b.to_lowercase());
-            a == b || a.strip_suffix("_steam") == Some(&b) || b.strip_suffix("_steam") == Some(&a)
-        };
-        let Some(from) = self.active_mods.iter().position(|m| same(m, id)) else {
-            return;
-        };
-        let moved = self.active_mods.remove(from);
-        let Some(target) = self.active_mods.iter().position(|m| same(m, after)) else {
-            self.active_mods.insert(from, moved);
-            return;
-        };
-        self.active_mods.insert(target + 1, moved);
-        self.validate_deps();
     }
 
     /// Workshop IDs of the missing dependencies: from the About.xml of the mod that needs
@@ -4189,239 +3675,177 @@ impl eframe::App for App {
             .size_range(nav_w..=nav_w)
             .frame(nav_frame)
             .show(root, |ui| {
-                let t = self.i18n;
-                let title = "RimWorld Mod Manager";
-                let version = concat!("v", env!("CARGO_PKG_VERSION"));
-
-                // Logo (and the name with the version when there is room).
-                ui.horizontal(|ui| {
-                    if compact {
-                        ui.add_space((ui.available_width() - 36.0).max(0.0) / 2.0);
-                    }
-                    // The logo follows the theme: the planet in the text color, the gear in the accent.
-                    let (logo_rect, logo) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
-                    egui::Image::new(ICON_LOGO_BODY)
-                        .tint(THEME.text_primary)
-                        .paint_at(ui, logo_rect);
-                    egui::Image::new(ICON_LOGO_ACCENT)
-                        .tint(THEME.accent_cyan)
-                        .paint_at(ui, logo_rect);
-                    if compact {
-                        logo.on_hover_text(format!("{title} {version}"));
-                    } else {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            ui.label(
-                                egui::RichText::new("RimWorld")
-                                    .color(THEME.text_primary)
-                                    .size(15.0)
-                                    .strong(),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!("Mod Manager {version}"))
-                                    .color(THEME.text_muted)
-                                    .size(11.0),
-                            );
-                        });
-                    }
-                });
-                ui.add_space(14.0);
-
-                // "Play": a full-width filled button.
-                let play_label = t.get(TranslationKey::AppPlayBtn);
-                let (rect, play) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::click());
-                let fill = if play.hovered() {
-                    THEME.accent_emerald.gamma_multiply(1.15)
-                } else {
-                    THEME.accent_emerald
-                };
-                ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-                if compact {
-                    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
-                    egui::Image::new(ICON_PLAY).tint(THEME.bg_dark).paint_at(ui, icon_rect);
-                } else {
-                    let galley = ui.painter().layout_no_wrap(
-                        play_label.to_string(),
-                        egui::FontId::proportional(14.0),
-                        THEME.bg_dark,
-                    );
-                    let total = 18.0 + 8.0 + galley.size().x;
-                    let left = rect.center().x - total / 2.0;
-                    let icon_rect =
-                        egui::Rect::from_min_size(egui::pos2(left, rect.center().y - 9.0), egui::vec2(18.0, 18.0));
-                    egui::Image::new(ICON_PLAY).tint(THEME.bg_dark).paint_at(ui, icon_rect);
-                    ui.painter().galley(
-                        egui::pos2(left + 26.0, rect.center().y - galley.size().y / 2.0),
-                        galley,
-                        THEME.bg_dark,
-                    );
-                }
-                let play = play.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let play = if compact { play.on_hover_text(play_label) } else { play };
-                if play.clicked() {
-                    self.launch_game();
-                }
-
-                // A new release and a running broken-mod search, as tags under "Play".
-                let update_text = self
-                    .update_available
-                    .as_ref()
-                    .map(|l| tr!("Вышла {} →", "{} is out →", "{} 已发布 →", l.tag));
-                let bisect_text = (self.bisect.session.is_some() && !self.bisect.open).then(|| {
-                    let step = self.bisect.session.as_ref().map_or(1, |s| s.stage.answers + 1);
-                    fmt(t.get(TranslationKey::BisectHeaderTag), &[&step.to_string()])
-                });
-                if let (Some(latest), Some(text)) = (self.update_available.clone(), update_text.as_deref()) {
-                    ui.add_space(8.0);
-                    let hint = tr!(
-                        "Открыть страницу новой версии на GitHub",
-                        "Open the new version's page on GitHub",
-                        "在 GitHub 上打开新版本页面"
-                    );
-                    let hint = if compact {
-                        format!("{text}\n{hint}")
-                    } else {
-                        hint.to_string()
-                    };
-                    let shown = if compact { "↑" } else { text };
-                    if crate::ui::components::side_nav_tag(ui, shown, THEME.accent_emerald)
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        crate::ui::components::open_external(&latest.url);
-                    }
-                }
-                if let Some(text) = bisect_text.as_deref() {
-                    ui.add_space(8.0);
-                    let shown = if compact { "?" } else { text };
-                    if crate::ui::components::side_nav_tag(ui, shown, THEME.accent_amber)
-                        .on_hover_text(text)
-                        .clicked()
-                    {
-                        self.open_bisect();
-                    }
-                }
-                ui.add_space(14.0);
-
-                // The tabs; Settings goes to the bottom of the bar.
-                let name_of = move |tab: AppTab| App::tab_title(t, tab);
+                let rows = 2.0 * crate::ui::components::SIDE_NAV_ITEM_HEIGHT + 2.0;
+                let footer_height = rows + if compact { 0.0 } else { NAV_GAME_CARD_HEIGHT + 16.0 };
                 ui.spacing_mut().item_spacing.y = 2.0;
-                let groups: [(String, &[AppTab]); 2] = [
-                    (
-                        tr!("БИБЛИОТЕКА", "LIBRARY", "库").to_string(),
-                        &[AppTab::Mods, AppTab::Sets, AppTab::Saves, AppTab::Workshop],
-                    ),
-                    (
-                        tr!("ИНСТРУМЕНТЫ", "TOOLS", "工具").to_string(),
-                        &[AppTab::Translations, AppTab::Optimizer, AppTab::Analyzer],
-                    ),
-                ];
-                for (title, members) in groups {
-                    let shown: Vec<AppTab> = members.iter().copied().filter(|m| tabs.contains(m)).collect();
-                    if shown.is_empty() {
-                        continue;
-                    }
-                    crate::ui::components::side_nav_group(ui, &title, compact);
-                    for tab in shown {
-                        let icon = if tab == AppTab::Analyzer {
-                            ICON_ANALYZER
-                        } else {
-                            tab_icon(tab)
-                        };
-                        if crate::ui::components::side_nav_item(
-                            ui,
-                            icon,
-                            name_of(tab),
-                            self.current_tab == tab,
-                            compact,
-                            self.nav_count(tab),
-                        )
-                        .clicked()
-                        {
-                            self.current_tab = tab;
-                        }
-                    }
-                }
+                egui::Panel::bottom("nav_footer")
+                    .exact_size(footer_height)
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| self.render_nav_footer(ui, compact, search_label));
+                egui::ScrollArea::vertical()
+                    .id_salt("nav_items")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let t = self.i18n;
+                        let title = "RimWorld Mod Manager";
+                        let version = concat!("v", env!("CARGO_PKG_VERSION"));
 
-                // Bottom: Settings, and above it a small card with the found game.
-                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                    if crate::ui::components::side_nav_item(
-                        ui,
-                        ICON_SETTINGS,
-                        name_of(AppTab::Settings),
-                        self.current_tab == AppTab::Settings,
-                        compact,
-                        None,
-                    )
-                    .clicked()
-                    {
-                        self.current_tab = AppTab::Settings;
-                    }
-                    // Search over the whole app (also Ctrl+K), right above Settings.
-                    if crate::ui::components::side_nav_item(ui, ICON_SEARCH, search_label, false, compact, None)
-                        .clicked()
-                    {
-                        crate::ui::view_search::open(ui.ctx());
-                    }
-                    ui.add_space(12.0);
-                    if !compact {
-                        // "RimWorld 1.7" on top, the full build and the engine under it.
-                        let (version, ok) = match self.steam_paths.game_major_minor() {
-                            Some(v) => (format!("RimWorld {v}"), true),
-                            None => (
-                                tr!("Игра не найдена", "Game not found", "未找到游戏").to_string(),
-                                false,
-                            ),
+                        // Logo (and the name with the version when there is room).
+                        ui.horizontal(|ui| {
+                            if compact {
+                                ui.add_space((ui.available_width() - 36.0).max(0.0) / 2.0);
+                            }
+                            // The logo follows the theme: the planet in the text color, the gear in the accent.
+                            let (logo_rect, logo) =
+                                ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                            egui::Image::new(ICON_LOGO_BODY)
+                                .tint(THEME.text_primary)
+                                .paint_at(ui, logo_rect);
+                            egui::Image::new(ICON_LOGO_ACCENT)
+                                .tint(THEME.accent_cyan)
+                                .paint_at(ui, logo_rect);
+                            if compact {
+                                logo.on_hover_text(format!("{title} {version}"));
+                            } else {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                    ui.label(
+                                        egui::RichText::new("RimWorld")
+                                            .color(THEME.text_primary)
+                                            .size(15.0)
+                                            .strong(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("Mod Manager {version}"))
+                                            .color(THEME.text_muted)
+                                            .size(11.0),
+                                    );
+                                });
+                            }
+                        });
+                        ui.add_space(14.0);
+
+                        // "Play": a full-width filled button.
+                        let play_label = t.get(TranslationKey::AppPlayBtn);
+                        let (rect, play) =
+                            ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::click());
+                        let fill = if play.hovered() {
+                            THEME.accent_emerald.gamma_multiply(1.15)
+                        } else {
+                            THEME.accent_emerald
                         };
-                        // Its own top-down box: a frame laid out bottom-up gets its margins wrong.
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), 48.0),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                egui::Frame::NONE
-                                    .fill(THEME.bg_dark)
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(10, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            let (dot, _) =
-                                                ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                                            ui.painter().circle_filled(
-                                                dot.center(),
-                                                4.0,
-                                                if ok { THEME.accent_emerald } else { THEME.accent_amber },
-                                            );
-                                            ui.vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 0.0;
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(version)
-                                                            .color(THEME.text_primary)
-                                                            .size(12.0),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                if ok {
-                                                    let build =
-                                                        self.steam_paths.game_version.clone().unwrap_or_default();
-                                                    let line = format!("{build} · {}", self.steam_paths.engine.label());
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(line)
-                                                                .color(THEME.text_muted)
-                                                                .size(11.0),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                }
-                                            });
-                                        });
-                                    });
-                            },
-                        );
-                    }
-                });
+                        ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+                        if compact {
+                            let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+                            egui::Image::new(ICON_PLAY).tint(THEME.bg_dark).paint_at(ui, icon_rect);
+                        } else {
+                            let galley = ui.painter().layout_no_wrap(
+                                play_label.to_string(),
+                                egui::FontId::proportional(14.0),
+                                THEME.bg_dark,
+                            );
+                            let total = 18.0 + 8.0 + galley.size().x;
+                            let left = rect.center().x - total / 2.0;
+                            let icon_rect = egui::Rect::from_min_size(
+                                egui::pos2(left, rect.center().y - 9.0),
+                                egui::vec2(18.0, 18.0),
+                            );
+                            egui::Image::new(ICON_PLAY).tint(THEME.bg_dark).paint_at(ui, icon_rect);
+                            ui.painter().galley(
+                                egui::pos2(left + 26.0, rect.center().y - galley.size().y / 2.0),
+                                galley,
+                                THEME.bg_dark,
+                            );
+                        }
+                        let play = play.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let play = if compact { play.on_hover_text(play_label) } else { play };
+                        if play.clicked() {
+                            self.launch_game();
+                        }
+
+                        // A new release and a running broken-mod search, as tags under "Play".
+                        let update_text = self
+                            .update_available
+                            .as_ref()
+                            .map(|l| tr!("Вышла {} →", "{} is out →", "{} 已发布 →", l.tag));
+                        let bisect_text = (self.bisect.session.is_some() && !self.bisect.open).then(|| {
+                            let step = self.bisect.session.as_ref().map_or(1, |s| s.stage.answers + 1);
+                            fmt(t.get(TranslationKey::BisectHeaderTag), &[&step.to_string()])
+                        });
+                        if let (Some(latest), Some(text)) = (self.update_available.clone(), update_text.as_deref()) {
+                            ui.add_space(8.0);
+                            let hint = tr!(
+                                "Открыть страницу новой версии на GitHub",
+                                "Open the new version's page on GitHub",
+                                "在 GitHub 上打开新版本页面"
+                            );
+                            let hint = if compact {
+                                format!("{text}\n{hint}")
+                            } else {
+                                hint.to_string()
+                            };
+                            let shown = if compact { "↑" } else { text };
+                            if crate::ui::components::side_nav_tag(ui, shown, THEME.accent_emerald)
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                crate::ui::components::open_external(&latest.url);
+                            }
+                        }
+                        if let Some(text) = bisect_text.as_deref() {
+                            ui.add_space(8.0);
+                            let shown = if compact { "?" } else { text };
+                            if crate::ui::components::side_nav_tag(ui, shown, THEME.accent_amber)
+                                .on_hover_text(text)
+                                .clicked()
+                            {
+                                self.open_bisect();
+                            }
+                        }
+                        ui.add_space(14.0);
+
+                        // The tabs; Settings goes to the bottom of the bar.
+                        let name_of = move |tab: AppTab| App::tab_title(t, tab);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let groups: [(String, &[AppTab]); 2] = [
+                            (
+                                tr!("БИБЛИОТЕКА", "LIBRARY", "库").to_string(),
+                                &[AppTab::Mods, AppTab::Sets, AppTab::Saves, AppTab::Workshop],
+                            ),
+                            (
+                                tr!("ИНСТРУМЕНТЫ", "TOOLS", "工具").to_string(),
+                                &[AppTab::Translations, AppTab::Optimizer, AppTab::Analyzer],
+                            ),
+                        ];
+                        for (title, members) in groups {
+                            let shown: Vec<AppTab> = members.iter().copied().filter(|m| tabs.contains(m)).collect();
+                            if shown.is_empty() {
+                                continue;
+                            }
+                            crate::ui::components::side_nav_group(ui, &title, compact);
+                            for tab in shown {
+                                let icon = if tab == AppTab::Analyzer {
+                                    ICON_ANALYZER
+                                } else {
+                                    tab_icon(tab)
+                                };
+                                if crate::ui::components::side_nav_item(
+                                    ui,
+                                    icon,
+                                    name_of(tab),
+                                    self.current_tab == tab,
+                                    compact,
+                                    self.nav_count(tab),
+                                )
+                                .clicked()
+                                {
+                                    self.current_tab = tab;
+                                }
+                            }
+                        }
+                    });
             });
 
         // Status bar (28 px): last status on the left, game version on the right.
@@ -4530,7 +3954,82 @@ impl eframe::App for App {
     }
 }
 
+const NAV_GAME_CARD_HEIGHT: f32 = 48.0;
+
 impl App {
+    fn render_nav_footer(&mut self, ui: &mut egui::Ui, compact: bool, search_label: &str) {
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            if crate::ui::components::side_nav_item(
+                ui,
+                ICON_SETTINGS,
+                Self::tab_title(self.i18n, AppTab::Settings),
+                self.current_tab == AppTab::Settings,
+                compact,
+                None,
+            )
+            .clicked()
+            {
+                self.current_tab = AppTab::Settings;
+            }
+            // Search over the whole app (also Ctrl+K), right above Settings.
+            if crate::ui::components::side_nav_item(ui, ICON_SEARCH, search_label, false, compact, None).clicked() {
+                crate::ui::view_search::open(ui.ctx());
+            }
+            if !compact {
+                ui.add_space(12.0);
+                // "RimWorld 1.7" on top, the full build and the engine under it.
+                let (version, ok) = match self.steam_paths.game_major_minor() {
+                    Some(v) => (format!("RimWorld {v}"), true),
+                    None => (
+                        tr!("Игра не найдена", "Game not found", "未找到游戏").to_string(),
+                        false,
+                    ),
+                };
+                // Its own top-down box: a frame laid out bottom-up gets its margins wrong.
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), NAV_GAME_CARD_HEIGHT),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        egui::Frame::NONE
+                            .fill(THEME.bg_dark)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                                    ui.painter().circle_filled(
+                                        dot.center(),
+                                        4.0,
+                                        if ok { THEME.accent_emerald } else { THEME.accent_amber },
+                                    );
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(version).color(THEME.text_primary).size(12.0),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if ok {
+                                            let build = self.steam_paths.game_version.clone().unwrap_or_default();
+                                            let line = format!("{build} · {}", self.steam_paths.engine.label());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(line).color(THEME.text_muted).size(11.0),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    });
+                                });
+                            });
+                    },
+                );
+            }
+        });
+    }
+
     /// Modal window: lists the mods that will be unsubscribed and moved to the Recycle Bin.
     fn render_delete_confirmation(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_delete.as_ref() else {
@@ -5361,34 +4860,6 @@ mod tests {
     }
 
     #[test]
-    fn undo_redo_of_the_active_list() {
-        let list = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let mut h = ActiveHistory::default();
-        assert_eq!(h.observe(&list(&["a"])), None, "the first look only remembers");
-        assert_eq!(h.observe(&list(&["a"])), None);
-        assert_eq!(h.observe(&list(&["a", "b"])), Some(list(&["a"])));
-        h.observe(&list(&["b", "a"]));
-
-        let back = h.undo(&list(&["b", "a"])).unwrap();
-        assert_eq!(back, list(&["a", "b"]));
-        assert_eq!(h.observe(&back), None, "undo itself is not a new step");
-        assert_eq!(h.undo(&back), Some(list(&["a"])));
-        assert_eq!(h.undo(&list(&["a"])), None);
-        assert_eq!(h.redo(&list(&["a"])), Some(list(&["a", "b"])));
-        // A new edit drops what could be redone.
-        h.observe(&list(&["a", "b", "c"]));
-        assert_eq!(h.redo(&list(&["a", "b", "c"])), None);
-
-        // A list read from disk is not an edit.
-        h.settle(&list(&["x"]));
-        assert_eq!(h.observe(&list(&["x"])), None);
-        for i in 0..150 {
-            h.observe(&[i.to_string()]);
-        }
-        assert_eq!(h.undo.len(), ActiveHistory::MAX_STEPS);
-    }
-
-    #[test]
     fn mods_the_last_save_needs() {
         let list = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let before = list(&["Ludeon.RimWorld", "a.mod", "B.Mod", "c.mod"]);
@@ -5602,6 +5073,58 @@ mod tests {
     }
 
     #[test]
+    fn bulk_mod_actions_use_each_lists_search_and_the_shared_chips() {
+        let (mut app, config) = app_in("bulk_mod_actions");
+        let core = "ludeon.rimworld";
+        let local = "test.local";
+        let workshop = "test.workshop";
+        let active_copy = "test.copy_steam";
+        app.all_mods = vec![
+            ModInfo {
+                author: "Match".into(),
+                origin: crate::models::ModOrigin::Local,
+                ..with_deps(local, &[])
+            },
+            ModInfo {
+                origin: crate::models::ModOrigin::Workshop,
+                ..with_deps(workshop, &[])
+            },
+            with_deps("test.copy", &[]),
+        ];
+        app.rebuild_mod_index();
+        app.active_mods = ids(&[core, active_copy]);
+
+        app.mod_search_query = " MATCH ".into();
+        assert!(app.available_mods_filtered());
+        assert!(!app.active_mods_filtered());
+        app.activate_all_mods();
+        assert_eq!(app.active_mods, ids(&[core, active_copy, local]));
+
+        app.active_search_query = " local ".into();
+        app.active_mods.push(workshop.into());
+        app.deactivate_all_mods();
+        assert_eq!(app.active_mods, ids(&[core, active_copy, workshop]));
+
+        app.filter_workshop = true;
+        app.active_mods.retain(|id| id != workshop);
+        app.activate_all_mods();
+        assert_eq!(app.active_mods, ids(&[core, active_copy]));
+        app.mod_search_query.clear();
+        app.activate_all_mods();
+        assert_eq!(app.active_mods, ids(&[core, active_copy, workshop]));
+
+        app.active_search_query.clear();
+        app.deactivate_all_mods();
+        assert_eq!(app.active_mods, ids(&[core, active_copy]));
+        app.filter_workshop = false;
+        app.activate_all_mods();
+        assert_eq!(app.active_mods, ids(&[core, active_copy, local, workshop]));
+        app.deactivate_all_mods();
+        assert_eq!(app.active_mods, ids(&[core]));
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
     fn move_one_mod_down_and_up() {
         let mut active = ids(&["a", "b", "c", "d"]);
         // "a" dropped between "c" and "d" (before index 3)
@@ -5797,8 +5320,17 @@ mod tests {
         assert!(app.save_config());
         assert_eq!(read_active_mods(&config).unwrap(), ["ludeon.rimworld", "b.mod"]);
 
+        // The first scan of a new file can fail before it ever tries to read the config.
+        app.active_mods = ids(&["ludeon.rimworld", "of.the.other.file"]);
+        app.reload_active_from_disk = true;
+        assert!(app.config_unread.is_none());
+        assert!(!app.save_config());
+        assert_eq!(read_active_mods(&config).unwrap(), ["ludeon.rimworld", "b.mod"]);
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "of.the.other.file"]);
+
         // Core out of the list (whatever took it out): the file stays as it is.
         let saved = std::fs::read_to_string(&config).unwrap();
+        app.apply_rescan(scanned(&[]));
         app.active_mods.clear();
         assert!(!app.save_config());
         assert_eq!(std::fs::read_to_string(&config).unwrap(), saved);
@@ -5890,6 +5422,61 @@ mod tests {
             assert!(app.rescan_again);
             let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
         }
+    }
+
+    #[test]
+    fn a_scan_from_the_old_paths_cannot_update_the_new_config_or_open_the_bisect() {
+        let (mut app, config) = app_in("scan_path_change");
+        let new_config = config.with_file_name("new.xml");
+        let workshop = config.parent().unwrap().join("Workshop");
+        let about = workshop.join("123456").join("About");
+        std::fs::create_dir_all(&about).unwrap();
+        std::fs::write(
+            about.join("About.xml"),
+            "<ModMetaData><name>New Mod</name><packageId>test.new</packageId></ModMetaData>",
+        )
+        .unwrap();
+        let text = config_text(&["ludeon.rimworld", "123456"]);
+        std::fs::write(&new_config, &text).unwrap();
+        app.active_mods = ids(&["ludeon.rimworld", "test.old"]);
+        app.bisect.open_after_scan = true;
+        app.bisect.open = false;
+
+        let (old_tx, old_rx) = channel();
+        app.rescan_rx = Some(old_rx);
+        app.set_workshop_path(workshop);
+        app.set_mods_config_path(new_config.clone());
+        assert!(!app.save_config());
+        assert_eq!(std::fs::read_to_string(&new_config).unwrap(), text);
+
+        let obsolete = ModInfo {
+            dir_path: PathBuf::from("old-workshop").join("123456"),
+            ..with_deps("test.obsolete", &[])
+        };
+        old_tx.send(scanned(&[obsolete])).unwrap();
+        app.poll_rescan();
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "test.old"]);
+        assert!(app.find_mod("test.obsolete").is_none());
+        assert!(app.bisect.open_after_scan && !app.bisect.open);
+        assert!(app.reload_active_from_disk);
+        assert!(!app.save_config());
+        assert_eq!(std::fs::read_to_string(&new_config).unwrap(), text);
+
+        let fresh = app
+            .rescan_rx
+            .take()
+            .expect("queued scan")
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        let (new_tx, new_rx) = channel();
+        new_tx.send(fresh).unwrap();
+        app.rescan_rx = Some(new_rx);
+        app.poll_rescan();
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "test.new"]);
+        assert!(app.find_mod("test.new").is_some());
+        assert!(!app.bisect.open_after_scan && app.bisect.open);
+        assert!(!app.is_rescanning());
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
     }
 
     #[test]

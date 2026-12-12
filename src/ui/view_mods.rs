@@ -5,8 +5,7 @@ use super::components::*;
 use super::icons::*;
 use super::theme::THEME;
 use crate::app::{
-    dlc_name, is_official_content, lookup_mod, passes_category_filter, required_dlcs, workshop_id_of, App, DeleteKind,
-    DropTarget, ModDrag,
+    dlc_name, is_official_content, lookup_mod, required_dlcs, workshop_id_of, App, DeleteKind, DropTarget, ModDrag,
 };
 use crate::categories::ModCategory;
 use crate::dependencies::DependencyProblem;
@@ -547,6 +546,287 @@ fn unclip_edges(ui: &mut Ui) {
     ui.set_clip_rect(clip);
 }
 
+fn render_dependency_alert(app: &mut App, ui: &mut Ui) {
+    let details_id = ui.make_persistent_id("dependency_alert_details");
+    if !app.dependency_alert_shown() {
+        ui.data_mut(|data| data.remove::<bool>(details_id));
+        return;
+    }
+
+    let t = app.i18n;
+    let report = &app.dependency_report;
+    let missing = report.missing_count();
+    let order = report.order_count();
+    let incompatible = report.incompatible_count();
+    let both_copies = report.both_copies().len();
+    let auto_fix = report.auto_fixable();
+    let mut counts: Vec<_> = [
+        (missing, t.get(TranslationKey::DepMissing)),
+        (report.disabled_count(), t.get(TranslationKey::DepDisabled)),
+        (order, t.get(TranslationKey::DepWrongOrder)),
+        (incompatible, t.get(TranslationKey::DepIncompatible)),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, label)| format!("{label}: {count}"))
+    .collect();
+    if both_copies > 0 {
+        counts.push(crate::i18n::tr!(
+            "Включены дважды: {}",
+            "Enabled twice: {}",
+            "重复启用：{}",
+            both_copies
+        ));
+    }
+    let summary = format!("{} · {}", t.get(TranslationKey::TabDependencies), counts.join(" · "));
+    let downloadable = app.missing_dependency_workshop_ids().len();
+    let has_details = missing + order + incompatible + both_copies > 0;
+    let mut details = ui.data_mut(|data| data.get_temp::<bool>(details_id));
+
+    card_container(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.add(svg_icon(ICON_STATUS_WARNING, Vec2::splat(18.0), THEME.accent_amber));
+            ui.label(egui::RichText::new(summary).color(THEME.accent_amber).strong());
+            if auto_fix && secondary_button(ui, t.get(TranslationKey::BtnAutoFixDependencies)).clicked() {
+                app.auto_fix_dependencies();
+                details = app.dependency_alert_shown().then_some(true);
+            }
+            if has_details && (details.is_some() || !auto_fix) {
+                let expanded = details == Some(true);
+                let label = if expanded {
+                    crate::i18n::tr!("Свернуть подробности", "Hide details", "收起详情")
+                } else {
+                    t.get(TranslationKey::SetsDetails)
+                };
+                if secondary_button(ui, label).clicked() {
+                    details = Some(!expanded);
+                }
+            }
+            if downloadable > 0 {
+                let label = fmt(t.get(TranslationKey::DepDownloadMissing), &[&downloadable.to_string()]);
+                if button_if(ui, !app.steam_busy(), Some(ICON_STEAM), &label, ButtonStyle::Primary)
+                    .on_hover_text(t.get(TranslationKey::DepDownloadMissingHint))
+                    .clicked()
+                {
+                    app.download_missing_dependencies();
+                }
+            }
+            if secondary_button(ui, t.get(TranslationKey::DepIgnore))
+                .on_hover_text(t.get(TranslationKey::DepIgnoreHint))
+                .clicked()
+            {
+                app.ignore_dependency_alert();
+                details = None;
+            }
+        });
+        if details == Some(true) && app.dependency_alert_shown() {
+            let max_height = (ui.available_height() * 0.25).clamp(48.0, 144.0);
+            egui::ScrollArea::vertical()
+                .id_salt("dependency_alert_rows")
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| render_dependency_details(app, ui));
+        }
+    });
+    ui.data_mut(|data| match details {
+        Some(expanded) => {
+            data.insert_temp(details_id, expanded);
+        }
+        None => data.remove::<bool>(details_id),
+    });
+    ui.add_space(4.0);
+}
+
+fn render_dependency_details(app: &mut App, ui: &mut Ui) {
+    let t = app.i18n;
+    // Each incompatible pair, with a button to turn off either mod.
+    let mut turn_off: Option<String> = None;
+    for ((a_id, a_name), (b_id, b_name)) in app.dependency_report.incompatible_pairs().into_iter().take(5) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.label(
+                egui::RichText::new(fmt(t.get(TranslationKey::DepIncompatiblePair), &[&a_name, &b_name]))
+                    .color(THEME.text_secondary)
+                    .size(12.0),
+            );
+            for (id, name) in [(&a_id, &a_name), (&b_id, &b_name)] {
+                if small_button(
+                    ui,
+                    &fmt(t.get(TranslationKey::DepTurnOff), &[&short_name(name, 28)]),
+                    ButtonStyle::Secondary,
+                )
+                .on_hover_text(id.as_str())
+                .clicked()
+                {
+                    turn_off = Some(id.clone());
+                }
+            }
+        });
+    }
+    // Both copies of a mod on: the game itself turns the Workshop one off when it starts.
+    for (steam_id, name) in app.dependency_report.both_copies().into_iter().take(5) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.label(
+                egui::RichText::new(crate::i18n::tr!(
+                    "Включены обе копии «{}», из папки Mods и из Workshop: игра при запуске выключит копию из Workshop",
+                    "Both copies of \"{}\" are on, from the Mods folder and from the Workshop: the game turns the Workshop one off when it starts",
+                    "「{}」的两个副本都已启用（Mods 文件夹和创意工坊）：游戏启动时会关闭创意工坊副本",
+                    name
+                ))
+                .color(THEME.text_secondary)
+                .size(12.0),
+            )
+            .on_hover_text(steam_id.as_str());
+            if small_button(
+                ui,
+                crate::i18n::tr!("Выключить копию из Workshop", "Turn the Workshop copy off", "关闭创意工坊副本"),
+                ButtonStyle::Primary,
+            )
+            .clicked()
+            {
+                turn_off = Some(steam_id.clone());
+            }
+        });
+    }
+    // Dependencies that aren't installed: auto-fix can't enable them. The player
+    // installs the mod (the Workshop database finds some, button above) or turns off
+    // the mod that needs it — often a translation of a mod that isn't in the list.
+    let missing = app.dependency_report.missing_list();
+    let mut find: Option<(Option<String>, String)> = None;
+    for dep in missing.iter().take(5) {
+        // The name the player can look up (About.xml, the Workshop database, else the ID);
+        // the ID itself on hover.
+        let required = dep.required_name(app.workshop_index.as_deref());
+        let workshop_id = dep.required_info.workshop_id.clone().or_else(|| {
+            app.workshop_index
+                .as_ref()
+                .and_then(|idx| idx.lookup(&dep.required_id, None))
+                .map(str::to_string)
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.label(
+                egui::RichText::new(fmt(
+                    t.get(TranslationKey::DepMissingPair),
+                    &[&dep.dependent_name, &format!("«{required}»")],
+                ))
+                .color(THEME.text_secondary)
+                .size(12.0),
+            )
+            .on_hover_text(format!("packageId: {}", dep.required_id));
+            // About.xml names it, but not in full: the game itself says nothing about it.
+            if dep.game_ignores {
+                ui.label(
+                    egui::RichText::new(crate::i18n::tr!(
+                        "(игра это не проверяет)",
+                        "(the game doesn't check this)",
+                        "（游戏不检查此项）"
+                    ))
+                    .color(THEME.text_muted)
+                    .size(12.0),
+                )
+                .on_hover_text(crate::i18n::tr!(
+                    "В About.xml мода эта зависимость записана не полностью: нет названия, ссылки на Workshop или ссылки для скачивания. Такую зависимость игра пропускает и в своём списке модов не показывает. Мод она всё равно может требовать на деле.",
+                    "The mod's About.xml doesn't name this dependency in full: it has no name, Workshop link or download link. The game skips such a dependency and doesn't show it in its mod list. The mod may need it all the same.",
+                    "该模组的 About.xml 没有完整写出这个依赖：缺少名称、创意工坊链接或下载链接。游戏会跳过这样的依赖，也不会在模组列表中显示。但模组实际上可能仍然需要它。"
+                ));
+            }
+            // On the Workshop: its page when the ID is known, else a search by the name.
+            if small_button(
+                ui,
+                crate::i18n::tr!("Найти в Workshop", "Find on the Workshop", "在创意工坊中查找"),
+                ButtonStyle::Primary,
+            )
+            .clicked()
+            {
+                find = Some((workshop_id.clone(), required.to_string()));
+            }
+            if small_button(
+                ui,
+                &fmt(
+                    t.get(TranslationKey::DepTurnOff),
+                    &[&short_name(&dep.dependent_name, 28)],
+                ),
+                ButtonStyle::Secondary,
+            )
+            .on_hover_text(dep.dependent_id.as_str())
+            .clicked()
+            {
+                turn_off = Some(dep.dependent_id.clone());
+            }
+        });
+    }
+    match find {
+        Some((Some(id), _)) => open_in_workshop_tab(ui.ctx(), &id),
+        Some((None, name)) => {
+            app.workshop.search = name;
+            app.current_tab = crate::app::AppTab::Workshop;
+            app.search_workshop_tab();
+        }
+        None => {}
+    }
+    // Mods above a dependency they need: which ones, and a button that puts each right
+    // after its dependency (the sort does it too, this is for the one pair).
+    // Mods above a dependency they need: which ones, and a button that puts each right
+    // after its dependency (the sort does it too, this is for the one pair).
+    let order = app.dependency_report.order_list();
+    let mut move_after: Option<(String, String)> = None;
+    for (dep_id, dep_name, req_id, req_name) in order.iter().take(5) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.label(
+                egui::RichText::new(crate::i18n::tr!(
+                    "«{}» стоит выше «{}», а должен грузиться после него",
+                    "\"{}\" is above \"{}\" but has to load after it",
+                    "「{}」在「{}」之上，但应在其后加载",
+                    dep_name,
+                    req_name
+                ))
+                .color(THEME.text_secondary)
+                .size(12.0),
+            )
+            .on_hover_text(format!(
+                "{dep_id} → {req_id}\n\n{}",
+                crate::i18n::tr!(
+                    "Сама игра порядок зависимостей не проверяет, только loadAfter и loadBefore. Но мод, загруженный раньше того, что ему нужно, часто работает с ошибками.",
+                    "The game itself doesn't check the order of dependencies, only loadAfter and loadBefore. But a mod loaded before what it needs often runs into errors.",
+                    "游戏本身不检查前置的顺序，只检查 loadAfter 和 loadBefore。但先于其前置加载的模组常常会出错。"
+                )
+            ));
+            if small_button(
+                ui,
+                crate::i18n::tr!("Поставить после", "Move after it", "移到其后"),
+                ButtonStyle::Primary,
+            )
+            .clicked()
+            {
+                move_after = Some((dep_id.clone(), req_id.clone()));
+            }
+        });
+    }
+    if let Some((dep_id, req_id)) = move_after {
+        app.move_mod_after(&dep_id, &req_id);
+    }
+    if missing.len() > 5 {
+        ui.label(
+            egui::RichText::new(fmt(
+                t.get(TranslationKey::DepMoreMissing),
+                &[&(missing.len() - 5).to_string()],
+            ))
+            .color(THEME.text_muted)
+            .size(12.0),
+        );
+    }
+    if let Some(id) = turn_off {
+        app.deactivate_mod(&id);
+    }
+}
+
 /// Toolbar, filters and the two lists. `side`: the details are in the strip on the right,
 /// so the active list gets no card under it.
 fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
@@ -567,15 +847,16 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
         let unsaved = app.has_unsaved_changes();
         let unsaved_text = crate::i18n::tr!("● не сохранено", "● unsaved", "● 未保存");
         let scanning = app.is_rescanning();
+        let available_filtered = app.available_mods_filtered();
+        let active_filtered = app.active_mods_filtered();
         let mut library: Vec<(egui::ImageSource<'static>, &str)> = vec![
             (ICON_REFRESH, t.get(TranslationKey::BtnRescanMods)),
-            // With a chip filter on they act on the shown mods only, and say so.
-            if app.filters_on() {
+            if available_filtered {
                 (ICON_CHECK_ALL, t.get(TranslationKey::BtnEnableShown))
             } else {
                 (ICON_CHECK_ALL, t.get(TranslationKey::BtnEnableAll))
             },
-            if app.filters_on() {
+            if active_filtered {
                 (ICON_X_ALL, t.get(TranslationKey::BtnDisableShown))
             } else {
                 (ICON_X_ALL, t.get(TranslationKey::BtnDisableAll))
@@ -666,7 +947,7 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
             let clicked = ui
                 .add_enabled_ui(!busy, |ui| {
                     let resp = secondary_button_icon(ui, icon.clone(), label);
-                    let shown_only = (i == 1 || i == 2) && app.filters_on();
+                    let shown_only = (i == 1 && available_filtered) || (i == 2 && active_filtered);
                     let hint = if i == 3 {
                         t.get(TranslationKey::UpdatesBtnHint)
                     } else if shown_only {
@@ -724,262 +1005,7 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
 
     ui.add_space(8.0);
 
-    // Conflict & Dependency Alert Bar (if any problems detected)
-    if app.dependency_alert_shown() {
-        let missing = app.dependency_report.missing_count();
-        let disabled = app.dependency_report.disabled_count();
-        let order = app.dependency_report.order_count();
-        let incompatible = app.dependency_report.incompatible_count();
-        let both_copies = app.dependency_report.both_copies().len();
-
-        card_container(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(svg_icon(ICON_STATUS_WARNING, Vec2::splat(18.0), THEME.accent_amber));
-                ui.vertical(|ui| {
-                    let mut summary = format!(
-                        "{}: {} {}, {} {}, {} {}",
-                        t.get(TranslationKey::TabDependencies),
-                        missing,
-                        t.get(TranslationKey::DepMissing),
-                        disabled,
-                        t.get(TranslationKey::DepDisabled),
-                        order,
-                        t.get(TranslationKey::DepWrongOrder)
-                    );
-                    if incompatible > 0 {
-                        summary.push_str(&format!(
-                            ", {} {}",
-                            incompatible,
-                            t.get(TranslationKey::DepIncompatible)
-                        ));
-                    }
-                    if both_copies > 0 {
-                        summary.push_str(&crate::i18n::tr!(
-                            ", {} включены дважды",
-                            ", {} on twice",
-                            "，{} 个重复启用",
-                            both_copies
-                        ));
-                    }
-                    ui.label(egui::RichText::new(summary).color(THEME.accent_amber).strong());
-                });
-                // Auto-fix only when it has something to do: incompatible mods are the
-                // player's choice (buttons below). Missing mods the Workshop database knows
-                // are downloaded in one go.
-                let auto_fix = app.dependency_report.auto_fixable();
-                let downloadable = app.missing_dependency_workshop_ids().len();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // "Ignore": the alert is gone until the next sort or a new problem.
-                    if secondary_button(ui, t.get(TranslationKey::DepIgnore))
-                        .on_hover_text(t.get(TranslationKey::DepIgnoreHint))
-                        .clicked()
-                    {
-                        app.ignore_dependency_alert();
-                    }
-                    if auto_fix && secondary_button(ui, t.get(TranslationKey::BtnAutoFixDependencies)).clicked() {
-                        app.auto_fix_dependencies();
-                    }
-                    if downloadable > 0 {
-                        let label = fmt(t.get(TranslationKey::DepDownloadMissing), &[&downloadable.to_string()]);
-                        let busy = app.steam_busy();
-                        if ui
-                            .add_enabled_ui(!busy, |ui| primary_button_icon(ui, ICON_STEAM, &label))
-                            .inner
-                            .on_hover_text(t.get(TranslationKey::DepDownloadMissingHint))
-                            .clicked()
-                        {
-                            app.download_missing_dependencies();
-                        }
-                    }
-                });
-            });
-            // Each incompatible pair, with a button to turn off either mod.
-            let mut turn_off: Option<String> = None;
-            for ((a_id, a_name), (b_id, b_name)) in app.dependency_report.incompatible_pairs().into_iter().take(5) {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    ui.label(
-                        egui::RichText::new(fmt(t.get(TranslationKey::DepIncompatiblePair), &[&a_name, &b_name]))
-                            .color(THEME.text_secondary)
-                            .size(12.0),
-                    );
-                    for (id, name) in [(&a_id, &a_name), (&b_id, &b_name)] {
-                        if small_button(
-                            ui,
-                            &fmt(t.get(TranslationKey::DepTurnOff), &[&short_name(name, 28)]),
-                            ButtonStyle::Secondary,
-                        )
-                        .on_hover_text(id.as_str())
-                        .clicked()
-                        {
-                            turn_off = Some(id.clone());
-                        }
-                    }
-                });
-            }
-            // Both copies of a mod on: the game itself turns the Workshop one off when it starts.
-            for (steam_id, name) in app.dependency_report.both_copies().into_iter().take(5) {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr!(
-                            "Включены обе копии «{}», из папки Mods и из Workshop: игра при запуске выключит копию из Workshop",
-                            "Both copies of \"{}\" are on, from the Mods folder and from the Workshop: the game turns the Workshop one off when it starts",
-                            "「{}」的两个副本都已启用（Mods 文件夹和创意工坊）：游戏启动时会关闭创意工坊副本",
-                            name
-                        ))
-                        .color(THEME.text_secondary)
-                        .size(12.0),
-                    )
-                    .on_hover_text(steam_id.as_str());
-                    if small_button(
-                        ui,
-                        crate::i18n::tr!("Выключить копию из Workshop", "Turn the Workshop copy off", "关闭创意工坊副本"),
-                        ButtonStyle::Primary,
-                    )
-                    .clicked()
-                    {
-                        turn_off = Some(steam_id.clone());
-                    }
-                });
-            }
-            // Dependencies that aren't installed: auto-fix can't enable them. The player
-            // installs the mod (the Workshop database finds some, button above) or turns off
-            // the mod that needs it — often a translation of a mod that isn't in the list.
-            let missing = app.dependency_report.missing_list();
-            let mut find: Option<(Option<String>, String)> = None;
-            for dep in missing.iter().take(5) {
-                // The name the player can look up (About.xml, the Workshop database, else the ID);
-                // the ID itself on hover.
-                let required = dep.required_name(app.workshop_index.as_deref());
-                let workshop_id = dep.required_info.workshop_id.clone().or_else(|| {
-                    app.workshop_index
-                        .as_ref()
-                        .and_then(|idx| idx.lookup(&dep.required_id, None))
-                        .map(str::to_string)
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    ui.label(
-                        egui::RichText::new(fmt(
-                            t.get(TranslationKey::DepMissingPair),
-                            &[&dep.dependent_name, &format!("«{required}»")],
-                        ))
-                        .color(THEME.text_secondary)
-                        .size(12.0),
-                    )
-                    .on_hover_text(format!("packageId: {}", dep.required_id));
-                    // About.xml names it, but not in full: the game itself says nothing about it.
-                    if dep.game_ignores {
-                        ui.label(
-                            egui::RichText::new(crate::i18n::tr!(
-                                "(игра это не проверяет)",
-                                "(the game doesn't check this)",
-                                "（游戏不检查此项）"
-                            ))
-                            .color(THEME.text_muted)
-                            .size(12.0),
-                        )
-                        .on_hover_text(crate::i18n::tr!(
-                            "В About.xml мода эта зависимость записана не полностью: нет названия, ссылки на Workshop или ссылки для скачивания. Такую зависимость игра пропускает и в своём списке модов не показывает. Мод она всё равно может требовать на деле.",
-                            "The mod's About.xml doesn't name this dependency in full: it has no name, Workshop link or download link. The game skips such a dependency and doesn't show it in its mod list. The mod may need it all the same.",
-                            "该模组的 About.xml 没有完整写出这个依赖：缺少名称、创意工坊链接或下载链接。游戏会跳过这样的依赖，也不会在模组列表中显示。但模组实际上可能仍然需要它。"
-                        ));
-                    }
-                    // On the Workshop: its page when the ID is known, else a search by the name.
-                    if small_button(
-                        ui,
-                        crate::i18n::tr!("Найти в Workshop", "Find on the Workshop", "在创意工坊中查找"),
-                        ButtonStyle::Primary,
-                    )
-                    .clicked()
-                    {
-                        find = Some((workshop_id.clone(), required.to_string()));
-                    }
-                    if small_button(
-                        ui,
-                        &fmt(
-                            t.get(TranslationKey::DepTurnOff),
-                            &[&short_name(&dep.dependent_name, 28)],
-                        ),
-                        ButtonStyle::Secondary,
-                    )
-                    .on_hover_text(dep.dependent_id.as_str())
-                    .clicked()
-                    {
-                        turn_off = Some(dep.dependent_id.clone());
-                    }
-                });
-            }
-            match find {
-                Some((Some(id), _)) => open_in_workshop_tab(ui.ctx(), &id),
-                Some((None, name)) => {
-                    app.workshop.search = name;
-                    app.current_tab = crate::app::AppTab::Workshop;
-                    app.search_workshop_tab();
-                }
-                None => {}
-            }
-            // Mods above a dependency they need: which ones, and a button that puts each right
-            // after its dependency (the sort does it too, this is for the one pair).
-            let order = app.dependency_report.order_list();
-            let mut move_after: Option<(String, String)> = None;
-            for (dep_id, dep_name, req_id, req_name) in order.iter().take(5) {
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr!(
-                            "«{}» стоит выше «{}», а должен грузиться после него",
-                            "\"{}\" is above \"{}\" but has to load after it",
-                            "「{}」在「{}」之上，但应在其后加载",
-                            dep_name,
-                            req_name
-                        ))
-                        .color(THEME.text_secondary)
-                        .size(12.0),
-                    )
-                    .on_hover_text(format!(
-                        "{dep_id} → {req_id}\n\n{}",
-                        crate::i18n::tr!(
-                            "Сама игра порядок зависимостей не проверяет, только loadAfter и loadBefore. Но мод, загруженный раньше того, что ему нужно, часто работает с ошибками.",
-                            "The game itself doesn't check the order of dependencies, only loadAfter and loadBefore. But a mod loaded before what it needs often runs into errors.",
-                            "游戏本身不检查前置的顺序，只检查 loadAfter 和 loadBefore。但先于其前置加载的模组常常会出错。"
-                        )
-                    ));
-                    if small_button(
-                        ui,
-                        crate::i18n::tr!("Поставить после", "Move after it", "移到其后"),
-                        ButtonStyle::Primary,
-                    )
-                    .clicked()
-                    {
-                        move_after = Some((dep_id.clone(), req_id.clone()));
-                    }
-                });
-            }
-            if let Some((dep_id, req_id)) = move_after {
-                app.move_mod_after(&dep_id, &req_id);
-            }
-            if missing.len() > 5 {
-                ui.label(
-                    egui::RichText::new(fmt(
-                        t.get(TranslationKey::DepMoreMissing),
-                        &[&(missing.len() - 5).to_string()],
-                    ))
-                    .color(THEME.text_muted)
-                    .size(12.0),
-                );
-            }
-            if let Some(id) = turn_off {
-                app.deactivate_mod(&id);
-            }
-        });
-        ui.add_space(4.0);
-    }
+    render_dependency_alert(app, ui);
 
     // Duplicate copies of the same mod (e.g. Workshop + game Mods folder); ones the player
     // ignored stay hidden while they have the same copies.
@@ -2129,7 +2155,6 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
         }
     }
 
-    let query_lower = app.active_search_query.trim().to_lowercase();
     let mut move_up_idx = None;
     let mut move_down_idx = None;
     let mut pin_place_id: Option<String> = None;
@@ -2148,22 +2173,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
     let steam_busy = app.steam_busy();
     let workshop_index = app.workshop_index.clone();
 
-    // Rows that pass the search and category filter (indices into active_mods), computed once.
-    let visible_rows: Vec<usize> = app
-        .active_mods
-        .iter()
-        .enumerate()
-        .filter(|(_, pkg_id)| {
-            let mod_opt = lookup_mod(&app.mod_index, &app.all_mods, pkg_id);
-            let display_name = mod_opt.map(|m| m.name.as_str()).unwrap_or(pkg_id.as_str());
-            (query_lower.is_empty()
-                || display_name.to_lowercase().contains(&query_lower)
-                || pkg_id.to_lowercase().contains(&query_lower))
-                && passes_category_filter(&app.category_filter, mod_opt)
-                && app.passes_extra_filters(mod_opt, game_mm.as_deref())
-        })
-        .map(|(i, _)| i)
-        .collect();
+    let visible_rows = app.visible_active_rows();
     // Visible IDs for Shift-range selection
     let visible_active_ids: Vec<String> = visible_rows.iter().map(|&i| app.active_mods[i].clone()).collect();
 
@@ -2860,21 +2870,8 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
     let trans_hints = app.translation_hints();
     let trans_lang = app.translations.batch_lang;
     let mut open_translations = false;
-    // "x_steam" in ModsConfig refers to the Workshop copy of "x": it is active too.
-    let active_set: HashSet<String> = app
-        .active_mods
-        .iter()
-        .map(|s| {
-            let lower = s.to_lowercase();
-            lower.strip_suffix("_steam").map(str::to_string).unwrap_or(lower)
-        })
-        .collect();
-
-    let inactive_mods: Vec<&ModInfo> = app
-        .all_mods
-        .iter()
-        .filter(|m| !active_set.contains(&m.package_id.to_lowercase()))
-        .collect();
+    let (available_count, visible_rows) = app.visible_available_rows();
+    let mut visible_mods: Vec<_> = visible_rows.into_iter().map(|i| &app.all_mods[i]).collect();
 
     let total_text = app
         .i18n
@@ -2884,41 +2881,35 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
     let current_sort = app.inactive_sort;
     let sort_loading = app.inactive_sort_loading();
     let mut new_sort: Option<crate::app::InactiveSort> = None;
-    panel_header(
-        ui,
-        t.get(TranslationKey::AvailableModsTitle),
-        inactive_mods.len(),
-        |ui| {
-            // "Total: N" only while it fits next to the order list: a header wider than the
-            // column would push the next column past the window.
-            let text_w = |text: &str, size: f32| {
-                ui.painter()
-                    .layout_no_wrap(text.to_string(), egui::FontId::proportional(size), Color32::WHITE)
-                    .size()
-                    .x
-            };
-            let combo_w = text_w(t.get(current_sort.key()), 13.0) + 40.0;
-            if ui.available_width() >= combo_w + text_w(&total_text, 12.0) + 16.0 {
-                ui.label(egui::RichText::new(total_text).color(THEME.text_muted).size(12.0));
-            }
-            if sort_loading {
-                ui.spinner().on_hover_text(t.get(TranslationKey::SortLoading));
-            }
-            egui::ComboBox::from_id_salt("inactive_sort")
-                .selected_text(t.get(current_sort.key()))
-                .show_ui(ui, |ui| {
-                    for sort in crate::app::InactiveSort::ALL {
-                        if ui.selectable_label(sort == current_sort, t.get(sort.key())).clicked() {
-                            new_sort = Some(sort);
-                        }
+    panel_header(ui, t.get(TranslationKey::AvailableModsTitle), available_count, |ui| {
+        // "Total: N" only while it fits next to the order list: a header wider than the
+        // column would push the next column past the window.
+        let text_w = |text: &str, size: f32| {
+            ui.painter()
+                .layout_no_wrap(text.to_string(), egui::FontId::proportional(size), Color32::WHITE)
+                .size()
+                .x
+        };
+        let combo_w = text_w(t.get(current_sort.key()), 13.0) + 40.0;
+        if ui.available_width() >= combo_w + text_w(&total_text, 12.0) + 16.0 {
+            ui.label(egui::RichText::new(total_text).color(THEME.text_muted).size(12.0));
+        }
+        if sort_loading {
+            ui.spinner().on_hover_text(t.get(TranslationKey::SortLoading));
+        }
+        egui::ComboBox::from_id_salt("inactive_sort")
+            .selected_text(t.get(current_sort.key()))
+            .show_ui(ui, |ui| {
+                for sort in crate::app::InactiveSort::ALL {
+                    if ui.selectable_label(sort == current_sort, t.get(sort.key())).clicked() {
+                        new_sort = Some(sort);
                     }
-                })
-                .response
-                .on_hover_text(t.get(TranslationKey::SortHint));
-        },
-    );
+                }
+            })
+            .response
+            .on_hover_text(t.get(TranslationKey::SortHint));
+    });
 
-    let query_lower = app.mod_search_query.trim().to_lowercase();
     let mut activate_id = None;
     let mut activate_selected = false;
     let mut toggle_ignore_id = None;
@@ -2930,19 +2921,6 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
     let mut restore_id: Option<String> = None;
     let steamcmd_active = app.steamcmd_active();
 
-    // Rows that pass the search and category filter, computed once.
-    let mut visible_mods: Vec<&ModInfo> = inactive_mods
-        .iter()
-        .copied()
-        .filter(|m| {
-            (query_lower.is_empty()
-                || m.name_lower.contains(&query_lower)
-                || m.package_id.to_lowercase().contains(&query_lower)
-                || m.author.to_lowercase().contains(&query_lower))
-                && passes_category_filter(&app.category_filter, Some(m))
-                && app.passes_extra_filters(Some(m), game_mm.as_deref())
-        })
-        .collect();
     app.sort_inactive(&mut visible_mods);
     // What each row is sorted by, as a muted tag (rows borrow the app field by field).
     let sort_tags: Vec<Option<String>> = visible_mods.iter().map(|m| sort_value_text(app, m, t)).collect();
@@ -3634,4 +3612,77 @@ fn render_mod_details_panel(app: &mut App, ui: &mut Ui, side: bool) {
     });
     let rect = card.response.rect;
     ui.ctx().data_mut(|d| d.insert_temp(details_rect_id(), rect));
+}
+
+#[cfg(test)]
+mod dependency_alert_tests {
+    use super::*;
+
+    fn text_position(output: &egui::FullOutput, label: &str) -> Option<egui::Pos2> {
+        output.shapes.iter().find_map(|clipped| {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                if text.galley.text() == label {
+                    return Some(text.visual_bounding_rect().center());
+                }
+            }
+            None
+        })
+    }
+
+    #[test]
+    fn manual_dependency_actions_open_after_autofix_leaves_a_conflict() {
+        let mut app = App::default();
+        let preset = |id: &str, name: &str| ModInfo {
+            package_id: id.into(),
+            name: name.into(),
+            ..Default::default()
+        };
+        let mut child = preset("alert.child", "Child");
+        child.dependencies.push("alert.lib".into());
+        child.incompatible_with.push("alert.conflict".into());
+        app.all_mods = vec![
+            preset("ludeon.rimworld", "Core"),
+            child,
+            preset("alert.lib", "Library"),
+            preset("alert.conflict", "Conflict"),
+        ];
+        app.active_mods = ["ludeon.rimworld", "alert.child", "alert.lib", "alert.conflict"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        app.validate_deps();
+        assert_eq!(app.dependency_report.order_count(), 1);
+        assert_eq!(app.dependency_report.incompatible_count(), 1);
+        let fix = app.i18n.get(TranslationKey::BtnAutoFixDependencies);
+        let manual = fmt(app.i18n.get(TranslationKey::DepTurnOff), &["Conflict"]);
+        let ctx = egui::Context::default();
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 480.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| render_dependency_alert(&mut app, ui),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        let collapsed = frame(vec![]);
+        assert!(text_position(&collapsed, &manual).is_none());
+        let pos = text_position(&collapsed, fix).expect("auto-fix button");
+        let pointer = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), pointer(true)]);
+        frame(vec![pointer(false)]);
+        let expanded = frame(vec![]);
+        assert!(text_position(&expanded, fix).is_none());
+        assert!(text_position(&expanded, &manual).is_some());
+        assert_eq!(app.dependency_report.order_count(), 0);
+        assert_eq!(app.dependency_report.incompatible_count(), 1);
+    }
 }

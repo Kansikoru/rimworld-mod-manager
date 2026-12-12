@@ -75,6 +75,7 @@ fn sorted_versions(versions: &[String]) -> Vec<String> {
 
 pub fn render_workshop_view(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
+    let content_width = ui.available_width();
     app.ensure_workshop_loaded();
     app.ensure_collection_mods();
     section_header(ui, t.get(TranslationKey::WsTitle), t.get(TranslationKey::WsHint), None);
@@ -106,7 +107,7 @@ pub fn render_workshop_view(app: &mut App, ui: &mut Ui) {
         .and_then(|url| app.workshop_preview(&url, BIG_W));
     let installed = app.installed_workshop_ids();
 
-    let narrow = ui.available_width() < NARROW_TWO_COLUMNS;
+    let narrow = content_width < NARROW_TWO_COLUMNS;
     let selected = app
         .workshop
         .selected
@@ -126,12 +127,12 @@ pub fn render_workshop_view(app: &mut App, ui: &mut Ui) {
                     render_details(app, ui, item, big.as_ref(), &installed, &mut actions)
                 });
         } else {
-            render_grid(app, ui, &thumbs, &installed, &mut actions);
+            render_grid(app, ui, content_width, &thumbs, &installed, &mut actions);
         }
     } else {
         let height = ui.available_height();
-        let right_w = (ui.available_width() * 0.38).clamp(300.0, 460.0);
-        let left_w = ui.available_width() - right_w - 16.0;
+        let right_w = (content_width * 0.38).clamp(300.0, 460.0);
+        let left_w = content_width - right_w - 16.0;
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
             ui.allocate_ui_with_layout(
@@ -139,7 +140,7 @@ pub fn render_workshop_view(app: &mut App, ui: &mut Ui) {
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ui.set_width(left_w);
-                    render_grid(app, ui, &thumbs, &installed, &mut actions);
+                    render_grid(app, ui, left_w, &thumbs, &installed, &mut actions);
                 },
             );
             ui.allocate_ui_with_layout(
@@ -254,7 +255,12 @@ fn render_toolbar(app: &mut App, ui: &mut Ui, actions: &mut Vec<WsAction>) {
             Section::Mods => TranslationKey::WsSearch,
             Section::Collections | Section::Downloaded => TranslationKey::WsSearchCollections,
         };
-        let field_w = ui.available_width().clamp(180.0, 340.0);
+        const SEARCH_MIN: f32 = 180.0;
+        const SEARCH_FRAME: f32 = 2.0;
+        if ui.available_size_before_wrap().x < SEARCH_MIN + SEARCH_FRAME {
+            ui.end_row();
+        }
+        let field_w = (ui.available_size_before_wrap().x - SEARCH_FRAME).clamp(SEARCH_MIN, 340.0);
         if search_input_width(ui, &mut app.workshop.search, t.get(placeholder), field_w) {
             actions.push(WsAction::Search);
         }
@@ -405,6 +411,7 @@ fn have(item: &WorkshopItem, installed: &HashSet<String>, app: &App) -> Have {
 fn render_grid(
     app: &App,
     ui: &mut Ui,
+    max_width: f32,
     thumbs: &HashMap<String, egui::TextureHandle>,
     installed: &HashSet<String>,
     actions: &mut Vec<WsAction>,
@@ -481,7 +488,7 @@ fn render_grid(
         .auto_shrink([false, false])
         .max_height((ui.available_height() - pager_h).max(120.0))
         .show(ui, |ui| {
-            let width = ui.available_width();
+            let width = ui.available_width().min(max_width);
             let cols = (((width + GAP) / (CARD_W + GAP)).floor() as usize).max(1);
             let card_w = ((width - GAP * (cols as f32 - 1.0)) / cols as f32).floor();
             for row in app.workshop.items.chunks(cols) {

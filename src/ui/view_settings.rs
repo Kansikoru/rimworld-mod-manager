@@ -479,16 +479,21 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                     .strong(),
             );
             ui.add_space(10.0);
-            for (name, items) in groups() {
-                ui.label(egui::RichText::new(name).color(THEME.text_muted).size(11.0).strong());
-                ui.add_space(2.0);
-                for &item in items {
-                    if nav_item(ui, item, item == section).clicked() {
-                        section = item;
+            egui::ScrollArea::vertical()
+                .id_salt("settings_sections")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (name, items) in groups() {
+                        ui.label(egui::RichText::new(name).color(THEME.text_muted).size(11.0).strong());
+                        ui.add_space(2.0);
+                        for &item in items {
+                            if nav_item(ui, item, item == section).clicked() {
+                                section = item;
+                            }
+                        }
+                        ui.add_space(10.0);
                     }
-                }
-                ui.add_space(10.0);
-            }
+                });
         });
     ui.data_mut(|d| d.insert_temp(section_id, section));
 

@@ -4,7 +4,8 @@
 //! belong to this computer. Paths in `settings.json` that don't exist on the other
 //! computer are ignored at start, so the file moves between computers as it is.
 
-use std::io::{Read, Write};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Files the player made (settings, own rules, colours, tags, categories, hidden copies...).
@@ -25,6 +26,7 @@ pub const DIRS: [&str; 2] = ["modlist_images", "modlist_settings"];
 
 /// The copy of the current settings taken before an import replaces them.
 pub const BEFORE_IMPORT: &str = "settings_before_import.zip";
+const IMPORT_STAGE: &str = ".settings_import";
 
 /// A file bigger than this is not ours (the biggest, the rules database, is a few MB).
 const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
@@ -114,21 +116,122 @@ pub fn import(source: &Path, data_dir: &Path) -> Result<usize, String> {
     if files.is_empty() {
         return Err(crate::i18n::text(crate::i18n::TranslationKey::SettingsBackupNotOurs).to_string());
     }
-    std::fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    drop(archive);
+    fs::create_dir_all(data_dir).map_err(|e| e.to_string())?;
+    let stage = data_dir.join(IMPORT_STAGE);
+    // Only one import may update a data directory at a time. A stage left by an aborted
+    // rollback is kept for recovery and must never be reused by the next import.
+    fs::create_dir(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+    let mut keep_stage = false;
+    let result = install(&files, data_dir, &stage, &mut keep_stage);
+    if !keep_stage {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result.map(|()| files.len())
+}
+
+fn install(files: &[(PathBuf, Vec<u8>)], data_dir: &Path, stage: &Path, keep_stage: &mut bool) -> Result<(), String> {
+    let fresh = stage.join("new");
+    let previous = stage.join("old");
+    fs::create_dir(&previous).map_err(|e| e.to_string())?;
+    for (i, (_, bytes)) in files.iter().enumerate() {
+        crate::fs_util::write_atomic(&fresh.join(i.to_string()), bytes).map_err(|e| e.to_string())?;
+    }
+
     // Nothing to keep yet is fine; a failed copy of existing settings stops the import.
     match export(data_dir, &data_dir.join(BEFORE_IMPORT)) {
         Ok(_) => {}
         Err(_) if collect(data_dir).is_empty() => {}
         Err(e) => return Err(e),
     }
-    for (rel, bytes) in &files {
+    let mut replaced = Vec::new();
+    let mut created_dirs = Vec::new();
+    for (i, (rel, _)) in files.iter().enumerate() {
         let dest = data_dir.join(rel);
-        if let Some(dir) = dest.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let result = (|| {
+            prepare_parent(data_dir, rel, &mut created_dirs)?;
+            let old = match fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.is_file() => {
+                    let old = previous.join(i.to_string()).join(rel);
+                    fs::create_dir_all(old.parent().expect("backup is inside the import stage"))?;
+                    fs::rename(&dest, &old)?;
+                    Some(old)
+                }
+                Ok(_) => {
+                    return Err(io::Error::other(crate::i18n::tr!(
+                        "Ожидался файл настроек",
+                        "Expected a settings file",
+                        "应为设置文件"
+                    )));
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            let installed = fs::rename(fresh.join(i.to_string()), &dest);
+            if old.is_some() || installed.is_ok() {
+                replaced.push((dest.clone(), old));
+            }
+            installed
+        })();
+        if let Err(e) = result {
+            let error = format!("{}: {e}", dest.display());
+            let rollback_errors = rollback(replaced, created_dirs);
+            if rollback_errors.is_empty() {
+                return Err(error);
+            }
+            *keep_stage = true;
+            return Err(format!(
+                "{error}\n{}: {}\n{}",
+                crate::i18n::tr!("Ошибка отката", "Rollback failed", "回滚失败"),
+                rollback_errors.join("\n"),
+                stage.display()
+            ));
         }
-        std::fs::write(&dest, bytes).map_err(|e| format!("{}: {e}", dest.display()))?;
     }
-    Ok(files.len())
+    Ok(())
+}
+
+fn prepare_parent(data_dir: &Path, rel: &Path, created_dirs: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut dir = data_dir.to_path_buf();
+    for part in rel.parent().into_iter().flatten() {
+        dir.push(part);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(io::Error::other(crate::i18n::tr!(
+                    "{} не является папкой",
+                    "{} is not a directory",
+                    "{} 不是文件夹",
+                    dir.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&dir)?;
+                created_dirs.push(dir.clone());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn rollback(replaced: Vec<(PathBuf, Option<PathBuf>)>, created_dirs: Vec<PathBuf>) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (dest, old) in replaced.into_iter().rev() {
+        let result = match old {
+            Some(old) => fs::rename(old, &dest),
+            None => fs::remove_file(&dest),
+        };
+        if let Err(e) = result {
+            errors.push(format!("{}: {e}", dest.display()));
+        }
+    }
+    for dir in created_dirs.into_iter().rev() {
+        if let Err(e) = fs::remove_dir(&dir) {
+            errors.push(format!("{}: {e}", dir.display()));
+        }
+    }
+    errors
 }
 
 #[cfg(test)]
@@ -176,6 +279,34 @@ mod tests {
             "nothing to save"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_import_restores_replaced_files_and_removes_new_ones() {
+        let root = temp("rollback");
+        let data = root.join("data");
+        // A directory at a destination that should be a file makes the final install fail.
+        fs::create_dir_all(data.join("mod_colors.json")).unwrap();
+        fs::write(data.join("settings.json"), "original").unwrap();
+        let zip_path = root.join("import.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&zip_path).unwrap());
+        for (name, contents) in [
+            ("settings.json", "replacement"),
+            ("modlist_images/pack/cover.png", "new image"),
+            ("mod_colors.json", "{}"),
+        ] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(contents.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+
+        assert!(import(&zip_path, &data).unwrap_err().contains("mod_colors.json"));
+        assert_eq!(fs::read_to_string(data.join("settings.json")).unwrap(), "original");
+        assert!(!data.join("modlist_images").exists());
+        assert!(data.join("mod_colors.json").is_dir());
+        assert!(data.join(BEFORE_IMPORT).is_file());
+        assert!(!data.join(IMPORT_STAGE).exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

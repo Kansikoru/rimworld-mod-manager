@@ -125,15 +125,20 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
             });
             ui.add_space(4.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            for (title, items) in groups {
-                side_nav_group(ui, title, false);
-                for &item in items {
-                    let count = count_of(item);
-                    if side_nav_item(ui, item.icon(), item.title(t), item == section, false, count).clicked() {
-                        section = item;
+            egui::ScrollArea::vertical()
+                .id_salt("analyzer_sections")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (title, items) in groups {
+                        side_nav_group(ui, title, false);
+                        for &item in items {
+                            let count = count_of(item);
+                            if side_nav_item(ui, item.icon(), item.title(t), item == section, false, count).clicked() {
+                                section = item;
+                            }
+                        }
                     }
-                }
-            }
+                });
         });
     ui.data_mut(|d| d.insert_temp(section_id, section));
 

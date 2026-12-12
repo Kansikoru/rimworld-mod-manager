@@ -6,8 +6,7 @@ name: macOS release
 #
 # release.yml calls this after the Windows release is made. It can also be run by hand
 # (Actions > macOS release > Run workflow) for a tag whose macOS files are missing. By hand,
-# "ref" can name newer code to build (a release made before macOS was supported): the app
-# still carries the tag's version, and the release notes get a line saying which commit the
+# "ref" can name another commit with the same package version, and the release notes say which commit the
 # macOS file was built from.
 on:
   workflow_call:
@@ -26,7 +25,7 @@ on:
         required: true
         type: string
       ref:
-        description: "Code to build, if not the tag's own (e.g. main)"
+        description: "Optional source ref with the same package version as the tag"
         required: false
         type: string
         default: ""
@@ -50,11 +49,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Version
+      - name: Tag matches the Cargo package version
         id: version
+        shell: bash
         env:
           TAG: ${{ inputs.tag }}
-        run: echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+        run: |
+          version=$(cargo metadata --format-version 1 --no-deps --locked --offline |
+            python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "rimworld-mod-manager"))')
+          if [[ "$TAG" != "v$version" ]]; then
+            printf '::error title=Version mismatch::Tag %s does not match Cargo package version %s\n' "$TAG" "$version"
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       # The macOS code paths differ from the others: checked on their own before publishing.
       - name: Clippy

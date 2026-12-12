@@ -728,6 +728,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
+pub(crate) const SIDE_NAV_ITEM_HEIGHT: f32 = 38.0;
 /// Where the name of a `side_nav_item` starts, and the room kept after it.
 const SIDE_NAV_TEXT_LEFT: f32 = 42.0;
 const SIDE_NAV_TEXT_RIGHT: f32 = 8.0;
@@ -779,7 +780,7 @@ pub fn side_nav_item(
     compact: bool,
     count: Option<(usize, bool)>,
 ) -> Response {
-    let size = Vec2::new(ui.available_width(), 38.0);
+    let size = Vec2::new(ui.available_width(), SIDE_NAV_ITEM_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
