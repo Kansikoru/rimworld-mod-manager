@@ -107,6 +107,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [dependencies.rs](src/dependencies.rs) | Проверка зависимостей: нет, выключена, стоит не там, несовместима |
 | [community_rules.rs](src/community_rules.rs) | Правила порядка: встроенные и база RimSort |
 | [user_order.rs](src/user_order.rs) | Правила пользователя: «Запомнить место в порядке» |
+| [dependency_ignore.rs](src/dependency_ignore.rs) | Пары модов, чей порядок пользователь скрыл кнопкой «Больше не показывать» |
 | [version_check.rs](src/version_check.rs) | Подходит ли мод к версии игры |
 | [mods_config.rs](src/mods_config.rs) | Чтение и запись `ModsConfig.xml`, резервные копии. Файл, который не читается, не считается пустым списком, а список без Core не записывается |
 
@@ -220,6 +221,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [platform/windows.rs](src/platform/windows.rs) | Windows: реестр, AppData, `tasklist` |
 | [platform/linux.rs](src/platform/linux.rs) | Linux: папки Steam, XDG, `/proc`. Проверено только в WSL |
 | [platform/macos.rs](src/platform/macos.rs) | macOS: экспериментально, на настоящем Mac не проверялось |
+| [platform/parse.rs](src/platform/parse.rs) | Разбор текстов и имён для всех систем: без вызовов системы, поэтому одинаков и проверяется везде |
 
 Остальной код не должен знать про конкретную систему: всё спрашивается здесь.
 
@@ -234,6 +236,8 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [TextureMemory.cs](companion/Source/TextureMemory.cs) | Видеопамять текстур по модам (только 1.6) |
 | [TickProfiler.cs](companion/Source/TickProfiler.cs) | Замер нагрузки модов в игре по запросу менеджера |
 | [JsonWriter.cs](companion/Source/JsonWriter.cs) | Запись JSON |
+| [AtomicFile.cs](companion/Source/AtomicFile.cs) | Запись файла для менеджера за один раз: никогда не половина файла |
+| [Exchange.cs](companion/Source/Exchange.cs) | Папка обмена файлами с менеджером: внутри папки данных игры, на любой системе |
 | [build.ps1](companion/build.ps1) | Сборка dll для 1.6 и 1.7. Готовые dll лежат в репозитории |
 
 ## Файлы программы на диске
@@ -247,6 +251,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | `downloaded_collections.json` | Раздел «Скачанные» |
 | `category_overrides.json`, `mod_colors.json` | Категории и цвета, выбранные вручную |
 | `user_order_rules.json` | Свои правила порядка |
+| `ignored_order_warnings.json` | Пары модов, о порядке которых не предупреждать |
 | `community_rules.json` | Скачанные правила сообщества |
 | `ignored_duplicates.json`, `optimizer_ignore.txt` | Что пользователь попросил не показывать и не трогать |
 | `modlist_tags.json`, `modlist_images\`, `modlist_settings\` | Метки, картинки и настройки сборок |
@@ -276,8 +281,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | `.github/workflows/` | Проверки и релизы |
 | [build.rs](build.rs) | Иконка в exe, библиотеки C++ для Linux и macOS |
 | [README.md](README.md), [README.ru.md](README.ru.md) | Описание для пользователей |
-| [PORT-LINUX.md](PORT-LINUX.md), [PORT-MACOS.md](PORT-MACOS.md) | Заметки о портах |
-| `promo/`, `PLAN.md`, `run_rust.bat` | Личное, в git не попадает |
+| `promo/`, `PLAN.md`, `PORT-*.md`, `run_rust.bat` | Личное: материалы, план, заметки о портах, свой запуск. В git не попадает |
 | `target/` | Результат сборки, в git не попадает |
 
 ## Сборка, проверки, релиз

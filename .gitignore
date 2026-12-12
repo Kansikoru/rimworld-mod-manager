@@ -12,6 +12,7 @@ promo/
 
 # Local notes and personal launch script, not part of the project
 PLAN.md
+PORT-*.md
 run_rust.bat
 
 # Companion mod build leftovers (its dlls in companion/1.6 and companion/1.7 are committed)
