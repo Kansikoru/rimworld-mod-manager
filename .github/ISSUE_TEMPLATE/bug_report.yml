@@ -114,6 +114,24 @@ body:
         Files can simply be dragged here.
 
   - type: textarea
+    id: modpack
+    attributes:
+      label: Список модов / Mod list
+      description: |
+        Если ошибка связана с модами (зависимости, порядок, сортировка, сборки), приложите свой список, чтобы ошибку можно было повторить, а после исправления проверить на нём же.
+        Проще всего: вкладка «Сборки» → «Экспорт…» → тип файла `.zip`, и перетащите архив сюда.
+        Или приложите `ModsConfig.xml` игры:
+        `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\RimWorld by Ludeon Studios\Config\ModsConfig.xml`,
+        на Linux — `~/.config/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml`.
+        Файл `.rml` GitHub не принимает: экспортируйте в `.zip`.
+        If the bug is about mods (dependencies, order, sorting, modpacks), attach your list, so the bug can be repeated and the fix checked on the same list.
+        Easiest: the "Modpacks" tab → "Export…" → file type `.zip`, then drag the archive here.
+        Or attach the game's `ModsConfig.xml`:
+        `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\RimWorld by Ludeon Studios\Config\ModsConfig.xml`,
+        on Linux `~/.config/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml`.
+        GitHub doesn't accept `.rml` files: export to `.zip` instead.
+
+  - type: textarea
     id: extra
     attributes:
       label: Что ещё важно / Anything else
