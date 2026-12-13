@@ -5,9 +5,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Спасибо! Вы получите таблицу со всеми текстами программы (английский, русский и китайский рядом) и впишете свой язык — программировать не нужно.
-        Thank you! You get a table with every text of the program (English, Russian and Chinese side by side) and fill in your language — no programming needed.
-        谢谢！你会收到一张包含程序全部文字的表格（英文、俄文和中文并列），只需填写你的语言，无需编程。
+        Укажите язык и напишите, хотите ли вы проверить перевод или подготовить новый. Для работы с таблицей текстов не нужно знать программирование.
+        Tell us which language you work in and whether you want to review a translation or add a new one. You can edit the text in a spreadsheet without writing code.
+        请注明语言，并说明你想校对现有翻译还是添加新翻译。你可以直接在表格中修改文本，无需编程。
 
   - type: dropdown
     id: task

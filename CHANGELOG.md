@@ -1,0 +1,213 @@
+# Release history / История версий
+
+## [v2.2.5](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.5)
+
+The manager now detects circular dependencies and lets you hide individual order warnings. Improved settings import and small-window layouts.
+
+Менеджер распознаёт циклические зависимости и позволяет скрывать отдельные предупреждения о порядке загрузки. Улучшили импорт настроек и интерфейс в небольших окнах.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.4...v2.2.5)
+
+## [v2.2.4](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.4)
+
+Fixed false dependency warnings caused by requirements for older RimWorld versions.
+
+Исправили ложные предупреждения о зависимостях, указанных для старых версий RimWorld.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.3...v2.2.4)
+
+## [v2.2.3](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.3)
+
+Improved Workshop download recovery and added the option to delete a modpack with its mods. Includes experimental macOS support.
+
+Улучшили восстановление загрузок Workshop. Теперь можно удалить сборку вместе с модами. Версия для macOS экспериментальная.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.2...v2.2.3)
+
+## [v2.2.2](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.2)
+
+Added native Linux builds in AppImage and tar.gz formats.
+
+Вышла нативная версия для Linux в форматах AppImage и tar.gz.
+
+**macOS (experimental)** was added to this release later, built from commit b50535c (main); it is not tested on a real Mac yet.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.1...v2.2.2)
+
+## [v2.2.1](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.1)
+
+Added a sidebar and global search. Fixed modpack and dependency handling.
+
+Добавили боковую панель и поиск по программе. Исправили ошибки в сборках и зависимостях.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.0...v2.2.1)
+
+## [v2.2.0](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.0)
+
+Added themes, settings export, undo for active mods and a warning when disabling mods used by the latest save.
+
+Добавили темы, экспорт настроек, отмену правок и предупреждение при отключении модов из последнего сохранения.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.9...v2.2.0)
+
+## [v2.1.9](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.9)
+
+Added custom load order rules. Right-click a mod to remember its position.
+
+Добавили собственные правила сортировки. Положение мода можно запомнить через контекстное меню.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.8...v2.1.9)
+
+## [v2.1.8](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.8)
+
+Freeze mod versions, compare packs and save mod settings with a pack. The companion can measure work per game tick.
+
+Теперь можно замораживать версии модов, сравнивать сборки и сохранять их настройки. Мод-компаньон измеряет нагрузку за игровой тик.
+
+[Pull request #2](https://github.com/Kansikoru/rimworld-mod-manager/pull/2)
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.7...v2.1.8)
+
+## [v2.1.7](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.7)
+
+Added Workshop collections and retries after Steam server errors.
+
+Добавили коллекции Workshop и повторные запросы при ошибках сервера Steam.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.6...v2.1.7)
+
+## [v2.1.6](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.6)
+
+Added modpack tags and a warning when a mod does not list your game version.
+
+Добавили метки сборок и предупреждение для модов без заявленной поддержки вашей версии игры.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.5...v2.1.6)
+
+## [v2.1.5](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.5)
+
+The companion mod now supports RimWorld 1.7 and provides an in-game report.
+
+Мод-компаньон теперь поддерживает RimWorld 1.7 и показывает отчёт в игре.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.4...v2.1.5)
+
+## [v2.1.4](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.4)
+
+Added a companion mod to measure game loading time.
+
+Добавили мод-компаньон для измерения времени загрузки игры.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.3...v2.1.4)
+
+## [v2.1.3](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.3)
+
+Completed the Chinese interface translation and fixed issues in the previous release.
+
+Завершили перевод интерфейса на китайский и исправили ошибки предыдущей версии.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.2...v2.1.3)
+
+## [v2.1.2](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.2)
+
+Improved load time tracking, save backup rotation and responsiveness when editing lists.
+
+Уточнили замеры времени загрузки, исправили ротацию копий сохранений и ускорили редактирование списков.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.1...v2.1.2)
+
+## [v2.1.1](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.1)
+
+Added ZIP modpacks with settings, Steam download progress and log error indicators.
+
+Добавили ZIP-сборки с настройками модов, индикатор загрузки Steam и отметки об ошибках в логе.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.1.0...v2.1.1)
+
+## [v2.1.0](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.1.0)
+
+Browse Workshop, download with SteamCMD and find missing mods by name.
+
+Теперь можно искать моды в Workshop, скачивать их через SteamCMD и находить недостающие моды по названию.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.9...v2.1.0)
+
+## [v2.0.9](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.9)
+
+Added single-mod rollback, video memory estimates and translation hints.
+
+Добавили откат отдельного мода, оценку расхода видеопамяти и подсказки о переводах.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.8...v2.0.9)
+
+## [v2.0.8](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.8)
+
+The window now fits 640×480. You can hide unused tabs.
+
+Окно можно уменьшить до 640×480 и скрыть ненужные вкладки.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.7...v2.0.8)
+
+## [v2.0.7](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.7)
+
+Added modpack import and export, saved game mod lists and a step-by-step search for faulty mods.
+
+Добавили импорт и экспорт сборок, просмотр модов сохранения и пошаговый поиск проблемного мода.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.6...v2.0.7)
+
+## [v2.0.6](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.6)
+
+Fixed upside-down textures in RimWorld 1.7 and wrapped warnings in narrow windows.
+
+Исправили перевёрнутые текстуры в RimWorld 1.7 и перенос текста предупреждений в узких окнах.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.5...v2.0.6)
+
+## [v2.0.5](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.5)
+
+Added drag and drop, load order history, update checks and translation search across mods.
+
+Добавили перетаскивание модов, историю порядка загрузки, проверку обновлений и поиск переводов.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.4...v2.0.5)
+
+## [v2.0.4](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.4)
+
+Added scrolling to Settings and Optimizer and adjusted Workshop search for narrow windows.
+
+Добавили прокрутку в настройках и оптимизаторе. Поиск Workshop теперь помещается в узком окне.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.3...v2.0.4)
+
+## [v2.0.3](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.3)
+
+Fixed unsaved load order handling and rollback. Mod IDs now use lowercase when saved.
+
+Исправили работу с несохранённым порядком и откатом. Идентификаторы модов сохраняются в нижнем регистре.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.2...v2.0.3)
+
+## [v2.0.2](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.2)
+
+Kept Play inside the window and clarified the icons for bulk actions.
+
+Кнопка «Играть» больше не выходит за край окна. Обновили значки массового включения и отключения модов.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.1...v2.0.2)
+
+## [v2.0.1](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.1)
+
+Fixed mod ID matching, links, thumbnails and translation lookup.
+
+Исправили сравнение идентификаторов модов, ссылки, миниатюры и поиск переводов.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.0.0...v2.0.1)
+
+## [v2.0.0](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.0.0)
+
+RimWorld Mod Manager 2.0 for Windows. Updated the build for newer Rust versions.
+
+Версия 2.0 для Windows. Обновлена сборка с новыми версиями Rust.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/commits/v2.0.0)

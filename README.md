@@ -2,64 +2,52 @@
 
 **English** | [Русский](README.ru.md)
 
-A mod and load order manager for RimWorld 1.6 (Unity) and 1.7 (Waylith). Written in Rust with an egui interface. Runs on Windows, Linux and macOS (the macOS version is experimental). The interface is available in English, Russian and Chinese — [help with translations](#help-with-translations) is welcome.
+RimWorld Mod Manager supports RimWorld 1.6 and 1.7. Set your load order, check dependencies and keep a separate modpack for each colony. The interface is available in English, Russian and Simplified Chinese.
+
+[Download](https://github.com/Kansikoru/rimworld-mod-manager/releases/latest) · [User guide](https://github.com/Kansikoru/rimworld-mod-manager/wiki) · [Release history](CHANGELOG.md)
 
 ![Main window](docs/screenshot.png)
 
 ## Download
 
-The ready-to-run program is in the **[Releases](https://github.com/Kansikoru/rimworld-mod-manager/releases/latest)** section of this repository. No installation needed.
+Choose a file from the [latest release](https://github.com/Kansikoru/rimworld-mod-manager/releases/latest).
 
-- **Windows:** download `rimworld-mod-manager.exe` and run it.
-- **Linux** (from version 2.2.2): download `rimworld-mod-manager-<version>-x86_64.AppImage`, make it executable (`chmod +x`, or "Allow executing" in the file's properties) and run it. There is also `rimworld-mod-manager-<version>-linux-x86_64.tar.gz` with the program, its icon and a `.desktop` file. Supports the native Linux RimWorld and the Windows one under Proton; Steam from the package manager, Flatpak or Snap is found.
+- **Windows** — run `rimworld-mod-manager.exe`. No installation is required.
+- **Linux** — allow the `.AppImage` file to run as a program in its properties. The `.tar.gz` archive also includes an icon and a `.desktop` file. The manager supports native RimWorld and Proton. If SteamCMD needs additional 32-bit libraries, the manager suggests a package to install.
+- **macOS (experimental)** — extract the `-macos.zip` archive and open `RimWorldModManager.app`. The same build runs on Intel and Apple Silicon. SteamCMD requires Rosetta 2 on Apple Silicon.
 
-> **The Linux version is new.** So far it has only been tested on Windows through WSL (CachyOS), not yet on a real Linux machine or a Steam Deck. If something doesn't work, please [report it](https://github.com/Kansikoru/rimworld-mod-manager/issues/new?template=bug_report.yml). SteamCMD on Linux needs the 32-bit libraries — the program says which package to install.
+Testing so far covers CachyOS under WSL for Linux and GitHub Actions for macOS. Testing on a Steam Deck and a physical Mac is still pending.
 
-- **macOS** (experimental, from version 2.2.2): `RimWorldModManager-<version>-macos.zip` with `RimWorldModManager.app` — one program for Apple Silicon and Intel Macs.
-
-> **The macOS version is experimental.** It is built and tested only in GitHub Actions; nobody has run it on a real Mac yet. It isn't signed with an Apple Developer certificate, so macOS blocks its first start. On macOS 15 (Sequoia) and newer "right-click → Open" no longer helps: try to open the app, close the warning, then open **System Settings → Privacy & Security** and press **Open Anyway**. Or in Terminal: `xattr -cr /path/to/RimWorldModManager.app`. On Apple Silicon, SteamCMD needs Rosetta 2 (`softwareupdate --install-rosetta`); the program says so when it's missing.
+The macOS app is unsigned. If macOS blocks the first launch, dismiss the warning. If you trust the download, open **System Settings → Privacy & Security** and select **Open Anyway**.
 
 ## Features
 
-- **Mod list.** Enable and disable mods, move them (with the mouse too, one at a time or as a group), search, and filter by categories detected from each mod's content (races, factions, buildings, weapons, QoL and more). Warnings about dependencies, incompatibilities, copies of the same mod, and mods without support for the installed game version; a "No 1.7" filter. Selecting a mod highlights its translations, add-ons, dependencies and the mods that need it; its details are shown on the right.
-- **Steam Workshop tab.** Search with sorting and a game version filter, previews, descriptions, a mod's dependencies (installed or not); "Download" or "Download with dependencies".
-- **SteamCMD.** Downloads Workshop mods anonymously — no Steam account or client needed, for copies of the game without Steam. Installs itself; the game's Mods folder gets a link to each mod. Missing mods of a modpack or save are found by Workshop ID, by the RimSort database or by name.
-- **Mod updates.** The "Updates" button compares installed mods with the Steam Workshop and marks the ones with a newer version (including "updated for this game version"). Without Steam, file dates are compared and the result is marked as an estimate.
-- **Sorting.** Uses About.xml (dependencies, `loadAfter`/`loadBefore`, `*ByVersion` blocks) and the RimSort community rules database, which can be downloaded or imported from RimPy.
-- **Saving ModsConfig.xml** with a backup. Mods that aren't on disk are kept when saving. The "Load order history" window brings back the order from any of the last 30 saves.
-- **Modpacks.** Several mod lists to switch between: "Enable", "Enable and play", duplicate, rename. They are kept in the game's `ModLists` folder, so the game's own mod menu shows them too. Import an `.rml` or someone's `ModsConfig.xml`, export an `.rml`, copy a modpack as a list with Workshop links. Missing mods can be subscribed to with one button.
-- **Saves.** For every save you can see which mods it was made with: what is enabled, what is disabled, what isn't on disk. "Enable as in the save" sets exactly its mods and order; the list can be kept as a modpack.
-- **Translations.** Looks for translations of all active mods at once, in one of 13 popular languages: only translations whose title has the mod's name and the chosen language are shown; subscribe to the ticked ones with one button. You can also search for a single selected mod. Deleting the translations of the chosen language asks first and moves them to the Recycle Bin (Trash on Linux).
-- **Texture optimizer** (1.6 and 1.7). Converts PNG/JPG to DDS: BC7 for textures with transparency, BC1 for the rest, with mipmaps. On 1.7 textures are stored the way the game expects them; "Flip textures" fixes ones converted for the other version. Every created file is logged, so a rollback removes them all. A maximum texture size (2048 / 1024 / 512) saves video memory. The game's texture cache can be reset too.
-- **Log analyzer.** Reads Player.log in both formats (1.6 and 1.7), points at the mods to blame and prepares a question for an AI assistant. The whole log with search and level filters; graphics card resets and out-of-memory crashes explained; "what changed since the last working run"; the report saved as text or HTML.
-- **Find the broken mod.** When the log doesn't point at the culprit: the program turns off half of the mods, you start the game and say whether the problem is still there — down to one mod (or a pair of mods that only break together). Dependencies are turned on with the mods, any step can be undone, and everything comes back at the end.
-- **Game launch** with the right options for the installed version. Before "Play" the program checks the textures of active mods against the graphics card's video memory (and names the heaviest mods) and backs up the latest save.
-- **Loading time.** Every launch from the program is timed and kept in a history: "after adding X loading got 40 s longer". The companion mod — a tiny mod of this program, installed from Settings (RimWorld 1.6 and 1.7) — makes the time exact and shows in the Log Analyzer what really was in the game: video memory of each mod's textures (1.6), defs one mod replaced in another, game methods several mods patch.
-- **New versions.** Once a day the program checks GitHub for a new release and shows a badge next to the version. It never downloads anything by itself; the check can be turned off in Settings.
-- **Your own layout.** Tabs are in a side bar of icons (names on hover, or next to the icons if you turn them on). Any tab but Settings can be hidden; a first start shows only Mods and Workshop. Ctrl+K (or the magnifier) searches the whole app: tabs, settings, modpacks, saves and actions. Four themes and six accent colours; the window's title bar follows the theme. The window shrinks down to 640×480: buttons turn into icons and columns stack.
+Open **Mods**, enable the mods you want, click **Auto-Sort** and review the warnings. Click **Save Order**, then **Play**. Enable additional tabs in **Settings → Tabs**. Press **Ctrl+K** to search the manager.
 
-Settings, cache and backups are kept in `%LOCALAPPDATA%\RimWorldModManager` on Windows, in `~/.local/share/RimWorldModManager` on Linux and in `~/Library/Application Support/RimWorldModManager` on macOS.
+| Wiki guide | What you can do |
+|---|---|
+| [Mods and Sorting](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Mods-and-Sorting) | Change load order, resolve dependencies or restore an older mod version. |
+| [Saves](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Saves) | Restore the mods used by a saved game. |
+| [Modpacks](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Modpacks) | Keep separate lists for each colony, compare them or share a pack. |
+| [Workshop and SteamCMD](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Workshop-and-SteamCMD) | Find mods and download them through Steam or SteamCMD. |
+| [Settings](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Settings) | Set game paths, choose a theme or transfer settings to another computer. |
+| [Companion Mod](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Companion-Mod) | Measure game loading times. |
+| [Texture Optimizer](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Texture-Optimizer) | Reduce texture size and video memory use. |
+| [Translations](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Translations) | Find translations for active mods. |
+| [Log Analyzer and Broken Mod Search](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Log-Analyzer-and-Broken-Mod-Search) | Inspect the game log and narrow down the cause of a crash. |
+| [Troubleshooting](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Troubleshooting) | Troubleshoot startup, downloads and load order issues. |
 
 ## Found a bug?
 
-[Open an issue](https://github.com/Kansikoru/rimworld-mod-manager/issues/new?template=bug_report.yml) — the form asks for everything needed:
+[Report a manager bug](https://github.com/Kansikoru/rimworld-mod-manager/issues/new?template=bug_report.yml). Include your manager and RimWorld versions, operating system, game source and steps to reproduce the issue. For load order problems, attach `ModsConfig.xml` or a ZIP export of your modpack.
 
-- what happened and how to reproduce it, step by step;
-- the program's version and RimWorld's version;
-- your system: Windows or Linux (which distribution, or Steam Deck);
-- where the game is from: Steam, GOG or another copy without a launcher;
-- screenshots, if you can — they help a lot;
-- `crash_log.txt` from `%LOCALAPPDATA%\RimWorldModManager` (Linux: `~/.local/share/RimWorldModManager`) if the program closed by itself.
-
-**Only bugs of the program itself.** Conflicts between mods, game crashes and errors caused by mods aren't handled here — that's for the mods' authors. To find such a mod, use the **Log Analyzer** tab and **Find the culprit**.
+If the manager closed unexpectedly, look for `crash_log.txt` in the [data folder](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Settings). Check for personal information before posting. If RimWorld itself crashes, start with the [log analyzer](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Log-Analyzer-and-Broken-Mod-Search).
 
 ## Help with translations
 
-The interface is in English, Russian and Chinese.
+The Chinese translation is machine-generated. Corrections to in-game terminology are especially helpful. To translate the interface into another language, fill in a table of interface strings. No programming experience is needed.
 
-- **Chinese is machine-translated.** If Chinese is your native language, please help check it: wrong or clumsy phrases, terms that differ from the game's own Chinese version.
-  中文界面为机器翻译。如果你的母语是中文，欢迎帮助校对。
-- **Other languages are wanted** — German, Polish, Ukrainian, Spanish, Portuguese (Brazil), French, Japanese, Korean, Turkish or any other. You get a table with every text of the program (English, Russian and Chinese next to it) and fill in your language — no programming needed.
+中文界面为机器翻译。如果你的母语是中文，欢迎帮助校对。
 
 [Offer help on GitHub](https://github.com/Kansikoru/rimworld-mod-manager/issues/new?template=translation.yml) or write in the comments on Nexus Mods.
 

@@ -1,5 +1,5 @@
 name: Ошибка / Bug report
-description: Что-то работает не так / Something doesn't work right
+description: Сообщить об ошибке менеджера / Report a bug in the manager
 labels: ["bug"]
 body:
   - type: markdown
@@ -105,27 +105,29 @@ body:
         1.7 — там же, в папке `Logs`.
         На Linux: `~/.local/share/RimWorldModManager/crash_log.txt` и
         `~/.config/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Player.log`.
-        Файлы можно просто перетащить сюда.
+        На macOS журнал менеджера находится в `~/Library/Application Support/RimWorldModManager/crash_log.txt`.
+        Перед отправкой удалите из логов личные данные.
         If the program closed by itself — attach `%LOCALAPPDATA%\RimWorldModManager\crash_log.txt`.
         If the bug is about starting the game from the program — `Player.log`:
         1.6 — `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\RimWorld by Ludeon Studios\Player.log`,
         1.7 — the same place, in the `Logs` folder.
         On Linux: `~/.local/share/RimWorldModManager/crash_log.txt` and
         `~/.config/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Player.log`.
-        Files can simply be dragged here.
+        On macOS, look for `~/Library/Application Support/RimWorldModManager/crash_log.txt`.
+        Remove personal information from logs before posting.
 
   - type: textarea
     id: modpack
     attributes:
       label: Список модов / Mod list
       description: |
-        Если ошибка связана с модами (зависимости, порядок, сортировка, сборки), приложите свой список, чтобы ошибку можно было повторить, а после исправления проверить на нём же.
+        Если ошибка связана с модами (зависимости, порядок, сортировка, сборки), приложите список модов для воспроизведения ошибки.
         Проще всего: вкладка «Сборки» → «Экспорт…» → тип файла `.zip`, и перетащите архив сюда.
         Или приложите `ModsConfig.xml` игры:
         `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\RimWorld by Ludeon Studios\Config\ModsConfig.xml`,
         на Linux — `~/.config/unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml`.
         Файл `.rml` GitHub не принимает: экспортируйте в `.zip`.
-        If the bug is about mods (dependencies, order, sorting, modpacks), attach your list, so the bug can be repeated and the fix checked on the same list.
+        If the bug is about mods (dependencies, order, sorting, modpacks), attach your mod list so we can reproduce the issue.
         Easiest: the "Modpacks" tab → "Export…" → file type `.zip`, then drag the archive here.
         Or attach the game's `ModsConfig.xml`:
         `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\RimWorld by Ludeon Studios\Config\ModsConfig.xml`,

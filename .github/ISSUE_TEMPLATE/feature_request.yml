@@ -5,8 +5,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Спасибо за идею! Опишите, чего не хватает и как это должно работать.
-        Thanks for the idea! Describe what's missing and how it should work.
+        Какую задачу вы хотите решить? Приведите пример из своей игры.
+        What would you like to do? Give an example from your game.
 
   - type: textarea
     id: idea
@@ -15,7 +15,7 @@ body:
       description: Что должна уметь программа / What the app should be able to do
       placeholder: |
         Хочу, чтобы сборку можно было отправить другу одной ссылкой.
-        I'd like to send a modpack to a friend as one link.
+        I'd like to send a modpack to a friend with a single link.
     validations:
       required: true
 

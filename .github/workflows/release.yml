@@ -1,4 +1,4 @@
-name: Release
+name: Windows release
 
 # Push a tag like v2.0.0 to build the exe (and, in the `linux` job, the Linux .tar.gz and
 # AppImage, added to the same release), attach it to a GitHub release and
