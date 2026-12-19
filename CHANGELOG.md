@@ -1,5 +1,13 @@
 # Release history / История версий
 
+## [v2.2.6](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.6)
+
+The manager now reads the mods' own files: it finds mods that won't work without another mod's code even when their authors don't say so, shows which mods override each other, counts what a save would lose when you turn a mod off, explains why a mod stands where it does, and offers replacements for abandoned mods. Added a seasonal look with snow and a New Year garland, which can be turned off. Calmer theme colors, and previews that stayed blank now show.
+
+Менеджер теперь читает файлы самих модов: находит моды, которые не заработают без чужого кода, даже если автор об этом не написал, показывает, какие моды перекрывают друг друга, считает, что пропадёт из сейва при выключении мода, объясняет, почему мод стоит на своём месте, и предлагает замену заброшенным модам. Появилось сезонное оформление со снегом и новогодней гирляндой, его можно выключить. Цвета тем стали спокойнее, а превью, которые раньше не показывались, теперь видны.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.5...v2.2.6)
+
 ## [v2.2.5](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.5)
 
 The manager now detects circular dependencies and lets you hide individual order warnings. Improved settings import and small-window layouts.

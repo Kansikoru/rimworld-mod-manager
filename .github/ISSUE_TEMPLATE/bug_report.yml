@@ -40,7 +40,7 @@ body:
     attributes:
       label: Версия программы / Manager version
       description: Видна в шапке программы, рядом с названием / Shown in the program's header, next to its name
-      placeholder: "2.2.5"
+      placeholder: "2.2.6"
     validations:
       required: true
 
