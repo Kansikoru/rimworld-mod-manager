@@ -122,7 +122,7 @@ pub fn load_or_cache_image(
     if let Some(img) = disk_cache.load(source_path) {
         return Some(img);
     }
-    let img = image::open(source_path).ok()?;
+    let img = crate::fs_util::open_image(source_path).ok()?;
     let thumb = make_thumbnail(&img, target_size);
     disk_cache.save(source_path, &thumb);
     Some(to_color_image(&thumb))
@@ -160,5 +160,29 @@ mod tests {
         assert_eq!(thumb.dimensions(), (64, 64));
         assert_eq!(thumb.get_pixel(2, 32)[0], 255);
         assert_eq!(thumb.get_pixel(61, 32)[2], 255);
+    }
+
+    /// A JPEG named `Preview.png`, as mods ship it: the game shows it, so the manager makes its
+    /// thumbnail too (it stayed a category icon before).
+    #[test]
+    fn a_jpeg_named_png_gets_its_thumbnail() {
+        let dir = std::env::temp_dir().join(format!("rwmm_jpeg_as_png_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let preview = dir.join("Preview.png");
+        image::RgbImage::from_pixel(96, 54, image::Rgb([30, 140, 60]))
+            .save_with_format(&preview, image::ImageFormat::Jpeg)
+            .unwrap();
+        assert!(image::open(&preview).is_err(), "the extension alone misleads");
+
+        let cache = IconDiskCache::new(dir.join("thumbnails"));
+        let thumb = load_or_cache_image(&cache, &preview, 64).expect("made by the file's content");
+        assert_eq!(thumb.size, [64, 64]);
+        // Green, give or take the JPEG's rounding.
+        let middle = thumb.pixels[32 * 64 + 32];
+        assert!(middle.g() > 120 && middle.r() < 60, "{middle:?}");
+        // And it was cached as a real PNG, read back next time.
+        assert!(cache.load(&preview).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

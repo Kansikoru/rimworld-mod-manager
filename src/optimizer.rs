@@ -250,7 +250,7 @@ fn stays_png(w: u32, h: u32, max_size: Option<u32>) -> Option<ConvertOutcome> {
 /// Encodes `source` into `dds_path` (which may live elsewhere, e.g. when the source was moved
 /// to the backup folder).
 pub fn encode_texture(source: &Path, dds_path: &Path, opts: ConvertOptions) -> Result<ConvertOutcome, String> {
-    let mut img = image::open(source).map_err(|e| format!("{}: {}", source.display(), e))?;
+    let mut img = crate::fs_util::open_image(source).map_err(|e| format!("{}: {}", source.display(), e))?;
 
     let (w, h) = (img.width(), img.height());
     if let Some(skipped) = stays_png(w, h, opts.max_size) {
@@ -606,7 +606,7 @@ pub fn detect_orientation(dds: &Path, source: &Path) -> Result<Orientation, Stri
     let file = std::fs::File::open(dds).map_err(|e| format!("{}: {}", dds.display(), e))?;
     let dds_file = image_dds::ddsfile::Dds::read(file).map_err(|e| format!("{}: {}", dds.display(), e))?;
     let decoded = image_dds::image_from_dds(&dds_file, 0).map_err(|e| format!("{}: {}", dds.display(), e))?;
-    let mut src = image::open(source)
+    let mut src = crate::fs_util::open_image(source)
         .map_err(|e| format!("{}: {}", source.display(), e))?
         .to_rgba8();
     // A DDS made smaller (`max_size`): the source the way it was made smaller then.

@@ -34,7 +34,7 @@ pub fn image_path(dir: &Path, name: &str) -> PathBuf {
 
 /// Makes `source` the picture of a set: cut to a centered square and scaled to 256 px.
 pub fn set_image(dir: &Path, name: &str, source: &Path) -> Result<(), String> {
-    let img = image::open(source).map_err(|e| e.to_string())?;
+    let img = crate::fs_util::open_image(source).map_err(|e| e.to_string())?;
     let side = img.width().min(img.height());
     if side == 0 {
         return Err("empty image".into());
@@ -54,7 +54,7 @@ pub fn load_image(dir: &Path, name: &str) -> Option<RgbaImage> {
     if !path.is_file() {
         return None;
     }
-    image::open(path).ok().map(|i| i.to_rgba8())
+    crate::fs_util::open_image(&path).ok().map(|i| i.to_rgba8())
 }
 
 pub fn remove_image(dir: &Path, name: &str) {

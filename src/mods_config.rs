@@ -513,22 +513,36 @@ pub fn write_active_mods(config_path: &Path, active_mods: &[String], game_versio
 /// Copies are a few KB each, so a long history costs nothing.
 const MAX_CONFIG_BACKUPS: usize = 30;
 
-/// Copies ModsConfig.xml to `<backup_dir>/ModsConfig.<unix time>.xml` and keeps the newest `keep` copies.
+/// Copies ModsConfig.xml to `<backup_dir>/ModsConfig.<unix time>-<n>.xml` and keeps the newest
+/// `keep` copies.
 pub fn backup_config(config_path: &Path, backup_dir: &Path, keep: usize) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+
     std::fs::create_dir_all(backup_dir)?;
+    let contents = std::fs::read(config_path)?;
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // Zero-padded names sort chronologically (file copies keep the source's modified time,
-    // so timestamps on disk can't be used for ordering).
+    // Zero-padded names sort chronologically. A name is taken by creating its file
+    // (`create_new`), not by checking that it is free first: two saves in the same second
+    // (two managers, or the tests running side by side) would both see the same name free
+    // and copy into one file, and on Windows the second copy then fails.
     let mut n = 0u32;
-    let mut target = backup_dir.join(format!("ModsConfig.{secs:020}-{n:03}.xml"));
-    while target.exists() {
-        n += 1;
-        target = backup_dir.join(format!("ModsConfig.{secs:020}-{n:03}.xml"));
+    let (target, mut file) = loop {
+        let target = backup_dir.join(format!("ModsConfig.{secs:020}-{n:03}.xml"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(file) => break (target, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    if let Err(e) = file.write_all(&contents) {
+        drop(file);
+        let _ = std::fs::remove_file(&target);
+        return Err(e);
     }
-    std::fs::copy(config_path, &target)?;
+    drop(file);
 
     let mut backups: Vec<PathBuf> = std::fs::read_dir(backup_dir)?
         .flatten()
@@ -760,6 +774,36 @@ mod tests {
             backup_config(&cfg, &bdir, 3).unwrap();
         }
         assert_eq!(std::fs::read_dir(&bdir).unwrap().count(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Saves at the same moment (two managers, or the tests running side by side) each get
+    /// their own copy: none fails because another one took the same name first.
+    #[test]
+    fn backups_made_at_the_same_moment_never_collide() {
+        let dir = temp_dir("backup_race");
+        let cfg = dir.join("ModsConfig.xml");
+        std::fs::write(&cfg, SAMPLE).unwrap();
+        let bdir = dir.join("backups");
+        let start = std::sync::Barrier::new(12);
+        let made: Vec<PathBuf> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..12)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        (0..10)
+                            .map(|_| backup_config(&cfg, &bdir, 1000).expect("every backup is made"))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().unwrap()).collect()
+        });
+        let unique: std::collections::HashSet<_> = made.iter().collect();
+        assert_eq!(unique.len(), made.len(), "two saves got the same backup");
+        for path in &made {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), SAMPLE);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -113,19 +113,27 @@ pub fn backup_latest_save(saves_dir: &Path, keep: usize) -> std::io::Result<Opti
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    // A name is taken by creating its file (`create_new`), not by checking that it is free
+    // first: two backups in the same second would both pick one name (see
+    // `mods_config::backup_config`).
     let mut n = 0u32;
-    let mut target = backup_dir.join(format!("{stem}.{secs:020}-{n:03}.rws"));
-    while target.exists() {
-        n += 1;
-        target = backup_dir.join(format!("{stem}.{secs:020}-{n:03}.rws"));
-    }
-
-    std::fs::copy(&latest_path, &target)?;
+    let (target, mut file) = loop {
+        let target = backup_dir.join(format!("{stem}.{secs:020}-{n:03}.rws"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(file) => break (target, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
     // The backup keeps the save's own time: that is how an unchanged save is recognized.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&target)
-        .and_then(|f| f.set_modified(latest_mtime))?;
+    let copied = std::fs::File::open(&latest_path)
+        .and_then(|mut from| std::io::copy(&mut from, &mut file))
+        .and_then(|_| file.set_modified(latest_mtime));
+    drop(file);
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&target);
+        return Err(e);
+    }
 
     // Rotate backups of exactly this save: "Colony.2" has its own ("Colony." is a prefix of both).
     let mut backups: Vec<PathBuf> = std::fs::read_dir(&backup_dir)?

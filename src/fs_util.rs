@@ -375,6 +375,13 @@ pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     })
 }
 
+/// Opens a picture by what is in the file, not by its extension. Mods ship JPEGs named
+/// `Preview.png` (44 of 778 previews on one PC) and the game shows them, as it reads textures by
+/// their content too; `image::open` trusted the extension and failed on every one of them.
+pub fn open_image(path: &Path) -> image::ImageResult<image::DynamicImage> {
+    image::ImageReader::open(path)?.with_guessed_format()?.decode()
+}
+
 /// A copy that failed, and on which file or folder.
 #[derive(Debug)]
 pub struct CopyError {
