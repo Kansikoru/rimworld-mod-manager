@@ -162,10 +162,14 @@ pub fn render_workshop_view(app: &mut App, ui: &mut Ui) {
                                 Section::Mods => TranslationKey::WsPickHint,
                                 Section::Collections | Section::Downloaded => TranslationKey::WsPickCollectionHint,
                             };
-                            card_container(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(egui::RichText::new(t.get(hint)).color(THEME.text_muted));
-                            });
+                            // A seasonal scene as tall as the column, else a plain card.
+                            let size = Vec2::new(ui.available_width(), ui.available_height().min(height));
+                            if !crate::ui::seasons::empty_scene(ui, size, t.get(hint)) {
+                                card_container(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(egui::RichText::new(t.get(hint)).color(THEME.text_muted));
+                                });
+                            }
                         }
                     }
                 },
@@ -222,7 +226,8 @@ fn render_toolbar(app: &mut App, ui: &mut Ui, actions: &mut Vec<WsAction>) {
     let t = app.i18n;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        // Mods / Collections: the picked one is filled.
+        // Mods / Collections / Downloaded: chips like the filters of the Mods tab, the picked
+        // one on the accent tint (the filled color stays for the one main button).
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let downloaded = crate::i18n::tr!("Скачанные", "Downloaded", "已下载");
@@ -231,12 +236,7 @@ fn render_toolbar(app: &mut App, ui: &mut Ui, actions: &mut Vec<WsAction>) {
                 (Section::Collections, t.get(TranslationKey::WsSectionCollections)),
                 (Section::Downloaded, downloaded),
             ] {
-                let style = if app.workshop.query.section == section {
-                    ButtonStyle::Primary
-                } else {
-                    ButtonStyle::Secondary
-                };
-                let button = styled_button(ui, None, name, style);
+                let button = chip(ui, None, name, 0, app.workshop.query.section == section);
                 let button = if section == Section::Downloaded {
                     button.on_hover_text(crate::i18n::tr!(
                         "Коллекции, которые вы скачивали через менеджер",
@@ -264,7 +264,7 @@ fn render_toolbar(app: &mut App, ui: &mut Ui, actions: &mut Vec<WsAction>) {
         if search_input_width(ui, &mut app.workshop.search, t.get(placeholder), field_w) {
             actions.push(WsAction::Search);
         }
-        if primary_button_icon(ui, ICON_SEARCH, t.get(TranslationKey::WsBtnSearch)).clicked() {
+        if secondary_button_icon(ui, ICON_SEARCH, t.get(TranslationKey::WsBtnSearch)).clicked() {
             actions.push(WsAction::Search);
         }
         // A search is sorted by relevance: the sort applies to the catalog.
@@ -284,20 +284,20 @@ fn render_toolbar(app: &mut App, ui: &mut Ui, actions: &mut Vec<WsAction>) {
             ui.end_row();
         }
         ui.add_enabled_ui(browsing && app.workshop.query.text.is_empty(), |ui| {
-            egui::ComboBox::from_id_salt("ws_sort")
-                .selected_text(sort_label(t, app.workshop.query.sort))
+            let combo = egui::ComboBox::from_id_salt("ws_sort")
+                .selected_text(chip_text(sort_label(t, app.workshop.query.sort)))
                 .width(sort_w)
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .show_ui(ui, |ui| {
-                    for sort in BrowseSort::ALL {
-                        if ui
-                            .selectable_label(app.workshop.query.sort == sort, sort_label(t, sort))
-                            .clicked()
-                        {
-                            actions.push(WsAction::Sort(sort));
-                        }
+                .wrap_mode(egui::TextWrapMode::Extend);
+            chip_combo(ui, combo, |ui| {
+                for sort in BrowseSort::ALL {
+                    if ui
+                        .selectable_label(app.workshop.query.sort == sort, sort_label(t, sort))
+                        .clicked()
+                    {
+                        actions.push(WsAction::Sort(sort));
                     }
-                });
+                }
+            });
         });
         // Every RimWorld Workshop tag in one menu: the item types (any number), then the game
         // version (one). The button shows how many are on.
@@ -324,9 +324,9 @@ fn render_toolbar(app: &mut App, ui: &mut Ui, actions: &mut Vec<WsAction>) {
                 });
                 ui.add_space(8.0);
                 ui.label(
-                    egui::RichText::new(crate::i18n::tr!("ВЕРСИЯ ИГРЫ", "GAME VERSION", "游戏版本"))
+                    egui::RichText::new(crate::i18n::tr!("Версия игры", "Game version", "游戏版本"))
                         .color(THEME.text_muted)
-                        .size(11.0)
+                        .size(12.0)
                         .strong(),
                 );
                 ui.horizontal_wrapped(|ui| {
@@ -432,7 +432,7 @@ fn render_grid(
                     egui::Label::new(
                         egui::RichText::new(t.get(TranslationKey::WsSteamServerError))
                             .color(THEME.text_secondary)
-                            .size(12.5),
+                            .size(13.0),
                     )
                     .wrap(),
                 );
@@ -545,7 +545,7 @@ fn render_grid(
             ui.label(
                 egui::RichText::new(t.get(TranslationKey::WsViaSteamClient))
                     .color(THEME.text_muted)
-                    .size(12.5),
+                    .size(13.0),
             )
             .on_hover_text(t.get(TranslationKey::WsViaSteamClientHint));
         }
@@ -845,7 +845,7 @@ fn details_head(ui: &mut Ui, item: &WorkshopItem, preview: Option<&egui::Texture
         egui::Label::new(
             egui::RichText::new(&item.title)
                 .color(THEME.text_primary)
-                .size(17.0)
+                .size(18.0)
                 .strong(),
         )
         .wrap(),
@@ -876,7 +876,7 @@ fn details_tail(ui: &mut Ui, item: &WorkshopItem) {
             egui::Label::new(
                 egui::RichText::new(&item.description)
                     .color(THEME.text_secondary)
-                    .size(12.5),
+                    .size(13.0),
             )
             .wrap(),
         );
@@ -1027,7 +1027,7 @@ fn render_collection_details(
                         }
                         if ui
                             .add(
-                                egui::Label::new(egui::RichText::new(&m.title).color(THEME.text_secondary).size(12.5))
+                                egui::Label::new(egui::RichText::new(&m.title).color(THEME.text_secondary).size(13.0))
                                     .truncate()
                                     .sense(Sense::click()),
                             )

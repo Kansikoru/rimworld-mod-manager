@@ -56,6 +56,7 @@ RimWorld Mod Manager: a Rust program (window on egui/eframe) that manages mods f
 | Reading logs and crashes | [analyzer.rs](src/analyzer.rs) |
 | Interface texts and their translations | [i18n.rs](src/i18n.rs) and the `tr!` macro right in the code |
 | Colours and themes | [ui/theme.rs](src/ui/theme.rs) |
+| Seasonal look (snow, leaves, garland) | [ui/seasons.rs](src/ui/seasons.rs) |
 | Buttons, tags, cards | [ui/components.rs](src/ui/components.rs) |
 | Paths and quirks of Windows, Linux, macOS | [platform/](src/platform) |
 | Version number | [Cargo.toml](Cargo.toml) |
@@ -83,6 +84,7 @@ Areas of the application, `src/app/`:
 | [translations_tab.rs](src/app/translations_tab.rs) | Finding translations for one mod and for a whole modpack, ticks, subscribing |
 | [optimizer_tab.rs](src/app/optimizer_tab.rs) | Running and rolling back texture optimization, the video memory check before playing |
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Log analysis, the companion, the last working order |
+| [content_check.rs](src/app/content_check.rs) | Checking a list by the mods' files: code that is missing, overrides, what a save would lose, reasons for a place, replacements |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Finding the broken mod step by step |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Installing SteamCMD and downloading through it |
 
@@ -100,6 +102,9 @@ Areas of the application, `src/app/`:
 | [mod_colors.rs](src/mod_colors.rs) | Colour marks of mods |
 | [relations.rs](src/relations.rs) | Highlighting related mods: translations, add-ons, dependencies |
 | [icon_cache.rs](src/icon_cache.rs) | Cache of mod pictures |
+| [mod_content.rs](src/mod_content.rs) | What the game loads from each mod with this list: DLLs, defs, replacing patches. What was read is cached |
+| [dotnet.rs](src/dotnet.rs) | Reading a DLL without .NET: its assembly name, the assemblies it needs, its classes |
+| [replacements.rs](src/replacements.rs) | Who continues an abandoned mod: the list of the mod "Use This Instead" (Mlie, MIT licence) |
 
 ## Load order and dependencies
 
@@ -110,19 +115,21 @@ Areas of the application, `src/app/`:
 | [community_rules.rs](src/community_rules.rs) | Load order rules: built-in ones and the RimSort database |
 | [user_order.rs](src/user_order.rs) | The user's own rules: "Remember this place in the load order" |
 | [dependency_ignore.rs](src/dependency_ignore.rs) | Pairs of mods whose order the user hid with "Don't show again" |
+| [hidden_needs.rs](src/hidden_needs.rs) | Mods whose code is built on another mod's though their `About.xml` doesn't say so |
+| [overrides.rs](src/overrides.rs) | Which mods change the same thing, and whose word is the last |
 | [version_check.rs](src/version_check.rs) | Whether a mod is made for the game's version |
 | [mods_config.rs](src/mods_config.rs) | Reading and writing `ModsConfig.xml`, backups. A file that can't be read is not an empty list, and a list without Core is never written |
 
 **How sorting works.** Mods are linked by rules "this one before that one". Rules are added from the strongest to the weakest, and a rule that would close a circle is not added:
 
-1. The mods' own `About.xml`: force rules first, then `loadAfter`/`loadBefore`, then dependencies. The game checks these too.
+1. The mods' own `About.xml`: force rules first, then `loadAfter`/`loadBefore`, then dependencies. The game checks these too. After them the order by code: the DLL a mod is built on is loaded before it (`hidden_needs.rs`).
 2. Core and the DLCs in their order. Above them go the mods that ask for it (Loading Progress, Faster Game Loading), below them all the others.
 3. The user's own rules.
 4. Translations after their mod.
 5. Community rules.
 6. HugsLib and VEF higher up.
 
-Among mods whose order doesn't matter, the group decides (frameworks, races, items, patches…); within a group the user's order stays.
+Among mods whose order doesn't matter, the group decides (frameworks, races, items, patches…); within a group the user's order stays. Each rule in the graph carries its reason (`OrderWhy`): by it `explain_place` tells why a mod stands where it does.
 
 ## Steam and the Workshop
 
@@ -160,6 +167,7 @@ Among mods whose order doesn't matter, the group decides (frameworks, races, ite
 | [modlist_images.rs](src/modlist_images.rs) | Modpack pictures |
 | [modlist_tags.rs](src/modlist_tags.rs) | Modpack tags |
 | [saves.rs](src/saves.rs) | A save's mod list, save backups |
+| [save_content.rs](src/save_content.rs) | What of the mods is in a save: creatures, items, the rest |
 | [mod_versions.rs](src/mod_versions.rs) | A mod's previous version before an update, and bringing it back |
 | [last_good.rs](src/last_good.rs) | The last working set of mods: what has changed since |
 
@@ -209,10 +217,12 @@ All in `src/ui/`. Screens only draw and call `App`'s methods.
 | [view_bisect.rs](src/ui/view_bisect.rs) | The "Find the broken mod" window |
 | [view_name_search.rs](src/ui/view_name_search.rs) | The "Find mods by name" window |
 | [view_changelog.rs](src/ui/view_changelog.rs) | The "What changed" window |
+| [view_content.rs](src/ui/view_content.rs) | All that `content_check` tells: lines of the dependency alert, notes in a mod's card, the analyzer's "What overrides what", what a save would lose |
 | [view_steamcmd.rs](src/ui/view_steamcmd.rs) | The SteamCMD window |
 | [view_search.rs](src/ui/view_search.rs) | App-wide search (Ctrl+K) |
 | [components.rs](src/ui/components.rs) | Shared elements: buttons, tags, cards, menu items |
 | [theme.rs](src/ui/theme.rs) | Themes and colours, the window's title bar |
+| [seasons.rs](src/ui/seasons.rs) | The seasonal look by the date: snow and a garland, petals, fireflies, leaves. Snow on tabs left unopened, a small scene in the Workshop's empty column |
 | [icons.rs](src/ui/icons.rs) | Icons |
 
 ## Operating systems
@@ -264,6 +274,7 @@ On Windows everything is in `%LOCALAPPDATA%\RimWorldModManager`, on Linux in `~/
 | `last_good.json`, `load_times.json`, `bisect.json` | The last working order, load history, an unfinished broken-mod search |
 | `load_probe.csv`, `verbose_log_for_load_profile.txt` | Load measurements |
 | `companion_report.json`, `tick_profile.json`, `tick_profile.request` | Exchange with the companion; they live in `RimWorldModManager` inside the game's data folder (next to `Config`), this is the fallback place |
+| `replacements.json.gz` | The list of replacements for abandoned mods, updated with the check of mod updates |
 | `workshop_ids.json`, `category_cache.json`, `texture_sides_cache.tsv`, `cache\` | Caches, rebuilt by themselves |
 | `update_check.json` | The last new-version check |
 | `steamcmd\` | SteamCMD and its downloads |
@@ -318,7 +329,7 @@ cargo test --lib real_order_complaints -- --ignored --nocapture
 | [linux-release.yml](.github/workflows/linux-release.yml) | AppImage and tar.gz. Can be run by hand |
 | [macos-release.yml](.github/workflows/macos-release.yml) | A zip with the app. Can be run by hand |
 
-The program takes its own screenshots, with the window off screen: `RWMM_SCREENSHOT` (file), `RWMM_WINDOW` (size), `RWMM_TAB` (tab), `RWMM_WAIT` (seconds), `RWMM_SET` and `RWMM_SAVE` (which modpack or save to open).
+The program takes its own screenshots, with the window off screen: `RWMM_SCREENSHOT` (file), `RWMM_WINDOW` (size), `RWMM_TAB` (tab), `RWMM_WAIT` (seconds), `RWMM_SET` and `RWMM_SAVE` (which modpack or save to open), `RWMM_SEASON` (the seasonal look: newyear, winter, spring, summer, autumn; without it the pictures have none).
 
 ## Rules that are easy to break
 

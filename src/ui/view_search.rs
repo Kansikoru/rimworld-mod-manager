@@ -279,9 +279,9 @@ pub fn render(app: &mut App, ctx: &egui::Context) {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut query)
                     .hint_text(tr!(
-                        "Поиск: вкладки, настройки, сборки, сохранения, действия…",
-                        "Search: tabs, settings, modpacks, saves, actions…",
-                        "搜索：标签页、设置、整合包、存档、操作……"
+                        "Поиск: вкладки, настройки, сборки, сохранения, действия",
+                        "Search: tabs, settings, modpacks, saves, actions",
+                        "搜索：标签页、设置、整合包、存档、操作"
                     ))
                     .desired_width(f32::INFINITY)
                     .font(egui::FontId::proportional(16.0))

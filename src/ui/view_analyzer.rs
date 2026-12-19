@@ -15,6 +15,7 @@ enum Section {
     Errors,
     FullLog,
     Changes,
+    Overlaps,
     Bisect,
     LoadTime,
     InGame,
@@ -27,6 +28,7 @@ impl Section {
             Section::Errors => crate::i18n::tr!("Ошибки", "Errors", "错误"),
             Section::FullLog => t.get(TranslationKey::AnalyzerTabFullLog),
             Section::Changes => crate::i18n::tr!("Что изменилось", "What changed", "有何变化"),
+            Section::Overlaps => crate::i18n::tr!("Что чем перекрыто", "What overrides what", "谁覆盖了谁"),
             Section::Bisect => crate::i18n::tr!("Поиск сломанного мода", "Find the broken mod", "查找出错模组"),
             Section::LoadTime => crate::i18n::tr!("Время загрузки", "Load time", "加载时间"),
             Section::InGame => crate::i18n::tr!("Нагрузка в игре", "In-game load", "游戏内负载"),
@@ -39,6 +41,7 @@ impl Section {
             Section::Errors => ICON_STATUS_ERROR,
             Section::FullLog => ICON_INFO,
             Section::Changes => ICON_HISTORY,
+            Section::Overlaps => ICON_STATUS_DUPLICATE,
             Section::Bisect => ICON_SEARCH,
             Section::LoadTime => ICON_ROCKET,
             Section::InGame => ICON_OPTIMIZER,
@@ -59,6 +62,11 @@ pub fn open_errors(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(section_id(), Section::Errors));
 }
 
+/// Opens the page of mods that override each other (`RWMM_TAB=analyzer-overrides`).
+pub fn open_overlaps(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(section_id(), Section::Overlaps));
+}
+
 pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
     let section_id = section_id();
@@ -71,18 +79,26 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
         .as_ref()
         .map(|r| (r.culprits.len().max(usize::from(r.has_hard_crash)), true));
 
+    let overlaps = app.content.overlaps.iter().filter(|o| !o.intended).count();
     let count_of = |item: Section| match item {
         Section::Errors => errors_count.filter(|(n, _)| *n > 0),
+        Section::Overlaps if overlaps > 0 => Some((overlaps, false)),
         _ => None,
     };
     let groups: [(&str, &[Section]); 2] = [
         (
-            crate::i18n::tr!("ОТЧЁТ", "REPORT", "报告"),
+            crate::i18n::tr!("Отчёт", "Report", "报告"),
             &[Section::Overview, Section::Errors, Section::FullLog],
         ),
         (
-            crate::i18n::tr!("ДИАГНОСТИКА", "DIAGNOSTICS", "诊断"),
-            &[Section::Changes, Section::Bisect, Section::LoadTime, Section::InGame],
+            crate::i18n::tr!("Диагностика", "Diagnostics", "诊断"),
+            &[
+                Section::Changes,
+                Section::Overlaps,
+                Section::Bisect,
+                Section::LoadTime,
+                Section::InGame,
+            ],
         ),
     ];
     let items = groups.iter().flat_map(|(_, items)| items.iter());
@@ -186,6 +202,7 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
                         },
                         Section::FullLog => {}
                         Section::Changes => render_last_good_card(app, ui),
+                        Section::Overlaps => super::view_content::overlaps_page(app, ui),
                         Section::Bisect => super::view_bisect::render_bisect_card(app, ui),
                         Section::LoadTime => {
                             render_load_time_card(app, ui);
@@ -315,7 +332,7 @@ fn render_overview(app: &mut App, ui: &mut Ui) -> bool {
             ui.spacing_mut().item_spacing = egui::Vec2::new(8.0, 8.0);
             // Also useful when there are errors but no identified culprit.
             if (!report.culprits.is_empty() || report.total_errors > 0 || report.has_hard_crash)
-                && success_button_icon(ui, ICON_COPY, t.get(TranslationKey::CrashBtnCopyPrompt)).clicked()
+                && secondary_button_icon(ui, ICON_COPY, t.get(TranslationKey::CrashBtnCopyPrompt)).clicked()
             {
                 let prompt = generate_ai_diagnostic_prompt(report, t.language());
                 ui.ctx().copy_text(prompt);
@@ -377,7 +394,7 @@ fn render_culprits(ui: &mut Ui, t: crate::i18n::I18n, report: &crate::analyzer::
                     ui.heading(
                         egui::RichText::new(&culprit.mod_name)
                             .color(THEME.text_primary)
-                            .size(15.0)
+                            .size(16.0)
                             .strong(),
                     );
                     if let Some(ref pkg_id) = culprit.package_id {
@@ -483,7 +500,7 @@ fn render_system_issue_card(
         ui.vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.add(svg_icon(icon, egui::Vec2::splat(20.0), color));
-                ui.label(egui::RichText::new(title).color(color).size(15.0).strong());
+                ui.label(egui::RichText::new(title).color(color).size(16.0).strong());
             });
             ui.add_space(6.0);
             ui.label(egui::RichText::new(desc).color(THEME.text_secondary).size(13.0));
@@ -496,7 +513,7 @@ fn render_system_issue_card(
             }
             if optimizer_available {
                 ui.add_space(8.0);
-                if primary_button_icon(ui, ICON_OPTIMIZER, t.get(TranslationKey::CrashBtnGoToOptimizer)).clicked() {
+                if secondary_button_icon(ui, ICON_OPTIMIZER, t.get(TranslationKey::CrashBtnGoToOptimizer)).clicked() {
                     go_to_opt = true;
                 }
             }
@@ -514,7 +531,7 @@ pub fn render_last_good_card(app: &mut App, ui: &mut Ui) {
                 ui.heading(
                     egui::RichText::new(t.get(TranslationKey::LastGoodTitle))
                         .color(THEME.text_primary)
-                        .size(15.0)
+                        .size(16.0)
                         .strong(),
                 );
 
@@ -620,7 +637,7 @@ pub fn render_last_good_card(app: &mut App, ui: &mut Ui) {
                 ui.add_space(6.0);
                 let idle = app.bisect.session.is_none();
                 let label = t.get(TranslationKey::LastGoodBtnBisect);
-                let mut button = button_if(ui, idle, Some(ICON_SEARCH), label, ButtonStyle::Primary);
+                let mut button = button_if(ui, idle, Some(ICON_SEARCH), label, ButtonStyle::Secondary);
                 if !idle {
                     button = button.on_hover_text(crate::i18n::tr!(
                         "Поиск сломанного мода уже идёт: сначала закончите или отмените его",
@@ -652,7 +669,7 @@ pub fn render_load_time_card(app: &mut App, ui: &mut Ui) {
                 ui.heading(
                     egui::RichText::new(t.get(TranslationKey::LoadTimeTitle))
                         .color(THEME.text_primary)
-                        .size(15.0)
+                        .size(16.0)
                         .strong(),
                 )
                 .on_hover_text(t.get(TranslationKey::LoadTimeHint));
@@ -727,7 +744,7 @@ fn render_load_profile_card(app: &App, ui: &mut Ui, report: &crate::analyzer::Lo
                 ui.heading(
                     egui::RichText::new(t.get(TranslationKey::LoadProfileTitle))
                         .color(THEME.text_primary)
-                        .size(15.0)
+                        .size(16.0)
                         .strong(),
                 )
                 .on_hover_text(t.get(TranslationKey::LoadProfileHint));
@@ -738,7 +755,7 @@ fn render_load_profile_card(app: &App, ui: &mut Ui, report: &crate::analyzer::Lo
                 ui.add_space(4.0);
                 if pending {
                     report_note(ui, t.get(TranslationKey::LoadProfilePending), THEME.accent_amber);
-                } else if primary_button_icon(ui, ICON_PLAY, t.get(TranslationKey::LoadProfileMeasure)).clicked() {
+                } else if secondary_button_icon(ui, ICON_PLAY, t.get(TranslationKey::LoadProfileMeasure)).clicked() {
                     measure = true;
                 }
                 return;
@@ -780,14 +797,14 @@ fn render_load_profile_card(app: &App, ui: &mut Ui, report: &crate::analyzer::Lo
                         ui.label(
                             egui::RichText::new(parts.join(" · "))
                                 .color(THEME.text_muted)
-                                .size(11.5),
+                                .size(12.0),
                         );
                     }
                     if m.unmatched_class {
                         ui.label(
                             egui::RichText::new(t.get(TranslationKey::LoadProfileUnknownClass))
                                 .color(THEME.text_muted)
-                                .size(11.5),
+                                .size(12.0),
                         );
                     }
                     if let Some(&(odd, _)) = app.analyzer.odd_textures.get(&m.id.to_lowercase()).filter(|c| c.0 > 0) {
@@ -797,7 +814,7 @@ fn render_load_profile_card(app: &App, ui: &mut Ui, report: &crate::analyzer::Lo
                                 &[&odd.to_string()],
                             ))
                             .color(THEME.accent_amber)
-                            .size(11.5),
+                            .size(12.0),
                         )
                         .on_hover_text(t.get(TranslationKey::LoadProfileOddTexturesHint));
                     }
@@ -839,7 +856,7 @@ fn render_companion_report_card(app: &App, ui: &mut Ui) {
                 ui.heading(
                     egui::RichText::new(t.get(TranslationKey::CompanionReportTitle))
                         .color(THEME.text_primary)
-                        .size(15.0)
+                        .size(16.0)
                         .strong(),
                 )
                 .on_hover_text(t.get(TranslationKey::CompanionReportHint));
@@ -889,7 +906,7 @@ fn render_tick_profile_card(app: &App, ui: &mut Ui) -> bool {
                 ui.heading(
                     egui::RichText::new(t.get(TranslationKey::TickProfileTitle))
                         .color(THEME.text_primary)
-                        .size(15.0)
+                        .size(16.0)
                         .strong(),
                 );
             });
@@ -982,7 +999,7 @@ fn render_tick_profile_card(app: &App, ui: &mut Ui) -> bool {
                         egui::Label::new(
                             egui::RichText::new(if m.name.is_empty() { &m.id } else { &m.name })
                                 .color(THEME.text_secondary)
-                                .size(12.5),
+                                .size(13.0),
                         )
                         .truncate(),
                     )
@@ -995,7 +1012,7 @@ fn render_tick_profile_card(app: &App, ui: &mut Ui) -> bool {
 }
 
 fn report_note(ui: &mut Ui, text: &str, color: Color32) -> egui::Response {
-    ui.add(egui::Label::new(egui::RichText::new(text).color(color).size(11.5)).wrap())
+    ui.add(egui::Label::new(egui::RichText::new(text).color(color).size(12.0)).wrap())
 }
 
 fn report_subheading(ui: &mut Ui, text: &str) -> egui::Response {
@@ -1082,7 +1099,7 @@ fn render_report_textures(ui: &mut Ui, t: crate::i18n::I18n, report: &crate::com
                         &[&m.uncompressed.to_string(), &size_text(t, m.uncompressed_bytes)],
                     ))
                     .color(THEME.accent_amber)
-                    .size(11.5),
+                    .size(12.0),
                 )
                 .on_hover_text(t.get(TranslationKey::CompanionVramUncompressedHint));
             }
@@ -1115,7 +1132,7 @@ fn render_report_defs<'a>(
         for (index, id) in [(p.winner, w), (p.loser, l)] {
             if let Some(steam_id) = find_mod(id).and_then(crate::app::workshop_id_of) {
                 let text = crate::i18n::fmt(t.get(TranslationKey::CompanionDefsPage), &[report.mod_name(index)]);
-                if ui.link(egui::RichText::new(text).size(11.5)).clicked() {
+                if ui.link(egui::RichText::new(text).size(12.0)).clicked() {
                     open_in_workshop_tab(ui.ctx(), &steam_id);
                 }
             }
@@ -1141,7 +1158,7 @@ fn render_report_defs<'a>(
             ui.label(
                 egui::RichText::new(format!("{}{more}", examples.join(", ")))
                     .color(THEME.text_muted)
-                    .size(11.5),
+                    .size(12.0),
             )
             .on_hover_text(all.join("\n"));
             if links {
@@ -1260,7 +1277,7 @@ fn render_report_patches(ui: &mut Ui, t: crate::i18n::I18n, report: &crate::comp
             ui.label(
                 egui::RichText::new(patchers.join("; "))
                     .color(THEME.text_muted)
-                    .size(11.5),
+                    .size(12.0),
             );
         });
     });
@@ -1366,7 +1383,7 @@ fn render_full_log_view(app: &mut App, ui: &mut Ui) {
                 ui,
                 t.get(TranslationKey::AnalyzerFilterAll),
                 if all_sel {
-                    ButtonStyle::Primary
+                    ButtonStyle::Selected
                 } else {
                     ButtonStyle::Secondary
                 },
@@ -1379,7 +1396,7 @@ fn render_full_log_view(app: &mut App, ui: &mut Ui) {
                 ui,
                 t.get(TranslationKey::AnalyzerFilterErrors),
                 if err_sel {
-                    ButtonStyle::Primary
+                    ButtonStyle::Selected
                 } else {
                     ButtonStyle::Secondary
                 },
@@ -1392,7 +1409,7 @@ fn render_full_log_view(app: &mut App, ui: &mut Ui) {
                 ui,
                 t.get(TranslationKey::AnalyzerFilterWarnings),
                 if warn_sel {
-                    ButtonStyle::Primary
+                    ButtonStyle::Selected
                 } else {
                     ButtonStyle::Secondary
                 },
@@ -1405,7 +1422,7 @@ fn render_full_log_view(app: &mut App, ui: &mut Ui) {
                 ui,
                 t.get(TranslationKey::AnalyzerFilterInfo),
                 if info_sel {
-                    ButtonStyle::Primary
+                    ButtonStyle::Selected
                 } else {
                     ButtonStyle::Secondary
                 },

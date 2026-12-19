@@ -288,7 +288,7 @@ fn render_list_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<SetAction>) {
         });
     });
     ui.add_space(10.0);
-    if primary_button_icon(ui, ICON_PLUS, t.get(TranslationKey::SetsNewFromCurrent)).clicked() {
+    if secondary_button_icon(ui, ICON_PLUS, t.get(TranslationKey::SetsNewFromCurrent)).clicked() {
         actions.push(new_set_dialog(app));
     }
     ui.add_space(10.0);
@@ -435,7 +435,7 @@ fn set_row(app: &App, ui: &mut Ui, list: &ModList, selected: bool) -> egui::Resp
     let clip = egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), egui::pos2(right, rect.bottom()));
     let name = painter.layout(
         list.name.clone(),
-        egui::FontId::proportional(13.5),
+        egui::FontId::proportional(14.0),
         if selected {
             THEME.text_primary
         } else {
@@ -446,7 +446,7 @@ fn set_row(app: &App, ui: &mut Ui, list: &ModList, selected: bool) -> egui::Resp
     let name = if name.size().x > text_w {
         let mut job = egui::text::LayoutJob::simple_singleline(
             list.name.clone(),
-            egui::FontId::proportional(13.5),
+            egui::FontId::proportional(14.0),
             THEME.text_primary,
         );
         job.wrap.max_width = text_w;
@@ -502,7 +502,7 @@ fn render_empty(app: &App, ui: &mut Ui, actions: &mut Vec<SetAction>) {
             egui::Label::new(
                 egui::RichText::new(t.get(TranslationKey::SetsHint))
                     .color(THEME.text_muted)
-                    .size(12.5),
+                    .size(13.0),
             )
             .halign(egui::Align::Center)
             .wrap(),
@@ -677,10 +677,11 @@ fn render_details(app: &App, ui: &mut Ui, actions: &mut Vec<SetAction>, with_mod
     });
     ui.add_space(8.0);
 
-    // The three main actions as buttons; the rest in the "More" menu.
+    // The three main actions as buttons (only "Enable and play" filled); the rest in the
+    // "More" menu.
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        if success_button_icon(ui, ICON_CHECK_ALL, t.get(TranslationKey::SetsBtnApply))
+        if secondary_button_icon(ui, ICON_CHECK_ALL, t.get(TranslationKey::SetsBtnApply))
             .on_hover_text(t.get(TranslationKey::SetsApplyHint))
             .clicked()
         {
@@ -841,7 +842,7 @@ fn render_details(app: &App, ui: &mut Ui, actions: &mut Vec<SetAction>, with_mod
         ui.label(
             egui::RichText::new(t.get(TranslationKey::SetsDetails))
                 .color(THEME.text_primary)
-                .size(15.0)
+                .size(16.0)
                 .strong(),
         );
         ui.add_space(4.0);
@@ -977,7 +978,7 @@ fn render_details(app: &App, ui: &mut Ui, actions: &mut Vec<SetAction>, with_mod
                     workshop > 0 && !busy,
                     Some(ICON_STEAM),
                     &label,
-                    ButtonStyle::Primary,
+                    ButtonStyle::Secondary,
                 );
                 if subscribe.clicked() {
                     actions.push(SetAction::SubscribeMissing(name.clone()));
@@ -1022,7 +1023,7 @@ fn render_settings_card(app: &App, ui: &mut Ui, name: &str, actions: &mut Vec<Se
         ui.label(
             egui::RichText::new(t.get(TranslationKey::SetsSettingsTitle))
                 .color(THEME.text_primary)
-                .size(15.0)
+                .size(16.0)
                 .strong(),
         );
         ui.add_space(4.0);
@@ -1103,28 +1104,28 @@ fn render_compare_window(app: &App, ctx: &egui::Context, actions: &mut Vec<SetAc
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.label(egui::RichText::new(&compare.first).color(THEME.accent_cyan).strong());
                 ui.label(egui::RichText::new(t.get(TranslationKey::SetsCompareWith)).color(THEME.text_muted));
-                egui::ComboBox::from_id_salt("set_compare_with")
-                    .selected_text(&second)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        let mut choices = vec![CompareWith::Current];
-                        choices.extend(
-                            app.modpacks
-                                .lists
-                                .iter()
-                                .filter(|l| l.name != compare.first)
-                                .map(|l| CompareWith::Modpack(l.name.clone())),
-                        );
-                        choices.extend(app.saves.list.iter().map(|s| CompareWith::Save(s.name.clone())));
-                        for choice in choices {
-                            if ui
-                                .selectable_label(choice == compare.with, with_label(&choice))
-                                .clicked()
-                            {
-                                actions.push(SetAction::Compare(compare.first.clone(), choice));
-                            }
+                let combo = egui::ComboBox::from_id_salt("set_compare_with")
+                    .selected_text(chip_text(second.as_str()))
+                    .width(260.0);
+                chip_combo(ui, combo, |ui| {
+                    let mut choices = vec![CompareWith::Current];
+                    choices.extend(
+                        app.modpacks
+                            .lists
+                            .iter()
+                            .filter(|l| l.name != compare.first)
+                            .map(|l| CompareWith::Modpack(l.name.clone())),
+                    );
+                    choices.extend(app.saves.list.iter().map(|s| CompareWith::Save(s.name.clone())));
+                    for choice in choices {
+                        if ui
+                            .selectable_label(choice == compare.with, with_label(&choice))
+                            .clicked()
+                        {
+                            actions.push(SetAction::Compare(compare.first.clone(), choice));
                         }
-                    });
+                    }
+                });
             });
             ui.add_space(6.0);
 
@@ -1152,7 +1153,7 @@ fn render_compare_window(app: &App, ctx: &egui::Context, actions: &mut Vec<SetAc
                     for id in ids {
                         let name = compare.names.get(&id.to_lowercase()).unwrap_or(id);
                         ui.add(
-                            egui::Label::new(egui::RichText::new(name).color(THEME.text_secondary).size(12.5))
+                            egui::Label::new(egui::RichText::new(name).color(THEME.text_secondary).size(13.0))
                                 .truncate(),
                         )
                         .on_hover_text(id);
@@ -1202,7 +1203,7 @@ fn render_set_mods(app: &App, ui: &mut Ui, list: &ModList, actions: &mut Vec<Set
                 &[&list.ids.len().to_string()],
             ))
             .color(THEME.text_primary)
-            .size(15.0)
+            .size(16.0)
             .strong(),
         );
         ui.add_space(4.0);
@@ -1317,7 +1318,7 @@ fn render_set_mods_column(app: &App, ui: &mut Ui, list: &ModList, actions: &mut 
             ui.set_height(44.0);
             ui.add_space(14.0);
             ui.label(
-                egui::RichText::new(crate::i18n::tr!("МОДЫ СБОРКИ", "MODPACK MODS", "整合包模组"))
+                egui::RichText::new(crate::i18n::tr!("Моды сборки", "Modpack mods", "整合包模组"))
                     .color(THEME.text_secondary)
                     .size(12.0)
                     .strong(),
@@ -1382,7 +1383,7 @@ fn render_set_mods_column(app: &App, ui: &mut Ui, list: &ModList, actions: &mut 
                                             );
                                             ui.add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(&name).color(THEME.text_primary).size(13.5),
+                                                    egui::RichText::new(&name).color(THEME.text_primary).size(14.0),
                                                 )
                                                 .truncate(),
                                             )
@@ -1429,7 +1430,7 @@ fn render_set_mods_column(app: &App, ui: &mut Ui, list: &ModList, actions: &mut 
                                                 .paint_at(ui, icon.shrink(3.0));
                                             ui.add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(&name).color(THEME.text_secondary).size(13.5),
+                                                    egui::RichText::new(&name).color(THEME.text_secondary).size(14.0),
                                                 )
                                                 .truncate(),
                                             )

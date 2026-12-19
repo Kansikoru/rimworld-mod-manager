@@ -105,7 +105,7 @@ fn render_setup(app: &mut App, ui: &mut Ui) {
                         continue;
                     }
                     let mut on = keep.contains(id);
-                    if ui.checkbox(&mut on, egui::RichText::new(&name).size(12.5)).changed() {
+                    if ui.checkbox(&mut on, egui::RichText::new(&name).size(13.0)).changed() {
                         if on {
                             keep.insert(id.clone());
                         } else {
@@ -357,7 +357,7 @@ fn render_result(app: &mut App, ui: &mut Ui, search: &Bisect, outcome: &Outcome)
                     ui.label(
                         egui::RichText::new(app.mod_display_name(id))
                             .color(THEME.text_primary)
-                            .size(15.0)
+                            .size(16.0)
                             .strong(),
                     );
                     ui.label(egui::RichText::new(id).color(THEME.text_muted).size(11.0));

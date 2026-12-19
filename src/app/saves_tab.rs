@@ -232,20 +232,20 @@ impl App {
             return;
         }
         let Some(save) = self.newest_save() else { return };
-        let names: Vec<String> = turned_off_from_save(before, &self.active_mods, &save.ids)
-            .into_iter()
+        let off = turned_off_from_save(before, &self.active_mods, &save.ids);
+        let names: Vec<String> = off
+            .iter()
             .map(|id| {
-                self.find_mod(&id)
+                self.find_mod(id)
                     .map(|m| m.name.clone())
-                    .or_else(|| save.name_of(&id).map(str::to_string))
-                    .unwrap_or(id)
+                    .or_else(|| save.name_of(id).map(str::to_string))
+                    .unwrap_or_else(|| id.clone())
             })
             .collect();
         if !names.is_empty() {
-            self.pending_question = Some(PendingQuestion::RemovedFromSave {
-                save: save.name.clone(),
-                names,
-            });
+            let (name, path) = (save.name.clone(), save.path.clone());
+            self.pending_question = Some(PendingQuestion::RemovedFromSave { save: name, names });
+            self.start_loss_count(path, off, before.to_vec());
         }
     }
 

@@ -269,7 +269,7 @@ fn save_row(app: &App, ui: &mut Ui, save: &SaveInfo, selected: bool) -> egui::Re
 
     let mut job = egui::text::LayoutJob::simple_singleline(
         save.name.clone(),
-        egui::FontId::proportional(13.5),
+        egui::FontId::proportional(14.0),
         THEME.text_primary,
     );
     job.wrap = egui::text::TextWrapping {
@@ -361,7 +361,7 @@ fn render_details(app: &App, ui: &mut Ui, actions: &mut Vec<SaveAction>) {
 
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-        if success_button_icon(ui, ICON_CHECK_ALL, t.get(TranslationKey::SavesBtnLoad))
+        if primary_button_icon(ui, ICON_CHECK_ALL, t.get(TranslationKey::SavesBtnLoad))
             .on_hover_text(t.get(TranslationKey::SavesBtnLoadHint))
             .clicked()
         {
@@ -381,7 +381,7 @@ fn render_details(app: &App, ui: &mut Ui, actions: &mut Vec<SaveAction>) {
             };
             let label = fmt(t.get(key), &[&workshop_missing.to_string()]);
             let busy = app.steam_busy();
-            if button_if(ui, !busy, Some(ICON_STEAM), &label, ButtonStyle::Primary).clicked() {
+            if button_if(ui, !busy, Some(ICON_STEAM), &label, ButtonStyle::Secondary).clicked() {
                 actions.push(SaveAction::SubscribeMissing(name.clone()));
             }
             if busy {

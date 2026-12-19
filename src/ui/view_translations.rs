@@ -103,14 +103,14 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
             let lang_text = |l: TranslationTargetLang| format!("{} ({})", l.label(), l.code());
             let before = app.translations.target_lang;
             ui.add_enabled_ui(!app.is_batch_searching(), |ui| {
-                egui::ComboBox::from_id_salt("translation_target_language")
-                    .selected_text(lang_text(app.translations.target_lang))
-                    .width(ui.available_width() - 4.0)
-                    .show_ui(ui, |ui| {
-                        for lang in TranslationTargetLang::POPULAR {
-                            ui.selectable_value(&mut app.translations.target_lang, lang, lang_text(lang));
-                        }
-                    });
+                let combo = egui::ComboBox::from_id_salt("translation_target_language")
+                    .selected_text(chip_text(lang_text(app.translations.target_lang)))
+                    .width(ui.available_width() - 4.0);
+                chip_combo(ui, combo, |ui| {
+                    for lang in TranslationTargetLang::POPULAR {
+                        ui.selectable_value(&mut app.translations.target_lang, lang, lang_text(lang));
+                    }
+                });
             });
             if app.translations.target_lang != before {
                 // Results of another language would only confuse.
@@ -119,7 +119,7 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
             }
             ui.add_space(4.0);
             ui.spacing_mut().item_spacing.y = 2.0;
-            side_nav_group(ui, tr!("ПЕРЕВОДЫ", "TRANSLATIONS", "翻译"), false);
+            side_nav_group(ui, tr!("Переводы", "Translations", "翻译"), false);
             for item in sections {
                 let count = count_of(item);
                 if side_nav_item(ui, item.icon(), item.title(), item == section, false, count).clicked() {
@@ -328,7 +328,7 @@ fn render_search_section(app: &mut App, ui: &mut Ui) {
         );
         let searching = app.translations.search_rx.is_some();
         ui.add_enabled_ui(!searching, |ui| {
-            if primary_button_icon(ui, ICON_SEARCH, t.get(TranslationKey::TransBtnSearch)).clicked() {
+            if secondary_button_icon(ui, ICON_SEARCH, t.get(TranslationKey::TransBtnSearch)).clicked() {
                 app.search_workshop_custom();
             }
         });
@@ -373,7 +373,7 @@ fn render_search_section(app: &mut App, ui: &mut Ui) {
                             } else {
                                 t.get(TranslationKey::TransBtnSubscribe)
                             };
-                            if success_button_icon(ui, ICON_PLUS, label).clicked() {
+                            if secondary_button_icon(ui, ICON_PLUS, label).clicked() {
                                 to_subscribe_id = Some(item.id.clone());
                             }
                             if secondary_button_icon(ui, ICON_STEAM, "Workshop").clicked() {
@@ -426,7 +426,7 @@ fn render_batch_results(app: &mut App, ui: &mut Ui) {
         };
         let label = fmt(app.i18n.get(key), &[&n.to_string()]);
         ui.add_enabled_ui(n > 0 && !app.steam_busy(), |ui| {
-            if success_button_icon(ui, ICON_PLUS, &label).clicked() {
+            if secondary_button_icon(ui, ICON_PLUS, &label).clicked() {
                 app.subscribe_checked_translations();
             }
         });

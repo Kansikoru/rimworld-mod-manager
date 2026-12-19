@@ -409,6 +409,7 @@ impl App {
     pub fn sort_active_mods(&mut self) {
         self.active_mods = sort_load_order_with_db(&self.active_mods, &self.all_mods, Some(&self.community_db));
         self.dep_alert_ignored.clear();
+        self.ignore_needs(false);
         self.validate_deps();
         self.status_message = self.i18n.get(TranslationKey::AppSortedMsg).to_string();
     }
@@ -416,16 +417,13 @@ impl App {
     /// "Ignore" on the dependency alert: hides it for its current problems.
     pub fn ignore_dependency_alert(&mut self) {
         self.dep_alert_ignored = self.dependency_report.problems.clone();
+        self.ignore_needs(true);
     }
 
     /// The dependency alert is shown: there are problems, and not only ignored ones.
     pub fn dependency_alert_shown(&self) -> bool {
-        !self.dependency_report.is_empty()
-            && !self
-                .dependency_report
-                .problems
-                .iter()
-                .all(|p| self.dep_alert_ignored.contains(p))
+        let problems = &self.dependency_report.problems;
+        problems.iter().any(|p| !self.dep_alert_ignored.contains(p)) || self.needs_to_tell()
     }
 
     /// Name of an installed mod, or the ID as given.
@@ -648,6 +646,9 @@ mod tests {
     /// seen for what it is, and "Don't show again" is remembered.
     #[test]
     fn moves_that_go_round_and_a_pair_hidden_for_good() {
+        let _file = crate::dependency_ignore::FILE_IN_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut app = App::build(None);
         app.rescan_rx = None;
         let m = |id: &str, deps: &[&str]| ModInfo {

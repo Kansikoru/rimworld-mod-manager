@@ -45,6 +45,10 @@ pub fn path() -> PathBuf {
     crate::game_install::manager_data_dir().join("ignored_order_warnings.json")
 }
 
+/// Held by the tests that write the file at `path()`: they run side by side and share it.
+#[cfg(test)]
+pub static FILE_IN_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Pairs in the file; none when it's missing or unreadable.
 pub fn load(path: &Path) -> Vec<IgnoredPair> {
     let pairs: Vec<IgnoredPair> = std::fs::read_to_string(path)

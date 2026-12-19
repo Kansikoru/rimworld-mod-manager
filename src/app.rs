@@ -29,6 +29,7 @@ use crate::workshop_search::{search_steam_workshop, WorkshopItemResult};
 
 mod analyzer_tab;
 mod bisect_tab;
+pub mod content_check;
 mod modpacks_tab;
 mod mods;
 mod optimizer_tab;
@@ -285,13 +286,7 @@ pub type CollectionMods = (String, Result<Vec<crate::workshop_browse::WorkshopIt
 /// Workshop ID of a mod: from the Workshop folder, or a local copy kept in a folder named
 /// by its ID (SteamCMD downloads).
 pub fn workshop_id_of(m: &ModInfo) -> Option<String> {
-    m.steam_item_id.clone().or_else(|| {
-        m.dir_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|n| crate::modlists::is_workshop_id(n))
-            .map(str::to_string)
-    })
+    m.workshop_id()
 }
 
 /// The Workshop items that are installed, by subscription or by SteamCMD.
@@ -343,6 +338,8 @@ pub enum PendingQuestion {
     RemovedFromSave { save: String, names: Vec<String> },
     /// Settings were loaded from a file: restart now or later (item 22).
     RestartAfterImport,
+    /// The first start: turn the seasonal look on or not (asked once).
+    Seasons,
     /// Active mod textures exceed ~80% of dedicated video memory (V2).
     VramWarning {
         estimated_bytes: u64,
@@ -603,6 +600,8 @@ pub struct App {
     status_is_count: bool,
     /// Workshop downloads and removals that go on by themselves until they're done.
     pub steam_queue: crate::steam_queue::SteamQueue,
+    /// What the mods' own files tell about the list.
+    pub content: content_check::ContentState,
     /// History of game loading times and changes (F11).
     pub load_time_history: crate::load_time::LoadTimeHistory,
     /// Wall-clock timestamp when RimWorld was launched from the manager, used to verify
@@ -742,6 +741,8 @@ pub struct App {
 
     /// Interface font and text size (Settings), saved to ui_prefs.json.
     pub ui_prefs: crate::ui_prefs::UiPrefs,
+    /// Quick clicks on the logo's gear (`seasons::GearClicks`).
+    gear_clicks: crate::ui::seasons::GearClicks,
 
     // Background tasks (S5): the UI never waits for disk or network.
     /// Lets background threads wake the UI when they finish.
@@ -869,8 +870,8 @@ impl App {
             }
         });
 
-        // RWMM_TAB=settings|optimizer|analyzer|analyzer-companion|translations|history opens that
-        // tab (or the History window) first, for screenshots.
+        // RWMM_TAB=settings|optimizer|analyzer|analyzer-companion|analyzer-overrides|translations|
+        // history opens that tab (or the History window) first, for screenshots.
         let start_view = std::env::var("RWMM_TAB").unwrap_or_default().to_lowercase();
         let start_tab = match start_view.as_str() {
             "sets" => AppTab::Sets,
@@ -879,7 +880,7 @@ impl App {
             "translations" | "translations-batch" => AppTab::Translations,
             "bisect" => AppTab::Analyzer,
             "optimizer" => AppTab::Optimizer,
-            "analyzer" | "analyzer-companion" => AppTab::Analyzer,
+            "analyzer" | "analyzer-companion" | "analyzer-overrides" => AppTab::Analyzer,
             "settings" => AppTab::Settings,
             _ => AppTab::Mods,
         };
@@ -1144,6 +1145,8 @@ impl App {
             category_overrides: crate::categories::load_overrides(&crate::categories::overrides_path()),
             category_filter: std::collections::HashSet::new(),
             ui_prefs: crate::ui_prefs::UiPrefs::load(),
+            gear_clicks: Default::default(),
+            content: Default::default(),
 
             repaint_ctx: repaint_ctx.clone(),
             rescan_rx: None,
@@ -1178,6 +1181,9 @@ impl App {
                 crate::ui::view_analyzer::open_errors(&ctx);
             }
         }
+        if let Some(ctx) = app.repaint_ctx.as_ref().filter(|_| start_view == "analyzer-overrides") {
+            crate::ui::view_analyzer::open_overlaps(ctx);
+        }
         app.translations.batch_search_after_scan = start_view == "translations-batch";
         app.bisect.open_after_scan = start_view == "bisect";
         app.name_search_after_load = start_view == "saves-findname";
@@ -1197,7 +1203,29 @@ impl App {
         if start_view.is_empty() && !app.tab_visible(app.current_tab) {
             app.current_tab = app.visible_tabs().first().copied().unwrap_or(AppTab::Settings);
         }
+        // The first start (and the first one after the update that brought the seasonal look)
+        // asks once whether to show it; it is already on behind the question. Not in the tests
+        // or a screenshot.
+        if cfg!(not(test))
+            && !app.ui_prefs.season_asked
+            && std::env::var_os("RWMM_SCREENSHOT").is_none_or(|p| p.is_empty())
+        {
+            app.pending_question = Some(PendingQuestion::Seasons);
+        }
         app
+    }
+
+    /// The fifth quick click on the logo's gear: Settings show the choice of a season from now
+    /// on, and Settings → Appearance opens on it.
+    fn open_all_seasons(&mut self, ctx: &egui::Context) {
+        if !self.ui_prefs.seasons_unlocked {
+            self.ui_prefs.seasons_unlocked = true;
+            if let Err(e) = self.ui_prefs.save() {
+                self.status_message = fmt(self.i18n.get(TranslationKey::SettingsTabsSaveError), &[&e.to_string()]);
+            }
+        }
+        self.current_tab = AppTab::Settings;
+        crate::ui::view_settings::open_appearance(ctx);
     }
 
     /// Shows the last known newer release at once and asks GitHub again if a day has passed.
@@ -1424,6 +1452,7 @@ impl App {
         self.poll_last_good_diff();
         self.poll_last_good_save();
         self.poll_save_backup();
+        self.poll_content();
         // Offline (None): keep what the cache said.
         if let Some(Ok(Some(latest))) = take_finished(&mut self.update_rx) {
             let newer = crate::update_check::is_newer(&latest.tag, crate::update_check::current_version());
@@ -2104,6 +2133,7 @@ impl App {
 
         let config_error = self.read_config(CONFIG_READ_TRIES).err();
         self.forget_gone_mods(&before);
+        self.content_after_rescan();
 
         self.update_companion_if_outdated();
         self.validate_deps();
@@ -2749,6 +2779,7 @@ impl App {
         let game = self.steam_paths.game_major_minor();
         self.status_message = fmt(t.get(TranslationKey::UpdatesChecking), &[&items.len().to_string()]);
         self.mod_updates_rx = Some(self.spawn_task(move || crate::mod_updates::check(items, acfs, game)));
+        self.update_replacements();
     }
 
     pub fn checking_mod_updates(&self) -> bool {
@@ -3613,7 +3644,9 @@ impl App {
     fn finish_rules_update(&mut self, res: Result<usize, String>) {
         match res {
             Ok(imported) => {
+                let code_order = std::mem::take(&mut self.community_db.code_order);
                 self.community_db = crate::community_rules::load_effective_db();
+                self.community_db.code_order = code_order;
                 self.community_db_rules_count = self.community_db.rules.len();
                 self.status_message = tr!(
                     "База правил обновлена: правил сообщества {}, всего с встроенными {}",
@@ -3663,7 +3696,7 @@ impl eframe::App for App {
         // narrower than 1200 px gets icons only anyway.
         let compact = !self.ui_prefs.tabs.sidebar_labels || root.available_width() < 1200.0;
         let nav_frame = egui::Frame {
-            inner_margin: egui::Margin::symmetric(10, 12),
+            inner_margin: egui::Margin::same(12),
             fill: THEME.bg_surface,
             ..Default::default()
         };
@@ -3674,7 +3707,7 @@ impl eframe::App for App {
         } else {
             let items = tabs.iter().map(|&tab| (self.tab_name(tab), self.nav_count(tab)));
             let items = items.chain([(self.tab_name(AppTab::Settings), None), (search_label, None)]);
-            crate::ui::components::side_nav_width(root, items, 20.0, 212.0, 0.25)
+            crate::ui::components::side_nav_width(root, items, 24.0, 212.0, 0.25)
         };
         egui::Panel::left("nav_sidebar")
             .resizable(false)
@@ -3706,12 +3739,32 @@ impl eframe::App for App {
                             }
                             // The logo follows the theme: the planet in the text color, the gear in the accent.
                             let (logo_rect, logo) =
-                                ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+                                ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
                             egui::Image::new(ICON_LOGO_BODY)
                                 .tint(THEME.text_primary)
                                 .paint_at(ui, logo_rect);
+                            // The gear (its center in the SVG: 192, 70 of 256) turns a fifth of a
+                            // circle on each click on it.
+                            let gear_at = egui::vec2(192.0 / 256.0, 70.0 / 256.0);
+                            let gear_center = logo_rect.min + gear_at * logo_rect.size();
+                            if logo.clicked()
+                                && logo
+                                    .interact_pointer_pos()
+                                    .is_some_and(|p| p.distance(gear_center) <= 9.0)
+                            {
+                                let now = ui.input(|i| i.time);
+                                if self.gear_clicks.click(now) {
+                                    self.open_all_seasons(ui.ctx());
+                                }
+                            }
+                            let angle = ui.ctx().animate_value_with_time(
+                                egui::Id::unique("logo_gear_turn"),
+                                self.gear_clicks.angle(),
+                                0.35,
+                            );
                             egui::Image::new(ICON_LOGO_ACCENT)
                                 .tint(THEME.accent_cyan)
+                                .rotate(angle, gear_at)
                                 .paint_at(ui, logo_rect);
                             if compact {
                                 logo.on_hover_text(format!("{title} {version}"));
@@ -3721,7 +3774,7 @@ impl eframe::App for App {
                                     ui.label(
                                         egui::RichText::new("RimWorld")
                                             .color(THEME.text_primary)
-                                            .size(15.0)
+                                            .size(16.0)
                                             .strong(),
                                     );
                                     ui.label(
@@ -3732,12 +3785,12 @@ impl eframe::App for App {
                                 });
                             }
                         });
-                        ui.add_space(14.0);
+                        ui.add_space(16.0);
 
                         // "Play": a full-width filled button.
                         let play_label = t.get(TranslationKey::AppPlayBtn);
                         let (rect, play) =
-                            ui.allocate_exact_size(egui::vec2(ui.available_width(), 38.0), egui::Sense::click());
+                            ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
                         let fill = if play.hovered() {
                             THEME.accent_emerald.gamma_multiply(1.15)
                         } else {
@@ -3811,18 +3864,18 @@ impl eframe::App for App {
                                 self.open_bisect();
                             }
                         }
-                        ui.add_space(14.0);
+                        ui.add_space(8.0);
 
                         // The tabs; Settings goes to the bottom of the bar.
                         let name_of = move |tab: AppTab| App::tab_title(t, tab);
                         ui.spacing_mut().item_spacing.y = 2.0;
                         let groups: [(String, &[AppTab]); 2] = [
                             (
-                                tr!("БИБЛИОТЕКА", "LIBRARY", "库").to_string(),
+                                tr!("Библиотека", "Library", "库").to_string(),
                                 &[AppTab::Mods, AppTab::Sets, AppTab::Saves, AppTab::Workshop],
                             ),
                             (
-                                tr!("ИНСТРУМЕНТЫ", "TOOLS", "工具").to_string(),
+                                tr!("Инструменты", "Tools", "工具").to_string(),
                                 &[AppTab::Translations, AppTab::Optimizer, AppTab::Analyzer],
                             ),
                         ];
@@ -3914,6 +3967,8 @@ impl eframe::App for App {
                 AppTab::Analyzer => crate::ui::view_analyzer::render_analyzer_view(self, ui),
                 AppTab::Settings => crate::ui::view_settings::render_settings_view(self, ui),
             });
+        // Snow (petals, fireflies, leaves) over the panels, under windows and menus.
+        crate::ui::seasons::paint_backdrop(root);
 
         // The app-wide search (Ctrl+K or the side bar's magnifier) over everything else.
         crate::ui::view_search::render(self, &root.ctx().clone());
@@ -4203,6 +4258,17 @@ impl App {
                     self.i18n.get(TranslationKey::SaveModsOffKeep),
                 )
             }
+            PendingQuestion::Seasons => (
+                tr!("Сезонное оформление", "Seasonal look", "季节装饰"),
+                tr!(
+                    "Показывать оформление по времени года? Зимой идёт снег, под Новый год висит гирлянда, весной летят лепестки, летом светлячки, осенью листья. Выключить можно в любой момент: Настройки → Внешний вид.",
+                    "Show a look for the time of year? Snow in winter, a garland around New Year, petals in spring, fireflies in summer, leaves in autumn. You can turn it off any time: Settings → Appearance.",
+                    "要按季节显示装饰吗？冬季下雪，新年挂彩灯，春季飘花瓣，夏季有萤火虫，秋季落叶。随时可以在 设置 → 外观 中关闭。"
+                )
+                .to_string(),
+                tr!("Включить", "Turn on", "开启"),
+                tr!("Не включать", "Keep it off", "不开启"),
+            ),
             PendingQuestion::RestartAfterImport => (
                 self.i18n.get(TranslationKey::SettingsBackupRestartTitle),
                 self.i18n.get(TranslationKey::SettingsBackupRestartBody).to_string(),
@@ -4253,75 +4319,89 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(max_height)
-            .vscroll(true)
             .show(ctx, |ui| {
-                ui.set_max_width(width);
-                ui.label(body);
-                if let PendingQuestion::LegacyDds(paths) = &question {
-                    ui.add_space(6.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("unlogged_dds_list")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            for p in paths {
+                // The window's own `vscroll` keeps it 400 points high however short the question
+                // is; this one is as high as what is in it.
+                egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .min_scrolled_height(max_height)
+                    .show(ui, |ui| {
+                        ui.set_max_width(width);
+                        ui.label(body);
+                        if let PendingQuestion::LegacyDds(paths) = &question {
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("unlogged_dds_list")
+                                .max_height(220.0)
+                                .show(ui, |ui| {
+                                    for p in paths {
+                                        ui.label(
+                                            egui::RichText::new(p.display().to_string())
+                                                .size(11.0)
+                                                .color(THEME.text_muted),
+                                        );
+                                    }
+                                });
+                        }
+                        if matches!(question, PendingQuestion::RemovedFromSave { .. }) {
+                            crate::ui::view_content::save_loss(ui, &self.content.loss);
+                        }
+                        if let PendingQuestion::VramWarning { heavy_mods, .. } = &question {
+                            if !heavy_mods.is_empty() {
+                                ui.add_space(6.0);
                                 ui.label(
-                                    egui::RichText::new(p.display().to_string())
-                                        .size(11.0)
-                                        .color(THEME.text_muted),
+                                    egui::RichText::new(self.i18n.get(TranslationKey::VramHeavyModsTitle))
+                                        .strong()
+                                        .color(THEME.accent_amber),
                                 );
+                                ui.add_space(4.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("vram_heavy_mods_list")
+                                    .max_height(140.0)
+                                    .show(ui, |ui| {
+                                        for (name, bytes) in heavy_mods {
+                                            let mb = (*bytes as f64 / 1_048_576.0).round() as u64;
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("• {}", name))
+                                                        .color(THEME.text_primary),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(fmt(
+                                                        self.i18n.get(TranslationKey::VramModMb),
+                                                        &[&mb.to_string()],
+                                                    ))
+                                                    .color(THEME.text_muted)
+                                                    .size(11.0),
+                                                );
+                                            });
+                                        }
+                                    });
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if crate::ui::components::primary_button(ui, primary).clicked() {
+                                answer = Answer::Primary;
+                            }
+                            if crate::ui::components::secondary_button(ui, secondary).clicked() {
+                                answer = Answer::Secondary;
+                            }
+                            let own_cancel = matches!(
+                                question,
+                                PendingQuestion::LegacyDds(_)
+                                    | PendingQuestion::RestoreVersion(_)
+                                    | PendingQuestion::Seasons
+                            ) || (vram_waylith
+                                && matches!(question, PendingQuestion::VramWarning { .. }));
+                            if !own_cancel
+                                && crate::ui::components::secondary_button(ui, self.i18n.get(TranslationKey::BtnCancel))
+                                    .clicked()
+                            {
+                                answer = Answer::Cancel;
                             }
                         });
-                }
-                if let PendingQuestion::VramWarning { heavy_mods, .. } = &question {
-                    if !heavy_mods.is_empty() {
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(self.i18n.get(TranslationKey::VramHeavyModsTitle))
-                                .strong()
-                                .color(THEME.accent_amber),
-                        );
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt("vram_heavy_mods_list")
-                            .max_height(140.0)
-                            .show(ui, |ui| {
-                                for (name, bytes) in heavy_mods {
-                                    let mb = (*bytes as f64 / 1_048_576.0).round() as u64;
-                                    ui.horizontal(|ui| {
-                                        ui.label(egui::RichText::new(format!("• {}", name)).color(THEME.text_primary));
-                                        ui.label(
-                                            egui::RichText::new(fmt(
-                                                self.i18n.get(TranslationKey::VramModMb),
-                                                &[&mb.to_string()],
-                                            ))
-                                            .color(THEME.text_muted)
-                                            .size(11.0),
-                                        );
-                                    });
-                                }
-                            });
-                    }
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if crate::ui::components::primary_button(ui, primary).clicked() {
-                        answer = Answer::Primary;
-                    }
-                    if crate::ui::components::secondary_button(ui, secondary).clicked() {
-                        answer = Answer::Secondary;
-                    }
-                    let own_cancel = matches!(
-                        question,
-                        PendingQuestion::LegacyDds(_) | PendingQuestion::RestoreVersion(_)
-                    ) || (vram_waylith && matches!(question, PendingQuestion::VramWarning { .. }));
-                    if !own_cancel
-                        && crate::ui::components::secondary_button(ui, self.i18n.get(TranslationKey::BtnCancel))
-                            .clicked()
-                    {
-                        answer = Answer::Cancel;
-                    }
-                });
+                    });
             });
 
         if answer == Answer::None {
@@ -4349,6 +4429,23 @@ impl App {
             (PendingQuestion::RestoreVersion(id), Answer::Primary) => self.restore_version_now(&id),
             (PendingQuestion::RemovedFromSave { .. }, Answer::Primary) => self.undo_active(),
             (PendingQuestion::RestartAfterImport, Answer::Primary) => self.restart(ctx),
+            // Escape keeps the look as it is (on): the question isn't asked again either way.
+            (PendingQuestion::Seasons, answer) => {
+                use crate::ui::seasons::SeasonPref;
+                match answer {
+                    // "Turn on" is by the date (a season picked by an older version included).
+                    Answer::Primary if !self.ui_prefs.seasons_unlocked || self.ui_prefs.season == SeasonPref::Off => {
+                        self.ui_prefs.season = SeasonPref::Auto;
+                    }
+                    Answer::Secondary => self.ui_prefs.season = SeasonPref::Off,
+                    _ => {}
+                }
+                self.ui_prefs.season_asked = true;
+                crate::ui::seasons::set(self.ui_prefs.season_shown());
+                if let Err(e) = self.ui_prefs.save() {
+                    self.status_message = fmt(self.i18n.get(TranslationKey::SettingsTabsSaveError), &[&e.to_string()]);
+                }
+            }
             (PendingQuestion::VramWarning { .. }, Answer::Primary) if vram_waylith => self.launch_game_now(),
             (PendingQuestion::VramWarning { .. }, Answer::Primary) => {
                 self.current_tab = AppTab::Optimizer;
@@ -4586,8 +4683,10 @@ mod tests {
     #[test]
     fn broken_jobs_keep_nothing_busy() {
         let mut app = App::build(None);
-        // Not the real mods, read in the background.
-        app.rescan_rx = None;
+        // A scan still running. The lost restore below asks for one: with no mods to read it could
+        // end within this very poll and reset the sizes checked here.
+        let (_scanning, scan) = channel();
+        app.rescan_rx = Some(scan);
         app.workshop_stats_rx = lost();
         app.mod_sizes_rx = lost();
         app.mod_restore_rx = lost();

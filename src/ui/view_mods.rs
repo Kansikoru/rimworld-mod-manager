@@ -587,9 +587,18 @@ fn render_dependency_alert(app: &mut App, ui: &mut Ui) {
             loops
         ));
     }
+    let hidden: usize = app.need_groups().iter().map(|g| g.mods.len()).sum();
+    if hidden > 0 {
+        counts.push(crate::i18n::tr!(
+            "Не заработают без чужого кода: {}",
+            "Won't work without another mod's code: {}",
+            "缺少其他模组的代码而无法工作：{}",
+            hidden
+        ));
+    }
     let summary = format!("{} · {}", t.get(TranslationKey::TabDependencies), counts.join(" · "));
     let downloadable = app.missing_dependency_workshop_ids().len();
-    let has_details = missing + order + incompatible + both_copies + loops > 0;
+    let has_details = missing + order + incompatible + both_copies + loops + hidden > 0;
     let mut details = ui.data_mut(|data| data.get_temp::<bool>(details_id));
 
     card_container(ui, |ui| {
@@ -613,7 +622,7 @@ fn render_dependency_alert(app: &mut App, ui: &mut Ui) {
             }
             if downloadable > 0 {
                 let label = fmt(t.get(TranslationKey::DepDownloadMissing), &[&downloadable.to_string()]);
-                if button_if(ui, !app.steam_busy(), Some(ICON_STEAM), &label, ButtonStyle::Primary)
+                if button_if(ui, !app.steam_busy(), Some(ICON_STEAM), &label, ButtonStyle::Secondary)
                     .on_hover_text(t.get(TranslationKey::DepDownloadMissingHint))
                     .clicked()
                 {
@@ -648,6 +657,7 @@ fn render_dependency_alert(app: &mut App, ui: &mut Ui) {
 
 fn render_dependency_details(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
+    super::view_content::need_rows(app, ui);
     // Each incompatible pair, with a button to turn off either mod.
     let mut turn_off: Option<String> = None;
     for ((a_id, a_name), (b_id, b_name)) in app.dependency_report.incompatible_pairs().into_iter().take(5) {
@@ -692,7 +702,7 @@ fn render_dependency_details(app: &mut App, ui: &mut Ui) {
             if small_button(
                 ui,
                 crate::i18n::tr!("Выключить копию из Workshop", "Turn the Workshop copy off", "关闭创意工坊副本"),
-                ButtonStyle::Primary,
+                ButtonStyle::Secondary,
             )
             .clicked()
             {
@@ -748,7 +758,7 @@ fn render_dependency_details(app: &mut App, ui: &mut Ui) {
             if small_button(
                 ui,
                 crate::i18n::tr!("Найти в Workshop", "Find on the Workshop", "在创意工坊中查找"),
-                ButtonStyle::Primary,
+                ButtonStyle::Secondary,
             )
             .clicked()
             {
@@ -826,18 +836,16 @@ fn render_dependency_details(app: &mut App, ui: &mut Ui) {
                 && small_button(
                     ui,
                     crate::i18n::tr!("Поставить после", "Move after it", "移到其后"),
-                    ButtonStyle::Primary,
+                    ButtonStyle::Secondary,
                 )
                 .clicked()
             {
                 move_after = Some((dep_id.clone(), req_id.clone()));
             }
-            let style = if goes_round {
-                ButtonStyle::Primary
-            } else {
-                ButtonStyle::Secondary
-            };
-            if small_button(ui, dont_show, style).on_hover_text(dont_show_hint).clicked() {
+            if small_button(ui, dont_show, ButtonStyle::Secondary)
+                .on_hover_text(dont_show_hint)
+                .clicked()
+            {
                 hide_pair = Some((dep_id.clone(), dep_name.clone(), req_id.clone(), req_name.clone()));
             }
         });
@@ -865,7 +873,7 @@ fn render_dependency_details(app: &mut App, ui: &mut Ui) {
                     "它们的 About.xml 互相把对方列为依赖（直接或通过其他已启用的模组）。游戏不检查依赖的顺序：顺序由模组的 loadAfter 和 loadBefore 决定，管理器也按它们排序。"
                 )
             ));
-            if small_button(ui, dont_show, ButtonStyle::Primary)
+            if small_button(ui, dont_show, ButtonStyle::Secondary)
                 .on_hover_text(dont_show_hint)
                 .clicked()
             {
@@ -1058,7 +1066,7 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
             let style = if app.mod_search_query.trim().is_empty() {
                 ButtonStyle::Secondary
             } else {
-                ButtonStyle::Primary
+                ButtonStyle::Selected
             };
             let resp = styled_button(ui, Some(ICON_SEARCH), "", style).on_hover_text(placeholder);
             egui::Popup::from_toggle_button_response(&resp)
@@ -1204,8 +1212,8 @@ const NARROW_MODS: f32 = 940.0;
 const NARROW_FILTERS: f32 = 900.0;
 
 /// The active list with the details card at its bottom (`card`: the details aren't in the
-/// strip on the right). In a short window (`details_fit` false) the card gets at most 40%
-/// of the height and scrolls, so the list stays usable.
+/// strip on the right). The card gets at most 55% of the height, 40% in a short window
+/// (`details_fit` false), and scrolls, so the list stays usable.
 fn render_active_panel(app: &mut App, ui: &mut Ui, details_fit: bool, card: bool) {
     // Details card takes exactly its own height at the bottom; the list gets the rest.
     // In a short window the summary (no mod selected) isn't worth the space.
@@ -1215,18 +1223,18 @@ fn render_active_panel(app: &mut App, ui: &mut Ui, details_fit: bool, card: bool
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
             .show_separator_line(false)
             .resizable(false);
-        if details_fit {
-            panel.show(ui, |ui| render_mod_details_panel(app, ui, false));
-        } else {
-            let max_h = (ui.available_height() * 0.4).max(90.0);
-            panel.max_size(max_h).show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("mod_details_scroll")
-                    // Leave the panel's own margins out, so the card never covers the list.
-                    .max_height(max_h - 24.0)
-                    .show(ui, |ui| render_mod_details_panel(app, ui, false));
-            });
-        }
+        let share = if details_fit { 0.55 } else { 0.4 };
+        let max_h = (ui.available_height() * share).max(90.0);
+        panel.max_size(max_h).show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("mod_details_scroll")
+                // Leave the panel's own margins out, so the card never covers the list.
+                .max_height(max_h - 24.0)
+                // A panel has the height its content had in the last frame: without this the
+                // scroll area would fit itself into that, and the card would never grow.
+                .min_scrolled_height(max_h - 24.0)
+                .show(ui, |ui| render_mod_details_panel(app, ui, false));
+        });
     }
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE)
@@ -1243,13 +1251,11 @@ fn panel_card(ui: &mut Ui, width: f32, height: f32, add_contents: impl FnOnce(&m
             .max_rect(rect)
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
-    // The shadow goes under the card on the parent's painter; the card and its content are
-    // cut at the card's edge, so nothing too wide can spill onto the next card.
-    ui.painter().add(surface_shadow().as_shape(rect, CornerRadius::same(8)));
+    // The card and its content are cut at the card's edge, so nothing too wide can spill onto
+    // the next card.
     child.set_clip_rect(rect.expand(1.0).intersect(ui.clip_rect()));
     egui::Frame {
         inner_margin: egui::Margin::ZERO,
-        shadow: egui::epaint::Shadow::NONE,
         ..raised_frame(8)
     }
     .show(&mut child, |ui| {
@@ -1261,7 +1267,7 @@ fn panel_card(ui: &mut Ui, width: f32, height: f32, add_contents: impl FnOnce(&m
     paint_top_highlight(&child, rect, 8);
 }
 
-/// 48 px panel header: uppercase title + muted count on the left, `right` content on the right.
+/// 48 px panel header: title + muted count on the left, `right` content on the right.
 fn panel_header(ui: &mut Ui, title: &str, count: usize, right: impl FnOnce(&mut Ui)) {
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(16, 0))
@@ -1269,12 +1275,7 @@ fn panel_header(ui: &mut Ui, title: &str, count: usize, right: impl FnOnce(&mut 
             ui.horizontal(|ui| {
                 ui.set_height(48.0);
                 ui.spacing_mut().item_spacing.x = 8.0;
-                ui.label(
-                    egui::RichText::new(title.to_uppercase())
-                        .color(THEME.text_secondary)
-                        .size(12.0)
-                        .strong(),
-                );
+                ui.label(egui::RichText::new(title).color(THEME.text_primary).size(13.0));
                 ui.label(
                     egui::RichText::new(count.to_string())
                         .color(THEME.text_muted)
@@ -1658,7 +1659,7 @@ fn filters_toggle(app: &mut App, ui: &mut Ui) {
         t.get(TranslationKey::ModsFiltersBtn).to_string()
     };
     let style = if selected > 0 || app.show_filter_chips {
-        ButtonStyle::Primary
+        ButtonStyle::Selected
     } else {
         ButtonStyle::Secondary
     };
@@ -1860,7 +1861,7 @@ fn render_category_filter(app: &mut App, ui: &mut Ui, toggle_drawn: bool) {
             }
             if updatable > 0 {
                 let label = fmt(t.get(TranslationKey::UpdatesBtnUpdateAll), &[&updatable.to_string()]);
-                if small_button_if(ui, !app.steam_busy(), &label, ButtonStyle::Primary).clicked() {
+                if small_button_if(ui, !app.steam_busy(), &label, ButtonStyle::Secondary).clicked() {
                     update_all = true;
                 }
             }
@@ -2578,6 +2579,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                         open_analyzer = true;
                                     }
                                     version_badge(ui, m, game_mm.as_deref(), app.mod_updates.as_ref(), t);
+                                    super::view_content::replacement_badge(ui, app.content.replacement_for(&m.package_id));
                                     gone_badge(ui, m, app.mod_updates.as_ref(), t);
                                     frozen_badge(ui, m, t);
                                     if let Some(u) = update_map.get(&m.package_id.to_lowercase()) {
@@ -2617,7 +2619,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                                 && small_button(
                                                     ui,
                                                     app.i18n.get(TranslationKey::ModsDepEnable),
-                                                    ButtonStyle::Success,
+                                                    ButtonStyle::Secondary,
                                                 )
                                                 .clicked()
                                             {
@@ -2665,7 +2667,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                                             small_button(
                                                                 ui,
                                                                 app.i18n.get(TranslationKey::ModsDepDownload),
-                                                                ButtonStyle::Primary,
+                                                                ButtonStyle::Secondary,
                                                             )
                                                         })
                                                         .inner
@@ -2972,24 +2974,23 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                 .size()
                 .x
         };
-        let combo_w = text_w(t.get(current_sort.key()), 13.0) + 40.0;
+        let combo_w = text_w(t.get(current_sort.key()), 12.0) + 40.0;
         if ui.available_width() >= combo_w + text_w(&total_text, 12.0) + 16.0 {
             ui.label(egui::RichText::new(total_text).color(THEME.text_muted).size(12.0));
         }
         if sort_loading {
             ui.spinner().on_hover_text(t.get(TranslationKey::SortLoading));
         }
-        egui::ComboBox::from_id_salt("inactive_sort")
-            .selected_text(t.get(current_sort.key()))
-            .show_ui(ui, |ui| {
-                for sort in crate::app::InactiveSort::ALL {
-                    if ui.selectable_label(sort == current_sort, t.get(sort.key())).clicked() {
-                        new_sort = Some(sort);
-                    }
+        let combo = egui::ComboBox::from_id_salt("inactive_sort").selected_text(chip_text(t.get(current_sort.key())));
+        chip_combo(ui, combo, |ui| {
+            for sort in crate::app::InactiveSort::ALL {
+                if ui.selectable_label(sort == current_sort, t.get(sort.key())).clicked() {
+                    new_sort = Some(sort);
                 }
-            })
-            .response
-            .on_hover_text(t.get(TranslationKey::SortHint));
+            }
+        })
+        .response
+        .on_hover_text(t.get(TranslationKey::SortHint));
     });
 
     let mut activate_id = None;
@@ -3229,6 +3230,10 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                         open_analyzer = true;
                                     }
                                     version_badge(ui, m, game_mm.as_deref(), app.mod_updates.as_ref(), t);
+                                    super::view_content::replacement_badge(
+                                        ui,
+                                        app.content.replacement_for(&m.package_id),
+                                    );
                                     gone_badge(ui, m, app.mod_updates.as_ref(), t);
                                     frozen_badge(ui, m, t);
                                     if let Some(u) = update_map.get(&m.package_id.to_lowercase()) {
@@ -3608,7 +3613,7 @@ fn render_mod_details_panel(app: &mut App, ui: &mut Ui, side: bool) {
                                     ui,
                                     !app.steam_busy(),
                                     app.i18n.get(TranslationKey::ModsDepDownload),
-                                    ButtonStyle::Primary,
+                                    ButtonStyle::Secondary,
                                 )
                                 .on_hover_text(format!("{label} (#{ws_id})"))
                                     .clicked()
@@ -3644,6 +3649,17 @@ fn render_mod_details_panel(app: &mut App, ui: &mut Ui, side: bool) {
                 }); // close text column
             }); // close horizontal
 
+            if side {
+                // The notes take their own height, up to a half: the description is below.
+                egui::ScrollArea::vertical()
+                    .id_salt("mod_notes_scroll")
+                    .auto_shrink([false, true])
+                    .max_height((ui.available_height() * 0.5).max(80.0))
+                    .show(ui, |ui| super::view_content::mod_notes(app, ui, &m));
+            } else {
+                super::view_content::mod_notes(app, ui, &m);
+            }
+
             // The strip on the right: the description takes the rest of the height, full width.
             if side && !m.description.is_empty() {
                 ui.separator();
@@ -3656,7 +3672,7 @@ fn render_mod_details_panel(app: &mut App, ui: &mut Ui, side: bool) {
                             egui::Label::new(
                                 egui::RichText::new(&m.description)
                                     .color(THEME.text_secondary)
-                                    .size(12.5),
+                                    .size(13.0),
                             )
                             .wrap(),
                         );

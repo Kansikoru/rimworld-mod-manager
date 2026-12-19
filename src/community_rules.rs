@@ -31,6 +31,10 @@ pub struct CommunityDatabase {
     /// them above `rules`.
     #[serde(default)]
     pub user_order: Vec<crate::user_order::OrderRule>,
+    /// Mods whose code is built on another mod's, as found in their DLLs (`hidden_needs`). Not
+    /// kept: it is found anew for each list.
+    #[serde(skip)]
+    pub code_order: Vec<crate::user_order::OrderRule>,
 }
 
 /// Built-in rules only.

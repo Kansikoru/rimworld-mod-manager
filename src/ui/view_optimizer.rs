@@ -83,7 +83,8 @@ pub fn render_optimizer_view(app: &mut App, ui: &mut Ui) {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!app.optimizer_busy(), |ui| {
-                        if primary_button_icon(ui, ICON_REFRESH, t.get(TranslationKey::OptBtnFixOrientation)).clicked()
+                        if secondary_button_icon(ui, ICON_REFRESH, t.get(TranslationKey::OptBtnFixOrientation))
+                            .clicked()
                         {
                             app.fix_texture_orientation();
                         }

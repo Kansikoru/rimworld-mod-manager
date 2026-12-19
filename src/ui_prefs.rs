@@ -156,6 +156,28 @@ pub struct UiPrefs {
     pub theme: crate::ui::theme::ThemeKind,
     #[serde(default)]
     pub accent: crate::ui::theme::Accent,
+    /// Seasonal look: by the date (the default), one season all year, or off.
+    #[serde(default)]
+    pub season: crate::ui::seasons::SeasonPref,
+    /// The start question about the seasonal look was answered (it is asked once).
+    #[serde(default)]
+    pub season_asked: bool,
+    /// Settings show the choice of a season, not only on and off (`seasons::GearClicks`).
+    #[serde(default)]
+    pub seasons_unlocked: bool,
+}
+
+impl UiPrefs {
+    /// The seasonal look to show: the saved choice once the logo's gear opened the choice of a
+    /// season; before that only on (by the date) or off, whatever an older version saved.
+    pub fn season_shown(&self) -> crate::ui::seasons::SeasonPref {
+        use crate::ui::seasons::SeasonPref;
+        match self.season {
+            _ if self.seasons_unlocked => self.season,
+            SeasonPref::Off => SeasonPref::Off,
+            _ => SeasonPref::Auto,
+        }
+    }
 }
 
 impl TabPrefs {
@@ -187,8 +209,13 @@ impl Default for UiPrefs {
             text_scale: default_text_scale(),
             tabs: TabPrefs::first_start(),
             details_side: true,
-            theme: Default::default(),
+            // The game's own look for a first start; a file saved before the themes keeps the
+            // Lavender it had (`ThemeKind::default`).
+            theme: crate::ui::theme::ThemeKind::RimWorld,
             accent: Default::default(),
+            season: Default::default(),
+            season_asked: false,
+            seasons_unlocked: false,
         }
     }
 }
@@ -231,6 +258,9 @@ mod tests {
         // Saved before themes: the first theme with its own accent.
         assert_eq!(prefs.theme, crate::ui::theme::ThemeKind::Lavender);
         assert_eq!(prefs.accent, crate::ui::theme::Accent::Theme);
+        // Saved before the seasons: on, by the date, and the question still to be asked.
+        assert_eq!(prefs.season, crate::ui::seasons::SeasonPref::Auto);
+        assert!(!prefs.season_asked && !prefs.seasons_unlocked);
     }
 
     #[test]
@@ -249,6 +279,29 @@ mod tests {
         assert!(!tabs.hide_mods && !tabs.hide_workshop);
         assert!(tabs.hide_sets && tabs.hide_saves && tabs.hide_translations);
         assert!(tabs.hide_optimizer && tabs.hide_analyzer);
+    }
+
+    #[test]
+    fn a_season_is_by_the_date_until_the_choice_is_opened() {
+        use crate::ui::seasons::SeasonPref;
+        // Saved by an older version that let anyone pick one.
+        let mut prefs = UiPrefs {
+            season: SeasonPref::NewYear,
+            ..Default::default()
+        };
+        assert_eq!(prefs.season_shown(), SeasonPref::Auto);
+        prefs.season = SeasonPref::Off;
+        assert_eq!(prefs.season_shown(), SeasonPref::Off);
+        prefs.seasons_unlocked = true;
+        prefs.season = SeasonPref::NewYear;
+        assert_eq!(prefs.season_shown(), SeasonPref::NewYear);
+    }
+
+    #[test]
+    fn first_start_has_the_games_own_look() {
+        let prefs = UiPrefs::default();
+        assert_eq!(prefs.theme, crate::ui::theme::ThemeKind::RimWorld);
+        assert_eq!(prefs.accent, crate::ui::theme::Accent::Theme);
     }
 
     #[test]

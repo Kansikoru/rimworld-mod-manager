@@ -120,6 +120,16 @@ pub struct VersionedLists {
 }
 
 impl ModInfo {
+    /// Its Workshop number: a subscription's, or the folder's name (SteamCMD names it so).
+    pub fn workshop_id(&self) -> Option<String> {
+        self.steam_item_id.clone().or_else(|| {
+            let folder = self.dir_path.file_name().and_then(|n| n.to_str());
+            folder
+                .filter(|n| crate::modlists::is_workshop_id(n))
+                .map(str::to_string)
+        })
+    }
+
     pub fn is_protected(&self) -> bool {
         is_protected_package_id(&self.package_id)
     }

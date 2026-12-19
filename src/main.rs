@@ -87,6 +87,7 @@ fn main() {
             let prefs = rimworld_mod_manager::ui_prefs::UiPrefs::load();
             cc.egui_ctx.set_theme(egui::Theme::Dark);
             set_theme(prefs.theme, prefs.accent);
+            rimworld_mod_manager::ui::seasons::set(prefs.season_shown());
             apply_theme(&cc.egui_ctx);
             setup_custom_fonts(&cc.egui_ctx, &prefs);
             Ok(Box::new(App::new(&cc.egui_ctx)))

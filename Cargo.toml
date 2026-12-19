@@ -18,7 +18,7 @@ rayon = "1.10"
 walkdir = "2.5"
 quick-xml = "0.36"
 regex = "1.10"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 ureq = "2.10"
 open = "5.3"

@@ -285,13 +285,37 @@ pub fn classify_mod_tier_with_db(
 /// weak rule never costs a strong one: a circle has no order, and taking it apart later would
 /// break any rule in it.
 struct LoadGraph {
-    next: Vec<HashSet<usize>>,
+    /// The mods after each mod, with the rule that put them there.
+    next: Vec<HashMap<usize, OrderWhy>>,
+}
+
+/// Which rule put one mod above another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OrderWhy {
+    /// The lower mod's About.xml asks to load after the upper one.
+    LowerAsks,
+    /// The upper mod's About.xml asks to load before the lower one.
+    UpperAsks,
+    /// The lower mod needs the upper one.
+    Needs,
+    /// The lower mod's code is built on the upper one's, though its About.xml doesn't say so.
+    Code,
+    /// Core and the DLCs have their own place, and other mods go below them.
+    Official,
+    /// The player's own rule.
+    Own,
+    /// A translation goes below its mod.
+    Translation,
+    /// The community's database of rules.
+    Community,
+    /// A framework nearly everything is built on goes above the other mods.
+    Framework,
 }
 
 impl LoadGraph {
     fn new(mods: usize) -> Self {
         Self {
-            next: vec![HashSet::new(); mods],
+            next: vec![HashMap::new(); mods],
         }
     }
 
@@ -303,7 +327,7 @@ impl LoadGraph {
             if at == to {
                 return true;
             }
-            for &n in &self.next[at] {
+            for &n in self.next[at].keys() {
                 if !std::mem::replace(&mut seen[n], true) {
                     stack.push(n);
                 }
@@ -312,9 +336,9 @@ impl LoadGraph {
         false
     }
 
-    fn add(&mut self, before: usize, after: usize) {
-        if before != after && !self.next[before].contains(&after) && !self.reaches(after, before) {
-            self.next[before].insert(after);
+    fn add(&mut self, before: usize, after: usize, why: OrderWhy) {
+        if before != after && !self.next[before].contains_key(&after) && !self.reaches(after, before) {
+            self.next[before].insert(after, why);
         }
     }
 }
@@ -363,6 +387,61 @@ pub fn is_canon_official(id: &str) -> bool {
     canon_place(id).is_some()
 }
 
+/// The mods of a list with the rules between them: what the sort and its explanation work on.
+struct Plan {
+    /// Each mod once, as `(lower-case ID, ID as given)`, in the order of the list.
+    mods: Vec<(String, String)>,
+    graph: LoadGraph,
+    tiers: HashMap<String, ModTier>,
+    /// Translation -> its mod, when both are in the list.
+    parent_of_trans: HashMap<String, String>,
+}
+
+/// Why a mod stands where the sort puts it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlaceReasons {
+    /// The mods it has to be below, as `(lower-case ID, rule)`, in the order of the list.
+    pub below: Vec<(String, OrderWhy)>,
+    /// The mods it has to be above.
+    pub above: Vec<(String, OrderWhy)>,
+    /// The group that decides among mods with no rule between them (a translation goes with
+    /// the group of its mod).
+    pub tier: Option<ModTier>,
+}
+
+/// The rules about the mod `id` in the list `active`. The rules that hold for every mod
+/// (below Core, below the frameworks) are given for Core and the frameworks' own places only
+/// when the mod is one of them.
+pub fn explain_place(
+    active: &[String],
+    all_mods: &[ModInfo],
+    db: Option<&CommunityDatabase>,
+    id: &str,
+) -> PlaceReasons {
+    let db = db.unwrap_or_else(|| crate::community_rules::get_default_community_db());
+    let plan = plan(active, all_mods, db);
+    let id = id.to_lowercase();
+    let Some(at) = plan.mods.iter().position(|(lower, _)| *lower == id) else {
+        return PlaceReasons::default();
+    };
+    let for_all = |why: OrderWhy| matches!(why, OrderWhy::Official | OrderWhy::Framework);
+    let name = |i: usize| plan.mods[i].0.clone();
+    let below = plan.graph.next.iter().enumerate();
+    let below = below.filter_map(|(i, next)| Some((i, *next.get(&at)?)));
+    let mut above: Vec<(usize, OrderWhy)> = plan.graph.next[at].iter().map(|(i, why)| (*i, *why)).collect();
+    above.sort_unstable_by_key(|(i, _)| *i);
+    let group = plan.parent_of_trans.get(&id).unwrap_or(&id);
+    PlaceReasons {
+        below: below.filter(|(_, w)| !for_all(*w)).map(|(i, w)| (name(i), w)).collect(),
+        above: above
+            .into_iter()
+            .filter(|(_, w)| !for_all(*w))
+            .map(|(i, w)| (name(i), w))
+            .collect(),
+        tier: plan.tiers.get(group).copied(),
+    }
+}
+
 pub fn sort_load_order_with_db(
     active_package_ids: &[String],
     all_mods: &[ModInfo],
@@ -377,6 +456,86 @@ pub fn sort_load_order_with_db(
         None => crate::community_rules::get_default_community_db(),
     };
 
+    let Plan {
+        mods: unique_active,
+        graph,
+        tiers: tier_map,
+        parent_of_trans,
+    } = plan(active_package_ids, all_mods, db_ref);
+    let total_mods = unique_active.len();
+    let idx_map: HashMap<String, usize> = unique_active
+        .iter()
+        .enumerate()
+        .map(|(i, (l, _))| (l.clone(), i))
+        .collect();
+    let casing_map: HashMap<String, String> = unique_active
+        .iter()
+        .map(|(l, orig)| (l.clone(), orig.clone()))
+        .collect();
+
+    let mut in_degree = vec![0usize; total_mods];
+    for after in graph.next.iter().flat_map(|next| next.keys().copied()) {
+        in_degree[after] += 1;
+    }
+
+    let mut ready_heap: BinaryHeap<SortCandidate> = BinaryHeap::new();
+    let mut result_lower: Vec<String> = Vec::with_capacity(total_mods);
+
+    let make_candidate = |pkg_id: &str| -> SortCandidate {
+        let eff_tier = if let Some(parent) = parent_of_trans.get(pkg_id) {
+            tier_map.get(parent).copied().unwrap_or(ModTier::Tier10Translations)
+        } else {
+            tier_map.get(pkg_id).copied().unwrap_or(ModTier::Tier5ContentItems)
+        };
+        SortCandidate {
+            package_id: pkg_id.to_string(),
+            tier: eff_tier,
+            orig_idx: idx_map.get(pkg_id).copied().unwrap_or(0),
+        }
+    };
+
+    for (i, (id_lower, _)) in unique_active.iter().enumerate() {
+        if in_degree[i] == 0 {
+            ready_heap.push(make_candidate(id_lower));
+        }
+    }
+
+    // The graph has no circles, so this gets to every mod.
+    while let Some(candidate) = ready_heap.pop() {
+        for &after in graph.next[candidate.orig_idx].keys() {
+            in_degree[after] -= 1;
+            if in_degree[after] == 0 {
+                ready_heap.push(make_candidate(&unique_active[after].0));
+            }
+        }
+        result_lower.push(candidate.package_id);
+    }
+
+    if let Some(pos) = result_lower.iter().position(|x| base_id(x) == "krkr.rocketman") {
+        let rocketman = result_lower.remove(pos);
+        let mut trans_items = Vec::new();
+        let mut i = 0;
+        while i < result_lower.len() {
+            if parent_of_trans.get(&result_lower[i]) == Some(&rocketman) {
+                trans_items.push(result_lower.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        result_lower.push(rocketman);
+        for t in trans_items {
+            result_lower.push(t);
+        }
+    }
+
+    result_lower
+        .into_iter()
+        .map(|id_lower| casing_map.get(&id_lower).cloned().unwrap_or(id_lower))
+        .collect()
+}
+
+/// The rules between the mods of a list, from the strongest to the weakest.
+fn plan(active_package_ids: &[String], all_mods: &[ModInfo], db_ref: &CommunityDatabase) -> Plan {
     let mut seen = HashSet::new();
     let mut unique_active: Vec<(String, String)> = Vec::new();
     for id in active_package_ids {
@@ -387,9 +546,6 @@ pub fn sort_load_order_with_db(
     }
 
     let total_mods = unique_active.len();
-    if total_mods == 0 {
-        return Vec::new();
-    }
 
     let mod_map: HashMap<String, &ModInfo> = all_mods.iter().map(|m| (m.package_id.to_lowercase(), m)).collect();
 
@@ -398,10 +554,6 @@ pub fn sort_load_order_with_db(
         .iter()
         .enumerate()
         .map(|(i, (l, _))| (l.clone(), i))
-        .collect();
-    let casing_map: HashMap<String, String> = unique_active
-        .iter()
-        .map(|(l, orig)| (l.clone(), orig.clone()))
         .collect();
 
     // A mod named in a rule may be enabled as its Steam copy, `<id>_steam` (the game's name
@@ -451,14 +603,14 @@ pub fn sort_load_order_with_db(
     }
 
     let mut graph = LoadGraph::new(total_mods);
-    let mut add_edge = |from: &str, to: &str| {
+    let mut add_edge = |from: &str, to: &str, why: OrderWhy| {
         let (Some(from_l), Some(to_l)) = (resolve(from), resolve(to)) else {
             return;
         };
         if is_canon_official(&to_l) && !is_canon_official(&from_l) {
             return;
         }
-        graph.add(idx_map[&from_l], idx_map[&to_l]);
+        graph.add(idx_map[&from_l], idx_map[&to_l], why);
     };
 
     // 1. The mods' own About.xml, which the game checks: what they force, then what they ask
@@ -466,24 +618,29 @@ pub fn sort_load_order_with_db(
     let installed = || unique_active.iter().filter_map(|(id, _)| Some((id, mod_of(id)?)));
     for (id_lower, m) in installed() {
         for dep in &m.force_load_after {
-            add_edge(dep, id_lower);
+            add_edge(dep, id_lower, OrderWhy::LowerAsks);
         }
         for target in &m.force_load_before {
-            add_edge(id_lower, target);
+            add_edge(id_lower, target, OrderWhy::UpperAsks);
         }
     }
     for (id_lower, m) in installed() {
         for dep in &m.load_after {
-            add_edge(dep, id_lower);
+            add_edge(dep, id_lower, OrderWhy::LowerAsks);
         }
         for target in &m.load_before {
-            add_edge(id_lower, target);
+            add_edge(id_lower, target, OrderWhy::UpperAsks);
         }
     }
     for (id_lower, m) in installed() {
         for dep in &m.dependencies {
-            add_edge(dep, id_lower);
+            add_edge(dep, id_lower, OrderWhy::Needs);
         }
+    }
+    // What a mod's DLL is built on has to be loaded before it, or the game leaves the DLL out
+    // (`hidden_needs`).
+    for rule in &db_ref.code_order {
+        add_edge(&rule.before, &rule.after, OrderWhy::Code);
     }
 
     // 2. Core and the DLCs in their order; above them the mods that ask for it (Loading
@@ -495,7 +652,7 @@ pub fn sort_load_order_with_db(
         .collect();
     present.sort_by_key(|id| canon_place(id));
     for window in present.windows(2) {
-        add_edge(window[0], window[1]);
+        add_edge(window[0], window[1], OrderWhy::Official);
     }
     let mut above_core: Vec<(usize, usize)> = Vec::new();
     for (id_lower, m) in installed() {
@@ -513,7 +670,7 @@ pub fn sort_load_order_with_db(
         let asking: HashSet<usize> = above_core.iter().map(|&(above, _)| above).collect();
         let held_back: HashSet<usize> = (0..total_mods)
             .filter(|from| !asking.contains(from) && !is_canon_official(&unique_active[*from].0))
-            .flat_map(|from| graph.next[from].iter().copied())
+            .flat_map(|from| graph.next[from].keys().copied())
             .collect();
         let before = above_core.len();
         above_core.retain(|(above, _)| !held_back.contains(above));
@@ -522,33 +679,33 @@ pub fn sort_load_order_with_db(
         }
     }
     for (above, official) in above_core {
-        graph.add(above, official);
+        graph.add(above, official, OrderWhy::UpperAsks);
     }
-    let mut add_edge = |from: &str, to: &str| {
+    let mut add_edge = |from: &str, to: &str, why: OrderWhy| {
         let (Some(from_l), Some(to_l)) = (resolve(from), resolve(to)) else {
             return;
         };
         if !is_canon_official(&to_l) || is_canon_official(&from_l) {
-            graph.add(idx_map[&from_l], idx_map[&to_l]);
+            graph.add(idx_map[&from_l], idx_map[&to_l], why);
         }
     };
     if let Some(last_off) = present.last() {
         for (id_lower, _) in &unique_active {
             if !is_canon_official(id_lower) {
-                add_edge(last_off, id_lower);
+                add_edge(last_off, id_lower, OrderWhy::Official);
             }
         }
     }
 
     // 3. The player's own rules.
     for rule in &db_ref.user_order {
-        add_edge(&rule.before, &rule.after);
+        add_edge(&rule.before, &rule.after, OrderWhy::Own);
     }
 
     // 4. Translations after their mod.
     for (id_lower, _) in &unique_active {
         if let Some(parent_id) = parent_of_trans.get(id_lower) {
-            add_edge(parent_id, id_lower);
+            add_edge(parent_id, id_lower, OrderWhy::Translation);
         }
     }
 
@@ -557,18 +714,18 @@ pub fn sort_load_order_with_db(
     rules.sort_by_key(|(id, _)| *id);
     for (rule_id, rule) in &rules {
         for target in &rule.force_load_before {
-            add_edge(rule_id, target);
+            add_edge(rule_id, target, OrderWhy::Community);
         }
         for dep in &rule.force_load_after {
-            add_edge(dep, rule_id);
+            add_edge(dep, rule_id, OrderWhy::Community);
         }
     }
     for (rule_id, rule) in &rules {
         for target in &rule.load_before {
-            add_edge(rule_id, target);
+            add_edge(rule_id, target, OrderWhy::Community);
         }
         for dep in &rule.load_after {
-            add_edge(dep, rule_id);
+            add_edge(dep, rule_id, OrderWhy::Community);
         }
     }
 
@@ -580,77 +737,24 @@ pub fn sort_load_order_with_db(
         "bustedbunny.adaptivestorageframework",
     ];
     for w in special_early.windows(2) {
-        add_edge(w[0], w[1]);
+        add_edge(w[0], w[1], OrderWhy::Framework);
     }
     for special in &special_early {
         if resolve(special).is_some() {
             for (id_lower, _) in &unique_active {
                 if !is_canon_official(id_lower) && !special_early.contains(&base_id(id_lower)) {
-                    add_edge(special, id_lower);
+                    add_edge(special, id_lower, OrderWhy::Framework);
                 }
             }
         }
     }
 
-    let mut in_degree = vec![0usize; total_mods];
-    for &after in graph.next.iter().flatten() {
-        in_degree[after] += 1;
+    Plan {
+        mods: unique_active,
+        graph,
+        tiers: tier_map,
+        parent_of_trans,
     }
-
-    let mut ready_heap: BinaryHeap<SortCandidate> = BinaryHeap::new();
-    let mut result_lower: Vec<String> = Vec::with_capacity(total_mods);
-
-    let make_candidate = |pkg_id: &str| -> SortCandidate {
-        let eff_tier = if let Some(parent) = parent_of_trans.get(pkg_id) {
-            tier_map.get(parent).copied().unwrap_or(ModTier::Tier10Translations)
-        } else {
-            tier_map.get(pkg_id).copied().unwrap_or(ModTier::Tier5ContentItems)
-        };
-        SortCandidate {
-            package_id: pkg_id.to_string(),
-            tier: eff_tier,
-            orig_idx: idx_map.get(pkg_id).copied().unwrap_or(0),
-        }
-    };
-
-    for (i, (id_lower, _)) in unique_active.iter().enumerate() {
-        if in_degree[i] == 0 {
-            ready_heap.push(make_candidate(id_lower));
-        }
-    }
-
-    // The graph has no circles, so this gets to every mod.
-    while let Some(candidate) = ready_heap.pop() {
-        for &after in &graph.next[candidate.orig_idx] {
-            in_degree[after] -= 1;
-            if in_degree[after] == 0 {
-                ready_heap.push(make_candidate(&unique_active[after].0));
-            }
-        }
-        result_lower.push(candidate.package_id);
-    }
-
-    if let Some(pos) = result_lower.iter().position(|x| base_id(x) == "krkr.rocketman") {
-        let rocketman = result_lower.remove(pos);
-        let mut trans_items = Vec::new();
-        let mut i = 0;
-        while i < result_lower.len() {
-            if parent_of_trans.get(&result_lower[i]) == Some(&rocketman) {
-                trans_items.push(result_lower.remove(i));
-            } else {
-                i += 1;
-            }
-        }
-        result_lower.push(rocketman);
-        for t in trans_items {
-            result_lower.push(t);
-        }
-    }
-
-    result_lower
-        .into_iter()
-        .map(|id_lower| casing_map.get(&id_lower).cloned().unwrap_or(id_lower))
-        .collect()
 }
 
 #[cfg(test)]
@@ -699,6 +803,75 @@ mod tests {
             load_before: list(before),
             ..Default::default()
         }
+    }
+
+    /// The reasons of a place are the rules the sort works by, each with the one that won.
+    #[test]
+    fn a_place_is_explained_by_the_rules_that_made_it() {
+        let mut needs = a_mod("needs", &["after.this"], &["before.this"]);
+        needs.dependencies = vec!["after.this".into(), "library".into()];
+        let mut translation = a_mod("needs.ru", &[], &[]);
+        translation.is_translation_mod = true;
+        translation.parent_package_id = Some("needs".into());
+        let mods = vec![
+            a_mod("ludeon.rimworld", &[], &[]),
+            a_mod("unlimitedhugs.hugslib", &[], &[]),
+            a_mod("after.this", &[], &[]),
+            a_mod("library", &[], &["needs"]),
+            needs,
+            a_mod("before.this", &[], &[]),
+            a_mod("own", &[], &[]),
+            a_mod("by.community", &[], &[]),
+            translation,
+            a_mod("nothing.about.it", &[], &[]),
+        ];
+        let rule = |before: &str, after: &str| crate::user_order::OrderRule {
+            before: before.into(),
+            after: after.into(),
+            before_name: String::new(),
+            after_name: String::new(),
+        };
+        let community = crate::models::CommunityRule {
+            load_after: vec!["by.community".into()],
+            ..Default::default()
+        };
+        let db = CommunityDatabase {
+            rules: [("needs".to_string(), community)].into(),
+            user_order: vec![rule("own", "needs"), rule("needs", "after.this")],
+            ..Default::default()
+        };
+        let ids: Vec<String> = mods.iter().map(|m| m.package_id.clone()).collect();
+        let sorted = sort_load_order_with_db(&ids, &mods, Some(&db));
+        let why = explain_place(&sorted, &mods, Some(&db), "Needs");
+        let mut below = why.below.clone();
+        below.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected = [
+            ("after.this", OrderWhy::LowerAsks),
+            ("by.community", OrderWhy::Community),
+            // It asks for that place itself, so it isn't only that it is needed.
+            ("library", OrderWhy::UpperAsks),
+            ("own", OrderWhy::Own),
+        ];
+        assert_eq!(below, expected.map(|(id, why)| (id.to_string(), why)));
+        let mut above = why.above.clone();
+        above.sort_by(|a, b| a.0.cmp(&b.0));
+        let expected = [
+            ("before.this", OrderWhy::UpperAsks),
+            ("needs.ru", OrderWhy::Translation),
+        ];
+        assert_eq!(above, expected.map(|(id, why)| (id.to_string(), why)));
+        // Every reason holds in the sorted list, and comes in its order.
+        let place = |id: &str| sorted.iter().position(|s| s == id).unwrap();
+        assert!(why.below.iter().all(|(id, _)| place(id) < place("needs")));
+        assert!(why.above.iter().all(|(id, _)| place(id) > place("needs")));
+        assert!(why.below.windows(2).all(|w| place(&w[0].0) < place(&w[1].0)));
+        // With no rule of its own only the group is left; a mod that isn't there has none.
+        let free = explain_place(&sorted, &mods, Some(&db), "nothing.about.it");
+        assert!(free.below.is_empty() && free.above.is_empty() && free.tier.is_some());
+        assert_eq!(
+            explain_place(&sorted, &mods, Some(&db), "not.there"),
+            PlaceReasons::default()
+        );
     }
 
     const VEF: &str = "oskarpotocki.vanillafactionsexpanded.core";

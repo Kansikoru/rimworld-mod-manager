@@ -33,7 +33,7 @@ pub fn render_changelog_window(app: &mut App, ctx: &egui::Context) {
                     egui::RichText::new(&window.title)
                         .color(THEME.accent_cyan)
                         .strong()
-                        .size(15.0),
+                        .size(16.0),
                 )
                 .wrap(),
             );
@@ -93,7 +93,7 @@ pub fn render_changelog_window(app: &mut App, ctx: &egui::Context) {
                             } else {
                                 (note.text.as_str(), THEME.text_secondary)
                             };
-                            ui.add(egui::Label::new(egui::RichText::new(text).color(color).size(12.5)).wrap());
+                            ui.add(egui::Label::new(egui::RichText::new(text).color(color).size(13.0)).wrap());
                         });
                         ui.add_space(4.0);
                     }

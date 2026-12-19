@@ -56,6 +56,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | Разбор логов и вылетов | [analyzer.rs](src/analyzer.rs) |
 | Тексты и переводы интерфейса | [i18n.rs](src/i18n.rs) и макрос `tr!` прямо в коде |
 | Цвета и темы | [ui/theme.rs](src/ui/theme.rs) |
+| Сезонное оформление (снег, листья, гирлянда) | [ui/seasons.rs](src/ui/seasons.rs) |
 | Кнопки, метки, карточки | [ui/components.rs](src/ui/components.rs) |
 | Пути и особенности Windows, Linux, macOS | [platform/](src/platform) |
 | Номер версии | [Cargo.toml](Cargo.toml) |
@@ -83,6 +84,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [translations_tab.rs](src/app/translations_tab.rs) | Поиск переводов для мода и для всей сборки, галочки, подписка |
 | [optimizer_tab.rs](src/app/optimizer_tab.rs) | Запуск и откат оптимизации текстур, проверка видеопамяти перед игрой |
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Анализ лога, компаньон, последний рабочий порядок |
+| [content_check.rs](src/app/content_check.rs) | Проверка списка по файлам модов: недостающий чужой код, перекрытия, потери сейва, причины места, замены |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Поиск сломанного мода по шагам |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Установка SteamCMD и загрузки через него |
 
@@ -100,6 +102,9 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [mod_colors.rs](src/mod_colors.rs) | Цветные метки модов |
 | [relations.rs](src/relations.rs) | Подсветка связанных модов: переводы, дополнения, зависимости |
 | [icon_cache.rs](src/icon_cache.rs) | Кэш картинок модов |
+| [mod_content.rs](src/mod_content.rs) | Что игра загрузит из каждого мода при этом списке: DLL, предметы (Defs), заменяющие патчи. Прочитанное хранится в кэше |
+| [dotnet.rs](src/dotnet.rs) | Чтение DLL без .NET: имя сборки, какие сборки ей нужны, какие в ней классы |
+| [replacements.rs](src/replacements.rs) | Кто продолжает заброшенный мод: список мода «Use This Instead» (Mlie, лицензия MIT) |
 
 ## Порядок загрузки и зависимости
 
@@ -110,19 +115,21 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [community_rules.rs](src/community_rules.rs) | Правила порядка: встроенные и база RimSort |
 | [user_order.rs](src/user_order.rs) | Правила пользователя: «Запомнить место в порядке» |
 | [dependency_ignore.rs](src/dependency_ignore.rs) | Пары модов, чей порядок пользователь скрыл кнопкой «Больше не показывать» |
+| [hidden_needs.rs](src/hidden_needs.rs) | Моды, чей код построен на чужом, а в `About.xml` об этом ни слова |
+| [overrides.rs](src/overrides.rs) | Какие моды меняют одно и то же и чьё слово последнее |
 | [version_check.rs](src/version_check.rs) | Подходит ли мод к версии игры |
 | [mods_config.rs](src/mods_config.rs) | Чтение и запись `ModsConfig.xml`, резервные копии. Файл, который не читается, не считается пустым списком, а список без Core не записывается |
 
 **Как работает сортировка.** Моды связываются правилами «этот раньше того». Правила добавляются от сильных к слабым, и правило, которое замкнуло бы круг, не добавляется:
 
-1. `About.xml` модов: сначала force-правила, потом `loadAfter`/`loadBefore`, потом зависимости. Это же проверяет сама игра.
+1. `About.xml` модов: сначала force-правила, потом `loadAfter`/`loadBefore`, потом зависимости. Это же проверяет сама игра. За ними порядок по коду: DLL, на которой построен мод, загружается раньше него (`hidden_needs.rs`).
 2. Core и DLC в своём порядке. Выше них встают моды, которые сами об этом просят (Loading Progress, Faster Game Loading), ниже все остальные.
 3. Правила пользователя.
 4. Переводы после своего мода.
 5. Правила сообщества.
 6. HugsLib и VEF повыше.
 
-Среди модов, которым порядок безразличен, решает группа (фреймворки, расы, предметы, патчи…), внутри группы остаётся порядок пользователя.
+Среди модов, которым порядок безразличен, решает группа (фреймворки, расы, предметы, патчи…), внутри группы остаётся порядок пользователя. У каждого правила в графе записана причина (`OrderWhy`): по ней `explain_place` объясняет, почему мод стоит на своём месте.
 
 ## Steam и Workshop
 
@@ -160,6 +167,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [modlist_images.rs](src/modlist_images.rs) | Картинки сборок |
 | [modlist_tags.rs](src/modlist_tags.rs) | Метки сборок |
 | [saves.rs](src/saves.rs) | Список модов из сохранения, резервные копии сохранений |
+| [save_content.rs](src/save_content.rs) | Что из модов есть в сохранении: существа, предметы, прочее |
 | [mod_versions.rs](src/mod_versions.rs) | Прошлая версия мода перед обновлением и её возврат |
 | [last_good.rs](src/last_good.rs) | Последний рабочий набор модов: что изменилось с тех пор |
 
@@ -209,10 +217,12 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [view_bisect.rs](src/ui/view_bisect.rs) | Окно «Поиск сломанного мода» |
 | [view_name_search.rs](src/ui/view_name_search.rs) | Окно «Найти моды по названию» |
 | [view_changelog.rs](src/ui/view_changelog.rs) | Окно «Что изменилось» |
+| [view_content.rs](src/ui/view_content.rs) | Всё, что показывает `content_check`: строки в предупреждении о зависимостях, заметки в карточке мода, раздел анализатора «Что чем перекрыто», потери сейва |
 | [view_steamcmd.rs](src/ui/view_steamcmd.rs) | Окно SteamCMD |
 | [view_search.rs](src/ui/view_search.rs) | Общий поиск (Ctrl+K) |
 | [components.rs](src/ui/components.rs) | Общие элементы: кнопки, метки, карточки, пункты меню |
 | [theme.rs](src/ui/theme.rs) | Темы и цвета, заголовок окна |
+| [seasons.rs](src/ui/seasons.rs) | Сезонное оформление по дате: снег и гирлянда, лепестки, светлячки, листья. Снег на неоткрытых вкладках, сценка в пустой колонке Workshop |
 | [icons.rs](src/ui/icons.rs) | Значки |
 
 ## Операционные системы
@@ -264,6 +274,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | `last_good.json`, `load_times.json`, `bisect.json` | Последний рабочий порядок, история загрузок, незаконченный поиск сломанного мода |
 | `load_probe.csv`, `verbose_log_for_load_profile.txt` | Замеры загрузки |
 | `companion_report.json`, `tick_profile.json`, `tick_profile.request` | Обмен с компаньоном; лежат в `RimWorldModManager` внутри папки данных игры (рядом с `Config`), здесь — запасное место |
+| `replacements.json.gz` | Список замен заброшенных модов, обновляется вместе с проверкой обновлений |
 | `workshop_ids.json`, `category_cache.json`, `texture_sides_cache.tsv`, `cache\` | Кэши, восстанавливаются сами |
 | `update_check.json` | Последняя проверка новой версии |
 | `steamcmd\` | SteamCMD и его загрузки |
@@ -318,7 +329,7 @@ cargo test --lib real_order_complaints -- --ignored --nocapture
 | [linux-release.yml](.github/workflows/linux-release.yml) | AppImage и tar.gz. Можно запустить вручную |
 | [macos-release.yml](.github/workflows/macos-release.yml) | zip с приложением. Можно запустить вручную |
 
-Снимки экрана делает сама программа, окно при этом за экраном: `RWMM_SCREENSHOT` (файл), `RWMM_WINDOW` (размер), `RWMM_TAB` (вкладка), `RWMM_WAIT` (секунды), `RWMM_SET` и `RWMM_SAVE` (какую сборку или сохранение открыть).
+Снимки экрана делает сама программа, окно при этом за экраном: `RWMM_SCREENSHOT` (файл), `RWMM_WINDOW` (размер), `RWMM_TAB` (вкладка), `RWMM_WAIT` (секунды), `RWMM_SET` и `RWMM_SAVE` (какую сборку или сохранение открыть), `RWMM_SEASON` (сезонное оформление: newyear, winter, spring, summer, autumn; без неё на снимках его нет).
 
 ## Правила, которые легко нарушить
 

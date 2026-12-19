@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, CornerRadius, ImageSource, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
 
 use super::icons::*;
-use super::theme::{mix, tint, THEME};
+use super::theme::{hairline, mix, tint, THEME};
 
 /// Opens a folder in Explorer or a link in the default browser. One way for the
 /// whole app; doesn't wait for the program it starts.
@@ -203,6 +203,9 @@ pub enum ButtonStyle {
     Success,
     /// Rose on 18% rose (delete).
     Danger,
+    /// A toggle that is on (a filter, an open search): the accent on its tint, like a chosen
+    /// chip. The filled `Primary` stays for the one main action of a screen.
+    Selected,
 }
 
 /// One painter for every button: 32 px tall, 12 px side padding, 16 px icon, 12 px semibold text.
@@ -290,6 +293,13 @@ fn styled_button_sized(
             mix(THEME.bg_card, THEME.accent_rose, 0.4),
             THEME.accent_rose,
             THEME.accent_rose,
+        ),
+        ButtonStyle::Selected => (
+            tint(THEME.accent_cyan),
+            mix(THEME.bg_card, THEME.accent_cyan, 0.26),
+            THEME.border_strong,
+            THEME.accent_cyan,
+            THEME.accent_cyan_hover,
         ),
     };
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, fg);
@@ -574,25 +584,16 @@ pub fn search_input_width(ui: &mut Ui, query: &mut String, placeholder: &str, wi
     entered
 }
 
-/// The soft shadow under raised surfaces (cards, panels): it lifts them off the window.
-pub fn surface_shadow() -> egui::epaint::Shadow {
-    egui::epaint::Shadow {
-        offset: [0, 3],
-        blur: 14,
-        spread: 0,
-        color: Color32::from_black_alpha(90),
-    }
-}
-
-/// A raised surface: lighter than the window, a visible edge, a soft shadow and room for it.
+/// A raised surface: a step lighter than the window, with a hairline edge. No shadow: on a
+/// dark window depth comes from the surface steps (floating windows and menus keep theirs).
 pub fn raised_frame(radius: u8) -> egui::Frame {
     egui::Frame {
         inner_margin: egui::Margin::same(12),
         outer_margin: egui::Margin::ZERO,
         corner_radius: CornerRadius::same(radius),
-        shadow: surface_shadow(),
+        shadow: egui::epaint::Shadow::NONE,
         fill: THEME.bg_surface,
-        stroke: Stroke::new(1.0_f32, mix(THEME.border_subtle, THEME.border_strong, 0.5)),
+        stroke: Stroke::new(1.0_f32, hairline()),
     }
 }
 
@@ -728,9 +729,9 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
-pub(crate) const SIDE_NAV_ITEM_HEIGHT: f32 = 38.0;
+pub(crate) const SIDE_NAV_ITEM_HEIGHT: f32 = 36.0;
 /// Where the name of a `side_nav_item` starts, and the room kept after it.
-const SIDE_NAV_TEXT_LEFT: f32 = 42.0;
+const SIDE_NAV_TEXT_LEFT: f32 = 40.0;
 const SIDE_NAV_TEXT_RIGHT: f32 = 8.0;
 
 /// Room the count of a `side_nav_item` takes, with the gap before it.
@@ -771,7 +772,8 @@ pub fn side_nav_width<'a>(
 
 /// An item of a side navigation list: icon and name, a count on the right, the chosen one on
 /// an accent-tinted pill with a bar at its left edge. `compact` leaves only the centered icon
-/// (name on hover, the count as a dot). An `alert` count is drawn in the accent color.
+/// (name on hover, the count as a dot). A count is quiet muted text; an `alert` one sits on an
+/// amber tint.
 pub fn side_nav_item(
     ui: &mut Ui,
     icon: ImageSource<'static>,
@@ -784,6 +786,7 @@ pub fn side_nav_item(
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
+        crate::ui::seasons::nav_item_under(ui, rect, response.id, selected);
         if selected {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(8), crate::ui::theme::tint(THEME.accent_cyan));
@@ -832,11 +835,7 @@ pub fn side_nav_item(
                 THEME.text_primary,
             );
             if let Some((n, alert)) = count {
-                let (bg, fg) = if alert {
-                    (crate::ui::theme::tint(THEME.accent_amber), THEME.accent_amber)
-                } else {
-                    (THEME.bg_dark, THEME.text_muted)
-                };
+                let fg = if alert { THEME.accent_amber } else { THEME.text_muted };
                 let galley = ui
                     .painter()
                     .layout_no_wrap(n.to_string(), egui::FontId::proportional(11.0), fg);
@@ -844,7 +843,10 @@ pub fn side_nav_item(
                     Pos2::new(rect.right() - 10.0 - (galley.size().x + 12.0) / 2.0, rect.center().y),
                     Vec2::new((galley.size().x + 12.0).max(22.0), 18.0),
                 );
-                ui.painter().rect_filled(pill, CornerRadius::same(9), bg);
+                if alert {
+                    ui.painter()
+                        .rect_filled(pill, CornerRadius::same(9), crate::ui::theme::tint(THEME.accent_amber));
+                }
                 let pos = Pos2::new(
                     snap(ui, pill.center().x - galley.size().x / 2.0),
                     snap(ui, pill.center().y - galley.size().y / 2.0),
@@ -852,6 +854,8 @@ pub fn side_nav_item(
                 ui.painter().galley(pos, galley, fg);
             }
         }
+        // Snow gathers on a tab nobody opens and falls off on a click (seasonal look).
+        crate::ui::seasons::nav_item(ui, rect, response.id, response.clicked(), selected);
     }
     // The name on hover too: in the compact bar it's the only place, a long one may be cut.
     response
@@ -866,12 +870,14 @@ pub fn side_nav_group(ui: &mut Ui, text: &str, compact: bool) {
         ui.separator();
         ui.add_space(4.0);
     } else {
-        ui.add_space(10.0);
+        // Closer to its own items than to the group above: 16 above, 8 below (with the
+        // list's own 2 px gap).
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
             ui.add_space(12.0);
-            ui.label(egui::RichText::new(text).color(THEME.text_muted).size(11.0).strong());
+            ui.label(egui::RichText::new(text).color(THEME.text_muted).size(12.0));
         });
-        ui.add_space(2.0);
+        ui.add_space(6.0);
     }
 }
 
@@ -929,6 +935,47 @@ pub fn menu_chip(ui: &mut Ui, label: &str, chosen: usize) -> Response {
             .add(egui::Shape::line(chevron.to_vec(), Stroke::new(1.5, color)));
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The thin chevron of a drop-down (the one `menu_chip` draws), in the widget's text color.
+fn paint_chevron(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
+    let c = Pos2::new(rect.center().x, rect.center().y + 1.0);
+    let chevron = [
+        c + Vec2::new(-3.5, -2.0),
+        c + Vec2::new(0.0, 1.5),
+        c + Vec2::new(3.5, -2.0),
+    ];
+    ui.painter().add(egui::Shape::line(
+        chevron.to_vec(),
+        Stroke::new(1.5, visuals.fg_stroke.color),
+    ));
+}
+
+/// The chosen value of a `chip_combo`: 12 px text like the chips.
+pub fn chip_text(text: impl Into<String>) -> egui::RichText {
+    egui::RichText::new(text).size(12.0).color(THEME.text_secondary)
+}
+
+/// A drop-down list drawn like the chips next to it (`menu_chip`): 28 px tall, the chip's fill
+/// and edge and a thin chevron instead of egui's filled triangle. Give its chosen value as
+/// `chip_text`.
+pub fn chip_combo<R>(
+    ui: &mut Ui,
+    combo: egui::ComboBox,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.spacing.interact_size.y = 28.0;
+        style.spacing.button_padding = Vec2::new(8.0, 0.0);
+        let widgets = &mut style.visuals.widgets;
+        widgets.inactive.weak_bg_fill = THEME.bg_surface;
+        widgets.inactive.bg_stroke = Stroke::new(1.0, THEME.border_subtle);
+        widgets.hovered.weak_bg_fill = THEME.bg_surface_hover;
+        widgets.open.weak_bg_fill = THEME.bg_surface_hover;
+        combo.icon(paint_chevron).show_ui(ui, add_contents)
+    })
+    .inner
 }
 
 /// A path as shown on screen. In the screenshot mode (`RWMM_SCREENSHOT`) the user's own

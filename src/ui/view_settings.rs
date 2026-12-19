@@ -40,7 +40,7 @@ fn render_steamcmd_card(app: &mut App, ui: &mut Ui) {
             ui.heading(
                 egui::RichText::new(t.get(TranslationKey::SteamCmdCardTitle))
                     .color(THEME.text_primary)
-                    .size(15.0)
+                    .size(16.0)
                     .strong(),
             );
             ui.add_space(4.0);
@@ -127,7 +127,7 @@ fn render_companion_card(app: &mut App, ui: &mut Ui) {
             ui.heading(
                 egui::RichText::new(t.get(TranslationKey::CompanionTitle))
                     .color(THEME.text_primary)
-                    .size(15.0)
+                    .size(16.0)
                     .strong(),
             );
             ui.add_space(4.0);
@@ -291,7 +291,7 @@ fn setting_row(ui: &mut Ui, title: &str, hint_text: Option<&str>, on: &mut bool)
 
 /// A sub-heading inside a section ("Startup", "Paths", ...).
 fn group_title(ui: &mut Ui, text: &str) {
-    ui.label(egui::RichText::new(text).color(THEME.text_primary).size(15.0).strong());
+    ui.label(egui::RichText::new(text).color(THEME.text_primary).size(16.0).strong());
     ui.add_space(4.0);
 }
 
@@ -356,18 +356,18 @@ impl Section {
 fn groups() -> [(&'static str, &'static [Section]); 4] {
     [
         (
-            crate::i18n::tr!("ИНТЕРФЕЙС", "INTERFACE", "界面"),
+            crate::i18n::tr!("Интерфейс", "Interface", "界面"),
             &[Section::Appearance, Section::Tabs],
         ),
         (
-            crate::i18n::tr!("ИГРА", "GAME", "游戏"),
+            crate::i18n::tr!("Игра", "Game", "游戏"),
             &[Section::Paths, Section::Launch, Section::Steam, Section::Companion],
         ),
         (
-            crate::i18n::tr!("МОДЫ", "MODS", "模组"),
+            crate::i18n::tr!("Моды", "Mods", "模组"),
             &[Section::Order, Section::Mods],
         ),
-        (crate::i18n::tr!("ОБЩЕЕ", "GENERAL", "常规"), &[Section::About]),
+        (crate::i18n::tr!("Общее", "General", "常规"), &[Section::About]),
     ]
 }
 
@@ -376,7 +376,7 @@ const NAV_TEXT_LEFT: f32 = 38.0;
 const NAV_TEXT_RIGHT: f32 = 10.0;
 
 fn nav_font() -> egui::FontId {
-    egui::FontId::proportional(13.5)
+    egui::FontId::proportional(14.0)
 }
 
 /// Width of the left list: room for its longest name in the current font and text size, but
@@ -438,6 +438,11 @@ fn section_id() -> egui::Id {
 /// The sections for the app-wide search: (index, name).
 pub fn search_sections() -> Vec<(usize, &'static str)> {
     Section::ALL.iter().enumerate().map(|(i, s)| (i, s.title())).collect()
+}
+
+/// Opens Settings → Appearance (the tab itself is switched by the caller).
+pub fn open_appearance(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(section_id(), Section::Appearance));
 }
 
 /// Opens a section by its index from `search_sections` (the tab itself is switched by the caller).
@@ -606,6 +611,61 @@ fn appearance_section(app: &mut App, ui: &mut Ui) {
             if let Err(e) = app.ui_prefs.save() {
                 app.status_message = fmt(t.get(TranslationKey::SettingsTabsSaveError), &[&e.to_string()]);
             }
+        }
+    });
+
+    ui.add_space(8.0);
+
+    // Seasonal look: on (by the date) or off; the choice of one season all year only after
+    // the logo's gear opened it (`seasons::GearClicks`). Applies at once and is saved.
+    full_card(ui, |ui| {
+        use crate::ui::seasons::SeasonPref;
+        group_title(ui, crate::i18n::tr!("Сезонное оформление", "Seasonal look", "季节装饰"));
+        let mut pref = app.ui_prefs.season;
+        let changed = if app.ui_prefs.seasons_unlocked {
+            let options: Vec<(SeasonPref, &str)> = SeasonPref::ALL.iter().map(|p| (*p, p.label())).collect();
+            segmented(ui, &mut pref, &options)
+        } else {
+            let mut on = pref != SeasonPref::Off;
+            let options = [
+                (true, crate::i18n::tr!("Включено", "On", "开启")),
+                (false, crate::i18n::tr!("Выключено", "Off", "关闭")),
+            ];
+            let changed = segmented(ui, &mut on, &options);
+            pref = if on { SeasonPref::Auto } else { SeasonPref::Off };
+            changed
+        };
+        if changed {
+            app.ui_prefs.season = pref;
+            app.ui_prefs.season_asked = true;
+            crate::ui::seasons::set(app.ui_prefs.season_shown());
+            if let Err(e) = app.ui_prefs.save() {
+                app.status_message = fmt(t.get(TranslationKey::SettingsTabsSaveError), &[&e.to_string()]);
+            }
+        }
+        hint(
+            ui,
+            crate::i18n::tr!(
+                "Снег зимой, гирлянда под Новый год, лепестки весной, светлячки летом, листья осенью: по сегодняшней дате. Неоткрытые вкладки понемногу засыпает, клик стряхивает.",
+                "Snow in winter, a garland around New Year, petals in spring, fireflies in summer, leaves in autumn: by today's date. Tabs left alone slowly get covered, a click shakes it off.",
+                "冬季下雪，新年挂彩灯，春季飘花瓣，夏季有萤火虫，秋季落叶：按今天的日期。久未打开的标签会慢慢被覆盖，点击即可抖落。"
+            ),
+        );
+        if app.ui_prefs.seasons_unlocked {
+            hint(
+                ui,
+                crate::i18n::tr!(
+                    "«По дате»: Новый год с 20 декабря по 10 января.",
+                    "\"By date\": New Year from 20 December to 10 January.",
+                    "“按日期”：新年为 12 月 20 日至 1 月 10 日。"
+                ),
+            );
+        }
+        if let Some(season) = app.ui_prefs.season_shown().season_today() {
+            hint(
+                ui,
+                &crate::i18n::tr!("Сейчас: {}", "Now: {}", "当前：{}", season.label()),
+            );
         }
     });
 
@@ -1063,7 +1123,7 @@ fn about_section(app: &mut App, ui: &mut Ui) {
             {
                 open_external(feedback_url("bug_report.yml", app.steam_paths.game_version.as_deref()));
             }
-            if primary_button_icon(
+            if secondary_button_icon(
                 ui,
                 ICON_INFO,
                 crate::i18n::tr!("Есть идея", "Suggest an idea", "提个建议"),
@@ -1167,21 +1227,21 @@ fn ignored_order_card(app: &mut App, ui: &mut Ui) {
         ui.vertical(|ui| {
             ui.heading(
                 egui::RichText::new(crate::i18n::tr!(
-                    "Скрытые предупреждения о порядке",
-                    "Hidden order warnings",
-                    "已隐藏的顺序警告"
+                    "Скрытые предупреждения",
+                    "Hidden warnings",
+                    "已隐藏的警告"
                 ))
                 .color(THEME.text_primary)
-                .size(15.0)
+                .size(16.0)
                 .strong(),
             );
             ui.add_space(6.0);
             hint(
                 ui,
                 crate::i18n::tr!(
-                    "Пары модов, для которых вы нажали «Больше не показывать»: менеджер не предупреждает об их порядке. Сортировка их всё равно учитывает.",
-                    "Pairs of mods you pressed \"Don't show again\" for: the manager doesn't warn about their order. The sort still takes them into account.",
-                    "你点过“不再显示”的模组对：管理器不再提示它们的顺序。排序仍会考虑它们。"
+                    "Пары, для которых вы нажали «Больше не показывать»: менеджер не предупреждает об их порядке и о том, что одному нужен код другого. Сортировка их всё равно учитывает.",
+                    "Pairs you pressed \"Don't show again\" for: the manager doesn't warn about their order, nor that one needs the other's code. The sort still takes them into account.",
+                    "你点过“不再显示”的组合：管理器不再提示它们的顺序，也不再提示其中一个需要另一个的代码。排序仍会考虑它们。"
                 ),
             );
             ui.add_space(4.0);
@@ -1259,7 +1319,7 @@ fn own_order_rules_card(app: &mut App, ui: &mut Ui) {
             ui.heading(
                 egui::RichText::new(t.get(TranslationKey::SettingsOrderTitle))
                     .color(THEME.text_primary)
-                    .size(15.0)
+                    .size(16.0)
                     .strong(),
             );
             ui.add_space(6.0);

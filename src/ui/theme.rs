@@ -43,22 +43,27 @@ const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 
-/// The first theme: soft lavender on deep violet-black.
+// The surfaces and the text of every theme stay near grey, only faintly tinted: people look at
+// them for hours and the mods' own pictures carry the color. A theme's color lives in its
+// accent: the selection, links and the one filled button of a screen.
+
+/// The first theme: soft lavender on a graphite faintly tinted violet.
 const LAVENDER: ThemeColors = ThemeColors {
-    bg_dark: rgb(0x0E0B16),
-    bg_surface: rgb(0x151021),
-    bg_surface_hover: rgb(0x251C3D),
-    bg_card: rgb(0x1B1530),
-    bg_sidebar: rgb(0x0E0B16),
-    border_subtle: rgb(0x2E2547),
-    border_strong: rgb(0x45386B),
-    text_primary: rgb(0xF3F0FA),
-    text_secondary: rgb(0xCFC7E6),
-    text_muted: rgb(0x8B82A8),
+    bg_dark: rgb(0x131216),
+    bg_surface: rgb(0x18171C),
+    bg_surface_hover: rgb(0x26242C),
+    bg_card: rgb(0x1D1C22),
+    bg_sidebar: rgb(0x131216),
+    border_subtle: rgb(0x2A2830),
+    border_strong: rgb(0x3D3A45),
+    text_primary: rgb(0xEEEDF2),
+    text_secondary: rgb(0xC4C2CC),
+    text_muted: rgb(0x8C8996),
     accent_cyan: rgb(0xB69CFF),
     accent_cyan_hover: rgb(0xCDB8FF),
-    accent_purple: rgb(0x7C5CE0),
-    accent_purple_hover: rgb(0x8F72EC),
+    // Deep enough for the light text on it (4.5:1).
+    accent_purple: rgb(0x7054D2),
+    accent_purple_hover: rgb(0x7C5CE0),
     accent_emerald: rgb(0x6EE7B7),
     accent_rose: rgb(0xF47FA0),
     accent_amber: rgb(0xFBBF77),
@@ -87,22 +92,22 @@ const DARK: ThemeColors = ThemeColors {
     accent_info: rgb(0x8EC5FF),
 };
 
-/// Mint teal and pink on teal-black.
+/// Mint teal on a graphite faintly tinted teal.
 const MINT: ThemeColors = ThemeColors {
-    bg_dark: rgb(0x0C1416),
-    bg_surface: rgb(0x121E21),
-    bg_surface_hover: rgb(0x1E3236),
-    bg_card: rgb(0x16262A),
-    bg_sidebar: rgb(0x0C1416),
-    border_subtle: rgb(0x23393D),
-    border_strong: rgb(0x33565C),
-    text_primary: rgb(0xEAF7F6),
-    text_secondary: rgb(0xBFE3E0),
-    text_muted: rgb(0x7FA5A2),
+    bg_dark: rgb(0x111414),
+    bg_surface: rgb(0x161A1A),
+    bg_surface_hover: rgb(0x232929),
+    bg_card: rgb(0x1B2020),
+    bg_sidebar: rgb(0x111414),
+    border_subtle: rgb(0x272E2E),
+    border_strong: rgb(0x394242),
+    text_primary: rgb(0xECF2F1),
+    text_secondary: rgb(0xC0C9C8),
+    text_muted: rgb(0x86918F),
     accent_cyan: rgb(0x39C5BB),
     accent_cyan_hover: rgb(0x62D8CF),
-    accent_purple: rgb(0xD12A7E),
-    accent_purple_hover: rgb(0xE24593),
+    accent_purple: rgb(0x187A73),
+    accent_purple_hover: rgb(0x1E8A82),
     accent_emerald: rgb(0x7FE0A8),
     accent_rose: rgb(0xFF7AA2),
     accent_amber: rgb(0xF7C26B),
@@ -131,7 +136,8 @@ const RIMWORLD: ThemeColors = ThemeColors {
     accent_info: rgb(0x86B4E0),
 };
 
-/// The base look of the window.
+/// The base look of the window. A first start gets `RimWorld` (`UiPrefs::default`); the
+/// `Default` here is what a prefs file from before the themes had.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ThemeKind {
     #[default]
@@ -199,7 +205,7 @@ impl Accent {
     fn colors(self) -> Option<[Color32; 4]> {
         let hex = match self {
             Accent::Theme => return None,
-            Accent::Lavender => [0xB69CFF, 0xCDB8FF, 0x7C5CE0, 0x8F72EC],
+            Accent::Lavender => [0xB69CFF, 0xCDB8FF, 0x7054D2, 0x7C5CE0],
             Accent::Ocean => [0x7CC7FF, 0xA3D8FF, 0x2F7FD0, 0x3B90E0],
             Accent::Emerald => [0x6EE7B7, 0x96F0CE, 0x178A5F, 0x1F9D6E],
             Accent::Amber => [0xFBBF77, 0xFCD29E, 0xB8731B, 0xCC8424],
@@ -286,6 +292,11 @@ pub fn mix(base: Color32, color: Color32, amount: f32) -> Color32 {
 /// Badge / chip background: the color at 18% over a card.
 pub fn tint(color: Color32) -> Color32 {
     mix(THEME.bg_card, color, 0.18)
+}
+
+/// The edge of a card or panel: a hairline of the text color at 9%, on any surface under it.
+pub fn hairline() -> Color32 {
+    THEME.text_primary.gamma_multiply(0.09)
 }
 
 /// Gives egui's own widgets the colors of the chosen theme (at start and after a change).
