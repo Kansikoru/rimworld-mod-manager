@@ -1185,9 +1185,6 @@ impl App {
         // Screenshots of the Log Analyzer: the last log read, its errors shown.
         if start_view == "analyzer" {
             app.run_log_analysis();
-            if let Some(ctx) = app.repaint_ctx.clone() {
-                crate::ui::view_analyzer::open_errors(&ctx);
-            }
         }
         if let Some(ctx) = app.repaint_ctx.as_ref().filter(|_| start_view == "analyzer-overrides") {
             crate::ui::view_analyzer::open_overlaps(ctx);

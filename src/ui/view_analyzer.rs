@@ -10,8 +10,8 @@ use crate::i18n::TranslationKey;
 /// The analyzer's sections, listed on the left like the Settings sections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Section {
+    /// What the log says: the summary, then the mods it points at.
     #[default]
-    Overview,
     Errors,
     FullLog,
     Changes,
@@ -24,7 +24,6 @@ enum Section {
 impl Section {
     fn title(self, t: crate::i18n::I18n) -> &'static str {
         match self {
-            Section::Overview => crate::i18n::tr!("Обзор", "Overview", "概览"),
             Section::Errors => crate::i18n::tr!("Ошибки", "Errors", "错误"),
             Section::FullLog => t.get(TranslationKey::AnalyzerTabFullLog),
             Section::Changes => crate::i18n::tr!("Что изменилось", "What changed", "有何变化"),
@@ -37,7 +36,6 @@ impl Section {
 
     fn icon(self) -> egui::ImageSource<'static> {
         match self {
-            Section::Overview => ICON_ANALYZER,
             Section::Errors => ICON_STATUS_ERROR,
             Section::FullLog => ICON_INFO,
             Section::Changes => ICON_HISTORY,
@@ -55,11 +53,6 @@ const NAV_W: f32 = 244.0;
 /// Where the open section is kept (egui's memory, not the app).
 fn section_id() -> egui::Id {
     egui::Id::unique("analyzer_section")
-}
-
-/// Opens the Errors section (screenshots: `RWMM_TAB=analyzer`).
-pub fn open_errors(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(section_id(), Section::Errors));
 }
 
 /// Opens the page of mods that override each other (`RWMM_TAB=analyzer-overrides`).
@@ -88,7 +81,7 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
     let groups: [(&str, &[Section]); 2] = [
         (
             crate::i18n::tr!("Отчёт", "Report", "报告"),
-            &[Section::Overview, Section::Errors, Section::FullLog],
+            &[Section::Errors, Section::FullLog],
         ),
         (
             crate::i18n::tr!("Диагностика", "Diagnostics", "诊断"),
@@ -132,7 +125,7 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
                 ui.add_enabled_ui(!analyzing, |ui| {
                     if primary_button_icon(ui, ICON_SEARCH, t.get(TranslationKey::CrashBtnAnalyze)).clicked() {
                         app.run_log_analysis();
-                        section = Section::Overview;
+                        section = Section::Errors;
                     }
                 });
                 if analyzing {
@@ -191,15 +184,15 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
                 .show(ui, |ui| {
                     cap_width(ui, 920.0);
                     match section {
-                        Section::Overview => {
-                            if render_overview(app, ui) {
+                        Section::Errors => {
+                            if render_summary(app, ui) {
                                 switch_to_optimizer = true;
                             }
+                            if let Some(report) = app.analyzer.report.as_ref() {
+                                ui.add_space(8.0);
+                                render_culprits(ui, t, report);
+                            }
                         }
-                        Section::Errors => match app.analyzer.report.as_ref() {
-                            Some(report) => render_culprits(ui, t, report),
-                            None => no_report_hint(ui, t),
-                        },
                         Section::FullLog => {}
                         Section::Changes => render_last_good_card(app, ui),
                         Section::Overlaps => super::view_content::overlaps_page(app, ui),
@@ -256,7 +249,7 @@ fn no_report_hint(ui: &mut Ui, t: crate::i18n::I18n) {
 
 /// The summary of the last analysis, what to do with the report, a system cause if any.
 /// Returns whether "open the optimizer" was clicked.
-fn render_overview(app: &mut App, ui: &mut Ui) -> bool {
+fn render_summary(app: &mut App, ui: &mut Ui) -> bool {
     let t = app.i18n;
     let mut to_optimizer = false;
     let Some(report) = app.analyzer.report.as_ref() else {
@@ -369,21 +362,6 @@ fn render_overview(app: &mut App, ui: &mut Ui) -> bool {
 
 /// The mods the log points at, then performance tips.
 fn render_culprits(ui: &mut Ui, t: crate::i18n::I18n, report: &crate::analyzer::LogReport) {
-    if report.culprits.is_empty() {
-        if report.system_issue.is_none() && !report.has_hard_crash && report.total_errors == 0 {
-            card_container(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(t.get(TranslationKey::CrashNoErrors))
-                        .color(THEME.accent_emerald)
-                        .size(13.0),
-                );
-            });
-        }
-        ui.add_space(8.0);
-        render_perf_tips_card(ui, t);
-        return;
-    }
-
     for culprit in &report.culprits {
         let (badge_bg, badge_fg) = culprit.severity.badge_colors();
 
@@ -449,7 +427,6 @@ fn render_culprits(ui: &mut Ui, t: crate::i18n::I18n, report: &crate::analyzer::
         ui.add_space(6.0);
     }
 
-    ui.add_space(6.0);
     render_perf_tips_card(ui, t);
 }
 

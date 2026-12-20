@@ -193,7 +193,6 @@ pub enum TranslationKey {
     CrashSubtitle,
     CrashBtnAnalyze,
     CrashBtnCopyPrompt,
-    CrashNoErrors,
 
     // Settings View
     SettingsTitle,
@@ -1228,8 +1227,6 @@ impl TranslationKey {
             (TranslationKey::CrashBtnAnalyze, Language::English) => "Analyze",
             (TranslationKey::CrashBtnCopyPrompt, Language::Russian) => "Копировать для ИИ",
             (TranslationKey::CrashBtnCopyPrompt, Language::English) => "Copy for AI",
-            (TranslationKey::CrashNoErrors, Language::Russian) => "Критических ошибок в логе не обнаружено",
-            (TranslationKey::CrashNoErrors, Language::English) => "No critical errors found in the log",
 
             // Settings View
             (TranslationKey::SettingsTitle, Language::Russian) => "Настройки",
@@ -3076,7 +3073,6 @@ impl TranslationKey {
             TranslationKey::CrashSubtitle => "分析 Player.log 快速定位导致报错与崩溃的冲突模组",
             TranslationKey::CrashBtnAnalyze => "分析日志",
             TranslationKey::CrashBtnCopyPrompt => "复制给 AI",
-            TranslationKey::CrashNoErrors => "日志中未发现严重错误",
             TranslationKey::AnalyzerBrowseLog => "选择 Player.log 文件",
             TranslationKey::CrashSummaryHardCrash => "游戏异常崩溃！检测到 {} 个可疑冲突模组。",
             TranslationKey::CrashSummaryCulprits => "发现 {} 个引发错误的模组。",
