@@ -1,5 +1,13 @@
 # Release history / История версий
 
+## [v2.2.7](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.7)
+
+Settings > Program now has buttons to check for a new version of the manager and to open its GitHub page, and the check itself is more reliable. A new Backups section in Settings lists the saved copies of load orders, saves, mod settings and textures and brings them back. The Log Analyzer shows the summary and the errors on one page, and the seasonal look is redrawn in pixel art.
+
+В «Настройках → Программа» появились кнопки «Проверить сейчас» и «Страница на GitHub», а сама проверка новой версии стала надёжнее. В новом разделе «Бэкапы» видны сохранённые копии порядка модов, сейвов, настроек модов и текстур, их можно восстановить. В анализаторе логов сводка и ошибки теперь на одной странице, а сезонное оформление перерисовано в пиксель-арте.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.6...v2.2.7)
+
 ## [v2.2.6](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.6)
 
 The manager now reads the mods' own files: it finds mods that won't work without another mod's code even when their authors don't say so, shows which mods override each other, counts what a save would lose when you turn a mod off, explains why a mod stands where it does, and offers replacements for abandoned mods. Added a seasonal look with snow and a New Year garland, which can be turned off. Calmer theme colors, and previews that stayed blank now show.
