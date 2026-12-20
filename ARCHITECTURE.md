@@ -84,6 +84,7 @@ Areas of the application, `src/app/`:
 | [translations_tab.rs](src/app/translations_tab.rs) | Finding translations for one mod and for a whole modpack, ticks, subscribing |
 | [optimizer_tab.rs](src/app/optimizer_tab.rs) | Running and rolling back texture optimization, the video memory check before playing |
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Log analysis, the companion, the last working order |
+| [backups_tab.rs](src/app/backups_tab.rs) | Copies of the load order, saves and settings: listing them and putting them back |
 | [content_check.rs](src/app/content_check.rs) | Checking a list by the mods' files: code that is missing, overrides, what a save would lose, reasons for a place, replacements |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Finding the broken mod step by step |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Installing SteamCMD and downloading through it |
@@ -198,7 +199,7 @@ Among mods whose order doesn't matter, the group decides (frameworks, races, ite
 | [ui_prefs.rs](src/ui_prefs.rs) | Appearance: theme, font, text size, visible tabs |
 | [settings_backup.rs](src/settings_backup.rs) | Moving the settings as one file |
 | [fonts.rs](src/fonts.rs) | Loading fonts |
-| [update_check.rs](src/update_check.rs) | Checks GitHub for a new version once a day. Downloads nothing by itself |
+| [update_check.rs](src/update_check.rs) | Checks GitHub for a new version at the start (at most once an hour) and on a button. Downloads nothing by itself |
 
 ## Screens
 
@@ -213,6 +214,7 @@ All in `src/ui/`. Screens only draw and call `App`'s methods.
 | [view_translations.rs](src/ui/view_translations.rs) | Translations |
 | [view_optimizer.rs](src/ui/view_optimizer.rs) | Optimization |
 | [view_analyzer.rs](src/ui/view_analyzer.rs) | The Log Analyzer and all its sections |
+| [view_backups.rs](src/ui/view_backups.rs) | Settings → Backups |
 | [view_settings.rs](src/ui/view_settings.rs) | Settings |
 | [view_bisect.rs](src/ui/view_bisect.rs) | The "Find the broken mod" window |
 | [view_name_search.rs](src/ui/view_name_search.rs) | The "Find mods by name" window |

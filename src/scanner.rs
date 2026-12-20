@@ -1028,8 +1028,9 @@ mod tests {
         );
     }
 
-    /// Issue 4: Graphics Settings+ on 1.7 was said to need TeleCore, which only its 1.5 block
-    /// names; the game, for a mod made for 1.6 at most, takes the 1.6 block.
+    /// Found while looking into issue 4: what only the 1.5 block names isn't needed on 1.7; the
+    /// game, for a mod made for 1.6 at most, takes the 1.6 block. (The About.xml of
+    /// the issue itself was never seen: this one is made up.)
     #[test]
     fn an_older_versions_dependency_is_none_on_a_newer_game() {
         let about = "<ModMetaData><packageId>Telefonmast.GraphicsSettings</packageId>\

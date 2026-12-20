@@ -25,7 +25,7 @@ fn path_row(ui: &mut Ui, path: &str, browse: &str) -> bool {
 }
 
 /// A muted hint that wraps in a narrow window.
-fn hint(ui: &mut Ui, text: &str) {
+pub(super) fn hint(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(egui::RichText::new(text).color(THEME.text_muted).size(12.0)).wrap());
 }
 
@@ -236,7 +236,7 @@ fn render_tabs_card(app: &mut App, ui: &mut Ui) {
 }
 
 /// A card that takes the whole content width, so every card on a page has the same edges.
-fn full_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+pub(super) fn full_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
     card_container(ui, |ui| {
         ui.set_width(ui.available_width());
         add_contents(ui)
@@ -290,7 +290,7 @@ fn setting_row(ui: &mut Ui, title: &str, hint_text: Option<&str>, on: &mut bool)
 }
 
 /// A sub-heading inside a section ("Startup", "Paths", ...).
-fn group_title(ui: &mut Ui, text: &str) {
+pub(super) fn group_title(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(THEME.text_primary).size(16.0).strong());
     ui.add_space(4.0);
 }
@@ -307,11 +307,12 @@ enum Section {
     Companion,
     Order,
     Mods,
+    Backups,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 9] = [
+    const ALL: [Section; 10] = [
         Section::Appearance,
         Section::Tabs,
         Section::Paths,
@@ -320,6 +321,7 @@ impl Section {
         Section::Companion,
         Section::Order,
         Section::Mods,
+        Section::Backups,
         Section::About,
     ];
 
@@ -333,6 +335,7 @@ impl Section {
             Section::Companion => crate::i18n::tr!("Мод-компаньон", "Companion mod", "伴侣模组"),
             Section::Order => crate::i18n::tr!("Порядок загрузки", "Load order", "加载顺序"),
             Section::Mods => crate::i18n::tr!("Версии и копии", "Versions and copies", "版本和副本"),
+            Section::Backups => crate::i18n::tr!("Бэкапы", "Backups", "备份"),
             Section::About => crate::i18n::tr!("Программа", "App", "程序"),
         }
     }
@@ -347,6 +350,7 @@ impl Section {
             Section::Companion => ICON_CAT_FRAMEWORK,
             Section::Order => ICON_SORT,
             Section::Mods => ICON_HISTORY,
+            Section::Backups => ICON_SAVE,
             Section::About => ICON_INFO,
         }
     }
@@ -367,7 +371,10 @@ fn groups() -> [(&'static str, &'static [Section]); 4] {
             crate::i18n::tr!("Моды", "Mods", "模组"),
             &[Section::Order, Section::Mods],
         ),
-        (crate::i18n::tr!("Общее", "General", "常规"), &[Section::About]),
+        (
+            crate::i18n::tr!("Общее", "General", "常规"),
+            &[Section::Backups, Section::About],
+        ),
     ]
 }
 
@@ -443,6 +450,16 @@ pub fn search_sections() -> Vec<(usize, &'static str)> {
 /// Opens Settings → Appearance (the tab itself is switched by the caller).
 pub fn open_appearance(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(section_id(), Section::Appearance));
+}
+
+/// Opens Settings → the section with the update check (the tab itself is switched by the caller).
+pub fn open_about(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(section_id(), Section::About));
+}
+
+/// Opens Settings → Backups (the tab itself is switched by the caller).
+pub fn open_backups(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(section_id(), Section::Backups));
 }
 
 /// Opens a section by its index from `search_sections` (the tab itself is switched by the caller).
@@ -537,6 +554,7 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                             ignored_order_card(app, ui);
                         }
                         Section::Mods => mods_section(app, ui),
+                        Section::Backups => super::view_backups::render_backups_section(app, ui),
                         Section::About => about_section(app, ui),
                     }
                     ui.add_space(12.0);
@@ -1047,7 +1065,7 @@ fn mods_section(app: &mut App, ui: &mut Ui) {
     });
 }
 
-/// Update check and all settings in one file.
+/// Update check, all settings in one file, feedback, the game.
 fn about_section(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
     // Update check: a badge next to the version, never an automatic download.
@@ -1067,9 +1085,31 @@ fn about_section(app: &mut App, ui: &mut Ui) {
             if on {
                 app.start_update_check();
             } else {
+                // An answer still on its way would bring the badge back.
+                app.update_rx = None;
                 app.update_available = None;
             }
         }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            let checking = app.update_rx.is_some();
+            let label = if checking {
+                crate::i18n::tr!("Проверяю…", "Checking…", "正在检查…")
+            } else {
+                crate::i18n::tr!("Проверить сейчас", "Check now", "立即检查")
+            };
+            if button_if(ui, !checking, Some(ICON_REFRESH), label, ButtonStyle::Secondary).clicked() {
+                app.check_for_update_now();
+            }
+            if secondary_button(ui, crate::i18n::tr!("Страница на GitHub", "GitHub page", "GitHub 页面"))
+                .on_hover_text(crate::update_check::REPO_PAGE)
+                .clicked()
+            {
+                open_external(crate::update_check::REPO_PAGE);
+            }
+        });
+        update_result_row(app, ui);
     });
 
     // All settings in one file: to keep or to move to another computer.
@@ -1098,6 +1138,36 @@ fn about_section(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+
+    // Where the program keeps its own files.
+    ui.add_space(8.0);
+    let data_dir = crate::game_install::manager_data_dir();
+    let response = full_card(ui, |ui| {
+        group_title(ui, crate::i18n::tr!("Папка программы", "App folder", "程序文件夹"));
+        hint(
+            ui,
+            crate::i18n::tr!(
+                "Здесь лежат настройки, бэкапы порядка модов и кэш. Нажмите, чтобы открыть.",
+                "Settings, load order backups and the cache are kept here. Click to open.",
+                "这里存放设置、加载顺序备份和缓存。点击打开。"
+            ),
+        );
+        ui.add_space(4.0);
+        super::view_backups::folder_line(ui, &data_dir);
+        ui.min_rect()
+    });
+    let card = ui.interact(
+        response.expand(12.0),
+        egui::Id::unique("settings_data_card"),
+        egui::Sense::click(),
+    );
+    if card
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(data_dir.display().to_string())
+        .clicked()
+    {
+        open_external(data_dir);
+    }
 
     // Feedback: a bug or an idea opens the matching form on GitHub, the versions filled in.
     ui.add_space(8.0);
@@ -1156,22 +1226,7 @@ fn about_section(app: &mut App, ui: &mut Ui) {
                             .strong(),
                     );
                 });
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::Image::new(ICON_FOLDER)
-                            .tint(THEME.text_muted)
-                            .fit_to_exact_size(Vec2::splat(14.0)),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(dir.display().to_string())
-                                .color(THEME.text_muted)
-                                .monospace()
-                                .size(12.0),
-                        )
-                        .truncate(),
-                    );
-                });
+                super::view_backups::folder_line(ui, dir);
             }
             None => {
                 ui.label(egui::RichText::new(t.get(TranslationKey::SettingsNotFound)).color(THEME.accent_amber));
@@ -1195,6 +1250,54 @@ fn about_section(app: &mut App, ui: &mut Ui) {
             .clicked()
         {
             open_external(dir);
+        }
+    }
+}
+
+/// How the last update check ended: a newer version, none, or why GitHub didn't answer.
+fn update_result_row(app: &App, ui: &mut Ui) {
+    let Some(result) = &app.update_result else {
+        return;
+    };
+    ui.add_space(6.0);
+    let (text, color, link) = match (result, &app.update_available) {
+        (Ok(_), Some(latest)) => (
+            crate::i18n::tr!("Вышла {}.", "{} is out.", "{} 已发布。", latest.tag),
+            THEME.accent_emerald,
+            Some((
+                crate::i18n::tr!("Открыть страницу версии", "Open its page", "打开版本页面"),
+                latest.url.as_str(),
+            )),
+        ),
+        (Ok(_), None) => (
+            crate::i18n::tr!(
+                "Установлена последняя версия: v{}.",
+                "You have the latest version: v{}.",
+                "已是最新版本：v{}。",
+                crate::update_check::current_version()
+            ),
+            THEME.accent_emerald,
+            None,
+        ),
+        (Err(e), _) => (
+            crate::i18n::tr!(
+                "Не удалось спросить GitHub: {}. Новую версию можно посмотреть в браузере.",
+                "Couldn't ask GitHub: {}. You can look for a new version in the browser.",
+                "无法连接 GitHub：{}。可在浏览器中查看新版本。",
+                e
+            ),
+            THEME.accent_amber,
+            Some((
+                crate::i18n::tr!("Открыть список версий", "Open the releases", "打开版本列表"),
+                crate::update_check::RELEASES_PAGE,
+            )),
+        ),
+    };
+    ui.add(egui::Label::new(egui::RichText::new(text).color(color).size(12.0)).wrap());
+    if let Some((label, url)) = link {
+        ui.add_space(4.0);
+        if small_button_if(ui, true, label, ButtonStyle::Secondary).clicked() {
+            open_external(url);
         }
     }
 }

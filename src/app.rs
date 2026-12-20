@@ -28,6 +28,7 @@ use crate::ui::theme::THEME;
 use crate::workshop_search::{search_steam_workshop, WorkshopItemResult};
 
 mod analyzer_tab;
+pub mod backups_tab;
 mod bisect_tab;
 pub mod content_check;
 mod modpacks_tab;
@@ -651,6 +652,9 @@ pub struct App {
     // Saves (F7): headers of the game's saves, read in the background.
     pub saves: SavesState,
 
+    /// Settings → Backups.
+    pub backups: backups_tab::BackupsState,
+
     // Mod updates (F10): the last Workshop check, and the list filters for it.
     pub mod_updates: Option<crate::mod_updates::UpdateReport>,
     mod_updates_rx: Option<Receiver<Result<crate::mod_updates::UpdateReport, String>>>,
@@ -729,7 +733,9 @@ pub struct App {
 
     /// A newer release than this build: shown as a badge next to the version.
     pub update_available: Option<crate::update_check::LatestRelease>,
-    pub update_rx: Option<Receiver<Option<crate::update_check::LatestRelease>>>,
+    pub update_rx: Option<Receiver<Result<crate::update_check::LatestRelease, String>>>,
+    /// How the last check of this run ended (an error as text), for Settings.
+    pub update_result: Option<Result<crate::update_check::LatestRelease, String>>,
 
     /// Mods found more than once on disk (same packageId in several folders).
     pub duplicate_mods: Vec<crate::scanner::DuplicateModEntry>,
@@ -870,7 +876,7 @@ impl App {
             }
         });
 
-        // RWMM_TAB=settings|optimizer|analyzer|analyzer-companion|analyzer-overrides|translations|
+        // RWMM_TAB=settings|settings-about|settings-backups|optimizer|analyzer|analyzer-companion|analyzer-overrides|translations|
         // history opens that tab (or the History window) first, for screenshots.
         let start_view = std::env::var("RWMM_TAB").unwrap_or_default().to_lowercase();
         let start_tab = match start_view.as_str() {
@@ -881,7 +887,7 @@ impl App {
             "bisect" => AppTab::Analyzer,
             "optimizer" => AppTab::Optimizer,
             "analyzer" | "analyzer-companion" | "analyzer-overrides" => AppTab::Analyzer,
-            "settings" => AppTab::Settings,
+            "settings" | "settings-about" | "settings-backups" => AppTab::Settings,
             _ => AppTab::Mods,
         };
 
@@ -1057,6 +1063,7 @@ impl App {
             warned_no_version: std::collections::HashSet::new(),
             changelog: None,
             changelog_rx: None,
+            backups: Default::default(),
             saves: SavesState {
                 list: Vec::new(),
                 rx: None,
@@ -1140,6 +1147,7 @@ impl App {
             },
             update_available: None,
             update_rx: None,
+            update_result: None,
             duplicate_mods: Vec::new(),
 
             category_overrides: crate::categories::load_overrides(&crate::categories::overrides_path()),
@@ -1169,8 +1177,8 @@ impl App {
         // The tests bring their own mods: reading the ones of this computer would only be slow.
         if cfg!(not(test)) {
             app.rescan_mods();
+            app.start_update_check();
         }
-        app.start_update_check();
         if start_view == "history" {
             app.open_history();
         }
@@ -1183,6 +1191,13 @@ impl App {
         }
         if let Some(ctx) = app.repaint_ctx.as_ref().filter(|_| start_view == "analyzer-overrides") {
             crate::ui::view_analyzer::open_overlaps(ctx);
+        }
+        if let Some(ctx) = app.repaint_ctx.as_ref() {
+            match start_view.as_str() {
+                "settings-about" => crate::ui::view_settings::open_about(ctx),
+                "settings-backups" => crate::ui::view_settings::open_backups(ctx),
+                _ => {}
+            }
         }
         app.translations.batch_search_after_scan = start_view == "translations-batch";
         app.bisect.open_after_scan = start_view == "bisect";
@@ -1228,18 +1243,40 @@ impl App {
         crate::ui::view_settings::open_appearance(ctx);
     }
 
-    /// Shows the last known newer release at once and asks GitHub again if a day has passed.
+    /// Shows the last known newer release at once and asks GitHub again if an hour has passed.
     pub fn start_update_check(&mut self) {
         use crate::update_check::{cache_path, current_version, is_newer, load_cache, needs_check, now_secs};
         if !self.check_updates || self.update_rx.is_some() {
             return;
         }
-        let path = cache_path();
-        let cache = load_cache(&path);
+        let cache = load_cache(&cache_path());
         self.update_available = cache.latest.clone().filter(|r| is_newer(&r.tag, current_version()));
         if needs_check(&cache, now_secs()) {
-            self.update_rx = Some(self.spawn_task(move || crate::update_check::check_now(&path)));
+            self.check_for_update_now();
         }
+    }
+
+    /// Asks GitHub right away, also when the check at the start is turned off.
+    pub fn check_for_update_now(&mut self) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        let path = crate::update_check::cache_path();
+        self.update_result = None;
+        self.update_rx = Some(self.spawn_task(move || crate::update_check::check_now(&path)));
+    }
+
+    /// Takes GitHub's answer. After an error the badge keeps what the cache said.
+    fn poll_update_check(&mut self) {
+        let Some(result) = take_finished(&mut self.update_rx) else {
+            return;
+        };
+        let result = result.unwrap_or_else(|TaskLost| Err(task_lost()));
+        if let Ok(latest) = &result {
+            let newer = crate::update_check::is_newer(&latest.tag, crate::update_check::current_version());
+            self.update_available = newer.then(|| latest.clone());
+        }
+        self.update_result = Some(result);
     }
 
     /// Runs `job` on a background thread; the result arrives on the returned channel
@@ -1452,12 +1489,9 @@ impl App {
         self.poll_last_good_diff();
         self.poll_last_good_save();
         self.poll_save_backup();
+        self.poll_save_restore();
         self.poll_content();
-        // Offline (None): keep what the cache said.
-        if let Some(Ok(Some(latest))) = take_finished(&mut self.update_rx) {
-            let newer = crate::update_check::is_newer(&latest.tag, crate::update_check::current_version());
-            self.update_available = (newer && self.check_updates).then_some(latest);
-        }
+        self.poll_update_check();
     }
 
     fn poll_delete_job(&mut self) {
@@ -4571,7 +4605,7 @@ impl App {
 }
 
 /// "+3 −1 · different order" relative to the current list, or "same as now".
-fn history_diff_label(ui: &mut egui::Ui, diff: crate::mods_config::ListDiff) {
+pub(crate) fn history_diff_label(ui: &mut egui::Ui, diff: crate::mods_config::ListDiff) {
     if diff.is_same() {
         ui.label(
             egui::RichText::new(tr!("как сейчас", "same as now", "与当前相同"))
@@ -4661,6 +4695,40 @@ mod tests {
         assert_eq!(drain(&rx), (vec![1, 2], false));
         drop(tx);
         assert_eq!(drain(&rx), (vec![], true));
+    }
+
+    #[test]
+    fn an_update_check_shows_its_result_and_an_error_keeps_the_badge() {
+        use crate::update_check::{current_version, LatestRelease};
+        let mut app = App::build(None);
+        let release = |tag: &str| LatestRelease {
+            tag: tag.to_string(),
+            url: "https://example.org".to_string(),
+        };
+        let answer = |app: &mut App, result: Result<LatestRelease, String>| {
+            let (tx, rx) = channel();
+            tx.send(result).unwrap();
+            app.update_rx = Some(rx);
+            app.poll_update_check();
+            assert!(app.update_rx.is_none());
+        };
+
+        // The button works with the check at the start turned off too.
+        app.check_updates = false;
+        answer(&mut app, Ok(release("v999.0.0")));
+        assert_eq!(app.update_available, Some(release("v999.0.0")));
+
+        answer(&mut app, Err("no network".to_string()));
+        assert_eq!(app.update_result, Some(Err("no network".to_string())));
+        assert_eq!(app.update_available, Some(release("v999.0.0")), "known from before");
+
+        answer(&mut app, Ok(release(current_version())));
+        assert_eq!(app.update_available, None);
+        assert!(matches!(app.update_result, Some(Ok(_))));
+
+        app.update_rx = lost();
+        app.poll_update_check();
+        assert!(matches!(app.update_result, Some(Err(_))), "a broken check doesn't hang");
     }
 
     #[test]

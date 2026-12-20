@@ -3,6 +3,7 @@ pub mod icons;
 pub mod seasons;
 pub mod theme;
 pub mod view_analyzer;
+pub mod view_backups;
 pub mod view_bisect;
 pub mod view_changelog;
 pub mod view_content;

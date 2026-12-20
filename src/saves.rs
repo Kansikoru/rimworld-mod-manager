@@ -194,16 +194,65 @@ pub fn parse_backup_stem(backup_name: &str) -> Option<&str> {
     }
 }
 
-/// Restores a backup copy into `saves_dir` under its original save name.
-pub fn restore_save_backup(backup_path: &Path, saves_dir: &Path) -> std::io::Result<PathBuf> {
-    let file_name = backup_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| std::io::Error::other("Invalid backup path"))?;
-    let original_stem = parse_backup_stem(file_name).unwrap_or("RestoredSave");
-    let target = saves_dir.join(format!("{original_stem}.rws"));
-    std::fs::copy(backup_path, &target)?;
-    Ok(target)
+/// A copy in `<saves_dir>/Backups`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveBackup {
+    pub path: PathBuf,
+    /// The save it was made of.
+    pub save: String,
+    /// Unix time of the copy (from the file name).
+    pub saved_at: u64,
+    pub size: u64,
+}
+
+/// The copies of all saves, newest first. Files that aren't named like ours are left out.
+pub fn backups_by_time(saves_dir: &Path) -> Vec<SaveBackup> {
+    let mut list: Vec<SaveBackup> = list_save_backups(saves_dir, None)
+        .into_iter()
+        .filter_map(|path| {
+            let name = path.file_name()?.to_str()?;
+            let save = parse_backup_stem(name)?.to_string();
+            let time = name.strip_prefix(&save)?.strip_prefix('.')?;
+            let saved_at = time.split('-').next()?.parse().ok()?;
+            let size = std::fs::metadata(&path).ok()?.len();
+            Some(SaveBackup {
+                path,
+                save,
+                saved_at,
+                size,
+            })
+        })
+        .collect();
+    list.sort_by(|a, b| b.saved_at.cmp(&a.saved_at).then_with(|| b.path.cmp(&a.path)));
+    list
+}
+
+/// Copies a backup into `saves_dir` as the save `name`, or `name 2`... if there is one: no
+/// save is ever overwritten. Returns the name it got.
+pub fn restore_save_backup(backup_path: &Path, saves_dir: &Path, name: &str) -> std::io::Result<String> {
+    let mut from = std::fs::File::open(backup_path)?;
+    let mut n = 1u32;
+    let (name, target, mut file) = loop {
+        let name = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{name} {n}")
+        };
+        let target = saves_dir.join(format!("{name}.rws"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(file) => break (name, target, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let copied = std::io::copy(&mut from, &mut file);
+    drop(file);
+    if let Err(e) = copied {
+        // Half a save must not stay in the game's list.
+        let _ = std::fs::remove_file(&target);
+        return Err(e);
+    }
+    Ok(name)
 }
 
 /// All saves in the folder, newest first (files without a readable header are skipped).
@@ -538,12 +587,24 @@ mod tests {
             "ColonyB.2's backup isn't counted as ColonyB's"
         );
 
-        // Restore ColonyB from backup
-        std::fs::remove_file(&save_b).unwrap();
-        assert!(!save_b.exists());
-        let restored = restore_save_backup(&b3, &dir).unwrap();
-        assert_eq!(restored, save_b);
-        assert_eq!(std::fs::read_to_string(&restored).unwrap(), "data_b2");
+        // All of them by time, whatever the saves are called; other files are left out.
+        std::fs::write(save_backups_dir(&dir).join("mine.rws"), "x").unwrap();
+        let all = backups_by_time(&dir);
+        assert_eq!(all.len(), 4);
+        assert!(all.windows(2).all(|w| w[0].saved_at >= w[1].saved_at));
+        assert!(all.iter().any(|b| b.save == "ColonyB.2" && b.size == 7));
+
+        // A copy comes back next to the save it was made of, and next to itself.
+        std::fs::write(&save_b, "played on").unwrap();
+        for expected in ["ColonyB (backup)", "ColonyB (backup) 2"] {
+            let name = restore_save_backup(&b3, &dir, "ColonyB (backup)").unwrap();
+            assert_eq!(name, expected);
+            let restored = std::fs::read_to_string(dir.join(format!("{name}.rws"))).unwrap();
+            assert_eq!(restored, "data_b2");
+        }
+        assert_eq!(std::fs::read_to_string(&save_b).unwrap(), "played on");
+        assert!(restore_save_backup(&dir.join("gone.rws"), &dir, "Gone").is_err());
+        assert!(!dir.join("Gone.rws").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

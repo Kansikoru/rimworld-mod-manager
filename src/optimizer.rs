@@ -963,7 +963,7 @@ fn copy_whole(source: &mut dyn std::io::Read, modified: Option<SystemTime>, to: 
     })
 }
 
-fn texture_backup_root() -> PathBuf {
+pub fn texture_backup_root() -> PathBuf {
     crate::game_install::manager_data_dir().join("texture_backup")
 }
 

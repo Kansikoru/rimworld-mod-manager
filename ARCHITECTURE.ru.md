@@ -84,6 +84,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [translations_tab.rs](src/app/translations_tab.rs) | Поиск переводов для мода и для всей сборки, галочки, подписка |
 | [optimizer_tab.rs](src/app/optimizer_tab.rs) | Запуск и откат оптимизации текстур, проверка видеопамяти перед игрой |
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Анализ лога, компаньон, последний рабочий порядок |
+| [backups_tab.rs](src/app/backups_tab.rs) | Копии порядка модов, сейвов и настроек: список и восстановление |
 | [content_check.rs](src/app/content_check.rs) | Проверка списка по файлам модов: недостающий чужой код, перекрытия, потери сейва, причины места, замены |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Поиск сломанного мода по шагам |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Установка SteamCMD и загрузки через него |
@@ -198,7 +199,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [ui_prefs.rs](src/ui_prefs.rs) | Внешний вид: тема, шрифт, размер текста, видимые вкладки |
 | [settings_backup.rs](src/settings_backup.rs) | Перенос настроек одним файлом |
 | [fonts.rs](src/fonts.rs) | Загрузка шрифтов |
-| [update_check.rs](src/update_check.rs) | Проверка новой версии на GitHub раз в день. Сама ничего не скачивает |
+| [update_check.rs](src/update_check.rs) | Проверка новой версии на GitHub при запуске (не чаще раза в час) и по кнопке. Сама ничего не скачивает |
 
 ## Экраны
 
@@ -213,6 +214,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [view_translations.rs](src/ui/view_translations.rs) | Переводы |
 | [view_optimizer.rs](src/ui/view_optimizer.rs) | Оптимизация |
 | [view_analyzer.rs](src/ui/view_analyzer.rs) | Анализатор логов и все его разделы |
+| [view_backups.rs](src/ui/view_backups.rs) | Настройки → Бэкапы |
 | [view_settings.rs](src/ui/view_settings.rs) | Настройки |
 | [view_bisect.rs](src/ui/view_bisect.rs) | Окно «Поиск сломанного мода» |
 | [view_name_search.rs](src/ui/view_name_search.rs) | Окно «Найти моды по названию» |
