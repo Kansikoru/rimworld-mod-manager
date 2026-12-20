@@ -11,7 +11,8 @@ use eframe::egui::{self, Color32, FontId, Mesh, Painter, Pos2, Rect, Shape, Stro
 
 use super::noise::{curl2, fbm1, offset_from_segment, rnd, CursorSweep, CursorTracker, Rng, WindSample};
 use super::pawn::{
-    draw_bubble, draw_butterfly, draw_fir_tree, draw_garland, draw_pawn, draw_sleeping_pawn, PawnOutfit,
+    draw_bubble, draw_butterfly, draw_fir_tree, draw_garland, draw_pawn, draw_seasonal_tree, draw_sleeping_pawn,
+    PawnOutfit,
 };
 use super::snow::{fireworks_active_today, FireworkSystem, SnowClod, SnowDrift, TextSnowCaps};
 use super::sprites::{atlas, Sprite, SpriteBatch};
@@ -155,7 +156,11 @@ pub(super) fn paint_empty_scene(ui: &mut Ui, size: Vec2, text: &str, season: Sea
     );
     job.halign = egui::Align::Center;
     let galley = p.layout_job(job);
-    let text_top = inner.top() + inner.height() * 0.65 - galley.size().y * 0.5;
+    // Above the tree: on its crown the words can't be read.
+    let above_tree = tree_top(ctx, inner) - 14.0 - galley.size().y;
+    let text_top = (inner.top() + inner.height() * 0.65 - galley.size().y * 0.5)
+        .min(above_tree)
+        .max(inner.top() + 28.0);
     let text_at = Pos2::new(inner.center().x, text_top);
     let row_rects: Vec<Rect> = galley
         .rows
@@ -220,6 +225,11 @@ pub(super) fn paint_empty_scene(ui: &mut Ui, size: Vec2, text: &str, season: Sea
                     let sweep = st.cursor.take_tick(FIXED_DT);
                     st.autumn.step(inner, t, sweep, FIXED_DT, rng);
                 }
+                paint_scene_tree(&p, inner, &mut back_sprites, t, season);
+                if !back_sprites.is_empty() {
+                    let batch = std::mem::replace(&mut back_sprites, SpriteBatch::new(&tex));
+                    p.add(batch.into_shape());
+                }
                 p.galley(text_at, galley, THEME.text_muted);
                 st.autumn.paint(&p, inner, t, &mut back_sprites, &mut front_sprites);
             }
@@ -231,6 +241,11 @@ pub(super) fn paint_empty_scene(ui: &mut Ui, size: Vec2, text: &str, season: Sea
                     let sweep = st.cursor.take_tick(FIXED_DT);
                     st.spring.step(inner, t, sweep, FIXED_DT, rng);
                 }
+                paint_scene_tree(&p, inner, &mut back_sprites, t, season);
+                if !back_sprites.is_empty() {
+                    let batch = std::mem::replace(&mut back_sprites, SpriteBatch::new(&tex));
+                    p.add(batch.into_shape());
+                }
                 p.galley(text_at, galley, THEME.text_muted);
                 st.spring.paint(&p, inner, t, &mut back_sprites, &mut front_sprites);
             }
@@ -241,8 +256,13 @@ pub(super) fn paint_empty_scene(ui: &mut Ui, size: Vec2, text: &str, season: Sea
                 for _ in 0..steps {
                     st.summer.step(inner, t, pointer, FIXED_DT, rng);
                 }
-                // Subtle warm twilight horizon gradient goes behind the text.
+                // Subtle warm twilight horizon gradient + tall oak tree sit behind the hint text.
                 st.summer.paint_sky(&p, inner);
+                paint_scene_tree(&p, inner, &mut back_sprites, t, season);
+                if !back_sprites.is_empty() {
+                    let batch = std::mem::replace(&mut back_sprites, SpriteBatch::new(&tex));
+                    p.add(batch.into_shape());
+                }
                 p.galley(text_at, galley, THEME.text_muted);
                 st.summer.paint(&p, inner, t, &mut back_sprites, &mut front_sprites);
             }
@@ -258,6 +278,37 @@ pub(super) fn paint_empty_scene(ui: &mut Ui, size: Vec2, text: &str, season: Sea
         p.add(front_sprites.into_shape());
     }
     true
+}
+
+/// How many times the tree's picture is enlarged in a scene of this size.
+fn tree_scale(rect: Rect) -> f32 {
+    if rect.height() >= 460.0 && rect.width() >= 220.0 {
+        3.0
+    } else if rect.height() >= 280.0 {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+/// Where the crown of the scene's tree ends: the tallest of the pictures is 96 pixels.
+fn tree_top(ctx: &egui::Context, rect: Rect) -> f32 {
+    rect.bottom() - 5.0 - 96.0 * tree_scale(rect) * super::pixel_art::pixel_unit(ctx)
+}
+
+/// Shared integer-scaled tree placement helper so Spring, Summer, and Autumn trees match the
+/// tall New Year fir tree's framing behind the Workshop hint text without clipping narrow panes.
+fn paint_scene_tree(p: &Painter, rect: Rect, sprites: &mut SpriteBatch, t: f64, season: Season) {
+    let tree_scale = tree_scale(rect);
+    let margin = if tree_scale >= 3.0 {
+        104.0
+    } else if tree_scale >= 2.0 {
+        70.0
+    } else {
+        38.0
+    };
+    let base = Pos2::new(rect.left() + (rect.width() - margin).max(24.0), rect.bottom() - 5.0);
+    draw_seasonal_tree(p, sprites, base, tree_scale, t, season);
 }
 
 // ========================================================================= WINTER & NEW YEAR
@@ -730,19 +781,36 @@ impl WinterState {
             p.add(batch.into_shape());
         }
 
-        // 2. Hint text + snow pillows perched on the letters!
-        p.galley(text_at, galley, THEME.text_muted);
-
-        // 3. Layered snow-laden fir tree anchored firmly on the ground (never moves up/down
-        //    with the snowdrift!); snow piles up around its lower trunk and gets cleared away.
-        let tree_local_x = (rect.width() - 56.0).max(24.0);
+        // 2. Tall pixel-art fir tree anchored firmly on the ground behind the hint text so the
+        //    crown rises clearly above the text line while keeping the label readable.
+        let tree_scale = tree_scale(rect);
+        let tree_margin = if tree_scale >= 3.0 {
+            92.0
+        } else if tree_scale >= 2.0 {
+            64.0
+        } else {
+            36.0
+        };
+        let tree_local_x = (rect.width() - tree_margin).max(24.0);
         let tree_base = Pos2::new(rect.left() + tree_local_x, rect.bottom() - 5.0);
-        draw_fir_tree(p, front_sprites, tree_base, 1.92, t, wind, self.tree_snow, new_year);
-        // Flush tree snow mantles & ornament glows before painting the foreground drift around its base.
+        draw_fir_tree(
+            p,
+            front_sprites,
+            tree_base,
+            tree_scale,
+            t,
+            wind,
+            self.tree_snow,
+            new_year,
+        );
+        // Flush tree snow mantles & ornament glows before painting the hint text and drift.
         if !front_sprites.is_empty() {
             let batch = std::mem::replace(front_sprites, SpriteBatch::new(&atlas(p.ctx())));
             p.add(batch.into_shape());
         }
+
+        // 3. Hint text rendered in front of the tree so the label stays readable.
+        p.galley(text_at, galley, THEME.text_muted);
 
         // 4. Text snow caps and contact shadow where the rising snowdrift touches the text.
         self.text_caps.paint(p, &self.drift, rect, front_sprites);
@@ -756,7 +824,7 @@ impl WinterState {
             let ground_h = self.drift.height_at(sx).clamp(4.0, 20.0);
             let feet = Pos2::new(px, rect.bottom() - ground_h + 2.0);
             let s = 18.5;
-            let hand = draw_pawn(
+            let _ = draw_pawn(
                 p,
                 front_sprites,
                 feet,
@@ -766,30 +834,6 @@ impl WinterState {
                 PawnOutfit::Winter { new_year },
                 self.shovel_cycle * 0.75,
                 1.0,
-            );
-
-            // Shovel swinging from dig-down to heave-up.
-            let swing = (self.shovel_cycle * TAU).sin();
-            let lift = ((-swing).max(0.0)).powf(1.2);
-            let blade = hand + Vec2::new(20.0 + 4.0 * lift, 8.0 - 11.0 * lift);
-            let handle_col = mix(THEME.accent_amber, THEME.bg_surface, 0.42);
-            p.line_segment([hand + Vec2::new(-5.0, -3.0), blade], Stroke::new(2.6, handle_col));
-            // Angled metallic shovel scoop with highlight rim.
-            let metal = mix(THEME.text_secondary, THEME.accent_info, 0.25);
-            let metal_hi = THEME.text_primary.gamma_multiply(0.8);
-            p.add(Shape::convex_polygon(
-                vec![
-                    blade + Vec2::new(-2.0, -4.5),
-                    blade + Vec2::new(8.5, -3.0 - 2.0 * lift),
-                    blade + Vec2::new(9.5, 4.0 - 2.0 * lift),
-                    blade + Vec2::new(-1.5, 4.5),
-                ],
-                metal,
-                Stroke::NONE,
-            ));
-            p.line_segment(
-                [blade + Vec2::new(-1.5, -4.0), blade + Vec2::new(8.0, -2.6 - 2.0 * lift)],
-                Stroke::new(1.0, metal_hi),
             );
 
             if new_year {
@@ -1264,7 +1308,7 @@ impl AutumnState {
         if let Some(rx) = self.raker_x {
             let feet = Pos2::new(rect.left() + rx, rect.bottom() - 5.0);
             let s = 18.5;
-            let hand = draw_pawn(
+            let _ = draw_pawn(
                 p,
                 front_sprites,
                 feet,
@@ -1275,23 +1319,6 @@ impl AutumnState {
                 self.rake_phase * 0.8,
                 1.0,
             );
-            let sweep = (self.rake_phase * TAU).sin();
-            let head = hand + Vec2::new(22.0 + 5.5 * sweep, 12.0 - 2.0 * sweep.abs());
-            let handle_col = mix(THEME.accent_amber, THEME.bg_surface, 0.45);
-            p.line_segment([hand + Vec2::new(-4.0, -4.0), head], Stroke::new(2.4, handle_col));
-            // Rake crossbar and angled tines.
-            let tine_col = THEME.text_secondary;
-            p.line_segment(
-                [head + Vec2::new(-7.0, -1.0), head + Vec2::new(7.0, 1.0)],
-                Stroke::new(2.2, handle_col),
-            );
-            for k in 0..5 {
-                let ox = -6.0 + k as f32 * 3.0;
-                p.line_segment(
-                    [head + Vec2::new(ox, 0.0), head + Vec2::new(ox - 1.5, 5.5)],
-                    Stroke::new(1.3, tine_col),
-                );
-            }
         }
 
         // Falling foreground leaves.
@@ -1870,7 +1897,7 @@ impl SpringState {
             let walk_prog = (ph - 0.02) / 0.38;
             let feet = Pos2::new(rect.left() - 22.0 + (rect.width() + 44.0) * walk_prog, ground + 1.0);
             let s = 18.5;
-            let hand = draw_pawn(
+            let _ = draw_pawn(
                 p,
                 front_sprites,
                 feet,
@@ -1881,18 +1908,6 @@ impl SpringState {
                 walk_prog * 7.5,
                 1.0,
             );
-            let can = hand + Vec2::new(8.0, 2.0);
-            let can_col = mix(THEME.accent_info, THEME.bg_surface, 0.22);
-            p.rect_filled(
-                Rect::from_center_size(can, Vec2::new(12.0, 9.0)),
-                egui::CornerRadius::same(2),
-                can_col,
-            );
-            p.line_segment(
-                [can + Vec2::new(5.0, 0.0), can + Vec2::new(13.0, -5.0)],
-                Stroke::new(2.0, can_col),
-            );
-            p.circle_filled(can + Vec2::new(13.5, -5.5), 2.2, THEME.text_secondary);
         }
 
         // Watering droplets + fluttering 3D petals.

@@ -1,11 +1,12 @@
-//! Code-drawn RimWorld-inspired colonist figures, layered fir tree, butterflies, and New Year
-//! garland. All colors come strictly from `THEME`.
+//! Pixel-art colonists, trees, butterflies and sweepers (`pixel_art`), and the code-drawn New Year
+//! garland. The pictures keep their own colors; everything drawn by code takes `THEME`'s.
 
 use std::f32::consts::TAU;
 
 use eframe::egui::{Align2, Color32, CornerRadius, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2};
 
 use super::noise::{fbm1, WindSample};
+use super::pixel_art::{self, paint_sprite, paint_sprite_pivoted, pixel_unit, snap_angle_45, snap_pos};
 use super::sprites::{Sprite, SpriteBatch};
 use super::{bulb_color, palette};
 use crate::ui::theme::{hairline, mix, THEME};
@@ -35,244 +36,139 @@ fn draw_ground_shadow(p: &Painter, center: Pos2, rx: f32, ry: f32, alpha: f32) {
     }
 }
 
-/// Draws a larger, shaded RimWorld-inspired colonist standing at `feet` (~42 px tall at `s = 18`).
-/// Returns the approximate hand anchor for attaching tools (shovel, rake, watering can).
+/// Draws an articulated `NEAREST` pixel-art colonist standing at `feet`: upright rigid body,
+/// independently striding left/right boots, and a shoulder-pivoted hand/tool that genuinely
+/// swings to shovel snow, rake leaves, or tilt a watering can (no jelly warping).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_pawn(
     p: &Painter,
     _sprites: &mut SpriteBatch,
     feet: Pos2,
     s: f32,
-    t: f64,
-    wind: WindSample,
+    _t: f64,
+    _wind: WindSample,
     outfit: PawnOutfit,
     walk_phase: f32,
     facing: f32,
 ) -> Pos2 {
-    let bob = (walk_phase * TAU).sin().abs() * s * 0.10;
-    let lean = (walk_phase * TAU).cos() * 0.05 * facing;
-    let anchor = feet + Vec2::new(0.0, -bob);
+    let ctx = p.ctx();
+    let unit = pixel_unit(ctx);
+    let px = pixel_art::sprites(ctx);
+    let flip = facing < 0.0;
 
-    // Soft grounded shadow strictly underneath the colonist's boots.
-    draw_ground_shadow(p, feet + Vec2::new(0.0, 1.5), s * 0.85, s * 0.24, 0.50);
-
-    let coat_base = match outfit {
-        PawnOutfit::Winter { .. } => mix(THEME.accent_cyan, THEME.bg_surface, 0.28),
-        PawnOutfit::Autumn => mix(THEME.accent_amber, THEME.bg_surface, 0.34),
-        PawnOutfit::Spring => mix(THEME.accent_emerald, THEME.bg_surface, 0.32),
+    let (rig, leg_lx, leg_rx, leg_top_y, tool, pivot_local, pivot_uv, swing_amp, swing_base) = match outfit {
+        PawnOutfit::Winter { new_year: true } => (
+            &px.pawn_newyear,
+            13.5_f32,
+            20.5,
+            38.0 - 4.0,
+            &px.tool_shovel,
+            Vec2::new(13.0, 29.0),
+            Vec2::new(3.5 / 28.0, 3.0 / 20.0),
+            0.30,
+            -0.06,
+        ),
+        PawnOutfit::Winter { new_year: false } => (
+            &px.pawn_winter,
+            14.5,
+            20.5,
+            41.0 - 4.0,
+            &px.tool_shovel,
+            Vec2::new(24.0, 34.0),
+            Vec2::new(3.5 / 28.0, 3.0 / 20.0),
+            0.28,
+            -0.14,
+        ),
+        PawnOutfit::Autumn => (
+            &px.pawn_autumn,
+            11.5,
+            19.5,
+            37.0 - 4.0,
+            &px.tool_rake,
+            Vec2::new(12.0, 27.5),
+            Vec2::new(3.5 / 28.0, 3.0 / 20.0),
+            0.34,
+            0.04,
+        ),
+        PawnOutfit::Spring => (
+            &px.pawn_spring,
+            14.5,
+            22.0,
+            40.0 - 4.0,
+            &px.tool_watering_can,
+            Vec2::new(26.5, 30.5),
+            Vec2::new(3.5 / 20.0, 3.0 / 12.0),
+            0.18,
+            0.08,
+        ),
     };
-    let coat_shade = mix(coat_base, THEME.bg_dark, 0.42);
-    let coat_hi = mix(coat_base, THEME.text_primary, 0.22);
-    let skin = palette::skin_color();
-    let skin_shade = mix(skin, THEME.bg_dark, 0.22);
 
-    // Little boots peeking slightly under the tunic hem (alternating step).
-    let step = (walk_phase * TAU).sin() * s * 0.16;
-    let boot_col = mix(THEME.text_muted, THEME.bg_dark, 0.55);
-    for (side, off) in [(-0.26_f32, step), (0.26, -step)] {
-        let foot = Pos2::new(feet.x + side * s + off * 0.5, feet.y - s * 0.08 + off.min(0.0) * 0.25);
-        p.circle_filled(foot, s * 0.15, boot_col);
-    }
+    let body_size = rig.body.size_vec2() * unit;
+    let base_left = feet.x - body_size.x * 0.5;
+    let base_top = feet.y - body_size.y;
 
-    // Rounded parka / tunic torso with subtle RimWorld-style outline and volume shading.
-    let body_h = s * 1.12;
-    let body_w = s * 1.18;
-    let body_rect = Rect::from_min_size(
-        Pos2::new(anchor.x - body_w * 0.5 + lean * s, anchor.y - body_h - s * 0.08),
-        Vec2::new(body_w, body_h),
-    );
-    let outline = THEME.bg_dark.gamma_multiply(0.55);
-    p.rect(
-        body_rect,
-        CornerRadius::same((s * 0.34) as u8),
-        coat_shade,
-        Stroke::new(1.0, outline),
-        egui::StrokeKind::Outside,
-    );
-    // Lit front half of coat.
-    let lit_body = Rect::from_min_size(
-        body_rect.min + Vec2::new(s * 0.05, s * 0.04),
-        Vec2::new(body_w * 0.76, body_h * 0.90),
-    );
-    p.rect_filled(lit_body, CornerRadius::same((s * 0.28) as u8), coat_base);
-    // Soft shoulder highlight.
-    p.circle_filled(
-        Pos2::new(body_rect.left() + body_w * 0.36, body_rect.top() + body_h * 0.22),
-        s * 0.22,
-        coat_hi.gamma_multiply(0.45),
-    );
-    // Trim band / hem on parka.
-    let trim_col = match outfit {
-        PawnOutfit::Winter { .. } => palette::snow_colors().crest_lo.gamma_multiply(0.85),
-        PawnOutfit::Autumn => mix(THEME.accent_rose, THEME.bg_dark, 0.28),
-        PawnOutfit::Spring => mix(THEME.text_primary, THEME.bg_surface, 0.35),
+    // Grounded soft shadow strictly underneath the colonist's boots.
+    draw_ground_shadow(p, feet + Vec2::new(0.0, 1.5), body_size.x * 0.36, 4.0 * unit, 0.48);
+
+    // Crisp walk cycle: legs carry a 4-px hidden hip overlap tucked under the coat hem so even
+    // while the planted boot stays on the ground and the body steps up 1 px, no gap ever appears.
+    let phase = walk_phase * TAU;
+    let stride = phase.sin();
+    let bob_px = (stride.abs() * 1.2).round() * unit;
+    let step_x = (stride * 2.0).round() * unit;
+    let lift_l = (stride.max(0.0) * 1.6).round() * unit;
+    let lift_r = ((-stride).max(0.0) * 1.6).round() * unit;
+
+    let x_for = |lx: f32| {
+        let local = if flip { body_size.x - lx * unit } else { lx * unit };
+        base_left + local
     };
-    let hem = Rect::from_min_max(
-        Pos2::new(body_rect.left() + 1.5, body_rect.bottom() - s * 0.16),
-        Pos2::new(body_rect.right() - 1.5, body_rect.bottom() - 0.5),
+
+    // Back leg first, then front leg (anchored inside the coat hem, no floating gap).
+    let leg_l_sz = rig.leg_l.size_vec2() * unit;
+    let leg_l_center = snap_pos(
+        ctx,
+        Pos2::new(
+            x_for(leg_lx) + step_x * facing,
+            base_top + leg_top_y * unit + leg_l_sz.y * 0.5 - lift_l,
+        ),
     );
-    p.rect_filled(hem, CornerRadius::same(2), trim_col);
+    paint_sprite(p, &rig.leg_l, leg_l_center, leg_l_sz, flip, 0.0, Color32::WHITE);
 
-    // Fluttering scarf in winter and autumn, blown by the shared wind!
-    if matches!(outfit, PawnOutfit::Winter { .. } | PawnOutfit::Autumn) {
-        let scarf_col = match outfit {
-            PawnOutfit::Winter { .. } => THEME.accent_rose,
-            PawnOutfit::Autumn => mix(THEME.accent_rose, THEME.accent_amber, 0.35),
-            PawnOutfit::Spring => THEME.accent_rose,
-        };
-        let neck_y = body_rect.top() + s * 0.06;
-        p.rect_filled(
-            Rect::from_center_size(Pos2::new(anchor.x, neck_y), Vec2::new(body_w * 0.86, s * 0.22)),
-            CornerRadius::same(3),
-            scarf_col,
-        );
-        // Trailing scarf tail streaming backward (opposite facing + wind influence).
-        let tail_dir = -facing;
-        let flutter = fbm1((t.rem_euclid(36_000.0)) as f32 * 3.4 + walk_phase * 2.0, 409) * s * 0.18;
-        let wind_push = (wind.base_x * 0.08).clamp(-s * 0.35, s * 0.35);
-        let p0 = Pos2::new(anchor.x + tail_dir * body_w * 0.34, neck_y);
-        let p1 = Pos2::new(
-            p0.x + tail_dir * s * 0.36 + wind_push * 0.5,
-            neck_y + s * 0.14 + flutter * 0.6,
-        );
-        let p2 = Pos2::new(p0.x + tail_dir * s * 0.68 + wind_push, neck_y + s * 0.26 + flutter);
-        p.add(Shape::line(vec![p0, p1, p2], Stroke::new(s * 0.17, scarf_col)));
-    }
-
-    // Head with soft dark rim, chin shading, blinking eyes, rosy cheeks, and seasonal headwear.
-    let head = Pos2::new(anchor.x + lean * s * 1.3, body_rect.top() - s * 0.44);
-    let head_r = s * 0.50;
-    p.circle_filled(head + Vec2::new(0.0, s * 0.03), head_r + 0.9, outline);
-    p.circle_filled(head + Vec2::new(0.0, s * 0.05), head_r, skin_shade);
-    p.circle_filled(head, head_r * 0.96, skin);
-
-    // Subtle rosy winter cheeks.
-    let cheek = THEME.accent_rose.gamma_multiply(0.32);
-    p.circle_filled(
-        head + Vec2::new(facing * head_r * 0.46, head_r * 0.18),
-        head_r * 0.16,
-        cheek,
+    let leg_r_sz = rig.leg_r.size_vec2() * unit;
+    let leg_r_center = snap_pos(
+        ctx,
+        Pos2::new(
+            x_for(leg_rx) - step_x * facing,
+            base_top + leg_top_y * unit + leg_r_sz.y * 0.5 - lift_r,
+        ),
     );
-    p.circle_filled(
-        head + Vec2::new(facing * head_r * 0.02, head_r * 0.20),
-        head_r * 0.14,
-        cheek,
+    paint_sprite(p, &rig.leg_r, leg_r_center, leg_r_sz, flip, 0.0, Color32::WHITE);
+
+    // Solid upright torso & head (no jelly tilt!).
+    let body_center = snap_pos(ctx, Pos2::new(feet.x, feet.y - body_size.y * 0.5 - bob_px));
+    paint_sprite(p, &rig.body, body_center, body_size, flip, 0.0, Color32::WHITE);
+
+    // Tool locked directly onto the painted hand coordinate (zero floating drift!).
+    let swing = (walk_phase * TAU * 1.25).sin();
+    let tool_angle = (swing_base + swing * swing_amp) * facing;
+    let pivot_world = snap_pos(
+        ctx,
+        Pos2::new(x_for(pivot_local.x), base_top + pivot_local.y * unit - bob_px),
+    );
+    let tool_size = tool.size_vec2() * unit;
+    paint_sprite_pivoted(
+        p,
+        tool,
+        pivot_world,
+        pivot_uv,
+        tool_size,
+        flip,
+        tool_angle,
+        Color32::WHITE,
     );
 
-    // Expressive eyes (periodic blink every ~4.5 s).
-    let blink_cycle = (t.rem_euclid(4.6)) as f32;
-    let eye_col = THEME.bg_dark;
-    let ex1 = head.x + facing * head_r * 0.16;
-    let ex2 = head.x + facing * head_r * 0.52;
-    let ey = head.y - head_r * 0.05;
-    if blink_cycle > 4.46 {
-        p.line_segment(
-            [Pos2::new(ex1 - 1.4, ey), Pos2::new(ex1 + 1.4, ey)],
-            Stroke::new(1.2, eye_col),
-        );
-        p.line_segment(
-            [Pos2::new(ex2 - 1.4, ey), Pos2::new(ex2 + 1.4, ey)],
-            Stroke::new(1.2, eye_col),
-        );
-    } else {
-        p.circle_filled(Pos2::new(ex1, ey), (s * 0.075).max(1.2), eye_col);
-        p.circle_filled(Pos2::new(ex2, ey), (s * 0.075).max(1.2), eye_col);
-    }
-
-    // Seasonal hat or hair tuft.
-    match outfit {
-        PawnOutfit::Winter { new_year: true } => {
-            // Festive Santa/winter cap with fur cuff and bouncing pompom.
-            let pom_sway = (walk_phase * TAU).sin() * s * 0.10 + (wind.base_x * 0.04).clamp(-3.0, 3.0);
-            let tip = head + Vec2::new(-facing * s * 0.72 + pom_sway, -s * 0.74 + bob * 0.4);
-            p.add(Shape::convex_polygon(
-                vec![
-                    head + Vec2::new(-head_r * 1.05, -head_r * 0.30),
-                    head + Vec2::new(head_r * 1.05, -head_r * 0.30),
-                    head + Vec2::new(head_r * 0.22 * -facing, -head_r * 1.35),
-                    tip,
-                ],
-                THEME.accent_rose,
-                Stroke::NONE,
-            ));
-            // Plush white fur brim.
-            let cuff = Rect::from_center_size(
-                head + Vec2::new(0.0, -head_r * 0.34),
-                Vec2::new(head_r * 2.15, head_r * 0.44),
-            );
-            p.rect_filled(
-                cuff,
-                CornerRadius::same((head_r * 0.22) as u8),
-                palette::snow_colors().crest_hi,
-            );
-            p.circle_filled(tip, s * 0.20, palette::snow_colors().crest_hi);
-        }
-        PawnOutfit::Winter { new_year: false } => {
-            // Cozy knitted winter beanie with folded rib cuff and pompom.
-            let hat_col = mix(THEME.accent_info, THEME.bg_surface, 0.18);
-            let dome = Rect::from_min_max(
-                head + Vec2::new(-head_r * 1.02, -head_r * 1.18),
-                head + Vec2::new(head_r * 1.02, -head_r * 0.25),
-            );
-            p.rect_filled(dome, CornerRadius::same((head_r * 0.65) as u8), hat_col);
-            let cuff = Rect::from_center_size(
-                head + Vec2::new(0.0, -head_r * 0.32),
-                Vec2::new(head_r * 2.12, head_r * 0.40),
-            );
-            p.rect_filled(
-                cuff,
-                CornerRadius::same((head_r * 0.20) as u8),
-                mix(hat_col, THEME.text_primary, 0.25),
-            );
-            p.circle_filled(
-                head + Vec2::new(0.0, -head_r * 1.24),
-                s * 0.18,
-                palette::snow_colors().crest_hi,
-            );
-        }
-        PawnOutfit::Autumn => {
-            // Warm rust/amber wool cap.
-            let cap_col = mix(THEME.accent_rose, THEME.accent_amber, 0.55);
-            let dome = Rect::from_min_max(
-                head + Vec2::new(-head_r * 1.0, -head_r * 1.08),
-                head + Vec2::new(head_r * 1.0, -head_r * 0.30),
-            );
-            p.rect_filled(dome, CornerRadius::same((head_r * 0.55) as u8), cap_col);
-            p.line_segment(
-                [
-                    head + Vec2::new(-head_r * 0.95, -head_r * 0.34),
-                    head + Vec2::new(head_r * 1.25 * facing, -head_r * 0.32),
-                ],
-                Stroke::new(2.6, mix(cap_col, THEME.bg_dark, 0.35)),
-            );
-        }
-        PawnOutfit::Spring => {
-            // Light straw gardening hat with ribbon.
-            let straw = mix(THEME.accent_amber, THEME.text_primary, 0.42);
-            let brim = Rect::from_center_size(
-                head + Vec2::new(0.0, -head_r * 0.40),
-                Vec2::new(head_r * 2.75, head_r * 0.32),
-            );
-            p.rect_filled(brim, CornerRadius::same((head_r * 0.16) as u8), straw);
-            let crown = Rect::from_min_max(
-                head + Vec2::new(-head_r * 0.85, -head_r * 1.05),
-                head + Vec2::new(head_r * 0.85, -head_r * 0.40),
-            );
-            p.rect_filled(crown, CornerRadius::same((head_r * 0.35) as u8), straw);
-            p.line_segment(
-                [
-                    head + Vec2::new(-head_r * 0.85, -head_r * 0.48),
-                    head + Vec2::new(head_r * 0.85, -head_r * 0.48),
-                ],
-                Stroke::new(2.2, THEME.accent_emerald),
-            );
-        }
-    }
-
-    // Mitten / hand anchor at the front side of the torso.
-    let hand = Pos2::new(anchor.x + facing * body_w * 0.42, body_rect.center().y + s * 0.04);
-    p.circle_filled(hand, s * 0.16, trim_col);
-    hand
+    Pos2::new(feet.x + facing * (s * 0.50), feet.y - bob_px - body_size.y * 0.42)
 }
 
 /// Draws a cozy speech bubble above `anchor` with smooth opacity `alpha` (0..1).
@@ -298,94 +194,31 @@ pub(super) fn draw_bubble(p: &Painter, anchor: Pos2, text: &str, alpha: f32) {
     p.galley(rect.min + Vec2::new(7.0, 4.0), galley, fg);
 }
 
-/// Draws a detailed napping colonist on a woven summer blanket with pillow, breathing chest,
+/// Draws the embedded `NEAREST` pixel-art sleeping colonist with crisp 1-px discrete breathing
 /// and rising floating `z` letters.
 pub(super) fn draw_sleeping_pawn(p: &Painter, _sprites: &mut SpriteBatch, center_x: f32, ground: f32, t: f64) {
+    let ctx = p.ctx();
+    let unit = pixel_unit(ctx);
+    let tex = pixel_art::sprites(ctx).pawn_sleeping;
+    let size = tex.size_vec2() * unit;
     let tf = (t.rem_euclid(36_000.0)) as f32;
+
     // Soft ambient shadow strictly underneath the mat.
-    draw_ground_shadow(p, Pos2::new(center_x, ground + 1.5), 68.0, 8.5, 0.52);
+    draw_ground_shadow(p, Pos2::new(center_x, ground + 1.5), size.x * 0.56, 5.0 * unit, 0.50);
 
-    // Woven camp blanket with folded stripe trim.
-    let mat = Rect::from_center_size(Pos2::new(center_x, ground - 4.0), Vec2::new(124.0, 10.0));
-    let mat_col = mix(THEME.accent_cyan, THEME.bg_surface, 0.52);
-    let mat_trim = mix(THEME.accent_amber, THEME.bg_surface, 0.38);
-    p.rect_filled(mat, CornerRadius::same(4), mat_col);
-    p.rect_filled(
-        Rect::from_min_size(mat.min + Vec2::new(10.0, 1.5), Vec2::new(8.0, mat.height() - 3.0)),
-        CornerRadius::same(1),
-        mat_trim.gamma_multiply(0.7),
-    );
-    p.rect_filled(
-        Rect::from_min_size(
-            Pos2::new(mat.right() - 18.0, mat.top() + 1.5),
-            Vec2::new(8.0, mat.height() - 3.0),
-        ),
-        CornerRadius::same(1),
-        mat_trim.gamma_multiply(0.7),
-    );
+    // Discrete 1-pixel chest rise (no mushy stretching).
+    let breath_px = if (tf * 1.45).sin() > 0.25 { unit } else { 0.0 };
+    let center = snap_pos(ctx, Pos2::new(center_x, ground - size.y * 0.5 - breath_px));
+    paint_sprite(p, &tex, center, size, false, 0.0, Color32::WHITE);
 
-    // Rolled camp pillow on the left end of the blanket.
-    let pillow = Rect::from_center_size(Pos2::new(mat.left() + 19.0, mat.top() - 2.5), Vec2::new(22.0, 9.0));
-    p.rect_filled(
-        pillow,
-        CornerRadius::same(4),
-        mix(THEME.text_primary, THEME.bg_surface, 0.42),
-    );
-
-    // Gently breathing torso draped in a light evening blanket/shirt.
-    let breath = (tf * 1.45).sin() * 0.5 + 0.5;
-    let body_top = mat.top() - 11.0 - 2.0 * breath;
-    let body = Rect::from_min_max(
-        Pos2::new(mat.left() + 29.0, body_top),
-        Pos2::new(mat.right() - 14.0, mat.top() + 1.5),
-    );
-    let shirt = mix(THEME.accent_cyan, THEME.bg_surface, 0.30);
-    let shirt_shade = mix(shirt, THEME.bg_dark, 0.35);
-    p.rect_filled(body, CornerRadius::same(6), shirt_shade);
-    p.rect_filled(
-        Rect::from_min_max(
-            body.min + Vec2::new(2.0, 0.5),
-            Pos2::new(body.right() - 3.0, body.bottom() - 3.0),
-        ),
-        CornerRadius::same(5),
-        shirt,
-    );
-    // Folded blanket edge across the sleeper's waist.
-    let quilt = Rect::from_min_max(
-        Pos2::new(mat.left() + 56.0, body_top + 1.0),
-        Pos2::new(mat.right() - 11.0, mat.top() + 2.0),
-    );
-    p.rect_filled(
-        quilt,
-        CornerRadius::same(5),
-        mix(THEME.accent_amber, THEME.bg_surface, 0.45),
-    );
-
-    // Head resting peacefully on the pillow.
-    let skin = palette::skin_color();
-    let head = Pos2::new(mat.left() + 20.0, mat.top() - 7.5);
-    p.circle_filled(head + Vec2::new(0.0, 0.8), 8.2, mix(skin, THEME.bg_dark, 0.22));
-    p.circle_filled(head, 7.8, skin);
-    // Soft hair tuft on back/top of head.
-    p.circle_filled(
-        head + Vec2::new(-3.2, -3.5),
-        4.6,
-        mix(THEME.accent_amber, THEME.bg_dark, 0.58),
-    );
-    // Peaceful closed eye arc & faint rosy cheek.
-    p.circle_filled(head + Vec2::new(3.2, 1.4), 1.8, THEME.accent_rose.gamma_multiply(0.32));
-    p.line_segment(
-        [head + Vec2::new(-1.0, -1.0), head + Vec2::new(3.2, -0.4)],
-        Stroke::new(1.3, THEME.bg_dark),
-    );
-
-    // Drifting "z" letters rising gently along a curved breeze path.
+    // Drifting "z" letters rising gently along a curved breeze path above the head.
+    let head = Pos2::new(center_x - size.x * 0.28, ground - size.y * 0.85 - breath_px);
     for k in 0..3u32 {
         let q = ((tf * 0.28 + k as f32 / 3.0).rem_euclid(1.0)).clamp(0.0, 1.0);
         let sway = (q * TAU + k as f32).sin() * 5.0;
         let alpha = (q * 4.0).min(1.0) * (1.0 - q);
         p.text(
-            head + Vec2::new(10.0 + 26.0 * q + sway, -14.0 - 44.0 * q),
+            head + Vec2::new(10.0 + 26.0 * q + sway, -12.0 - 40.0 * q),
             Align2::CENTER_CENTER,
             "z",
             FontId::proportional(10.0 + 8.5 * q),
@@ -394,10 +227,11 @@ pub(super) fn draw_sleeping_pawn(p: &Painter, _sprites: &mut SpriteBatch, center
     }
 }
 
-// ---------------------------------------------------------------- layered fir tree with snow pillows
+// ---------------------------------------------------------------- tall pixel-art fir tree
 
-/// Draws a multi-tiered evergreen fir tree with shaded drooping boughs, snow pillows on each
-/// tier (`snow_amount` 0..1), and optional glowing New Year ornaments and topper star.
+/// Draws the embedded `NEAREST` pixel-art evergreen fir tree standing upright at an integer scale
+/// (`scale.round().clamp(1.0, 3.0) * pixel_unit`) so it towers above the Workshop hint text without
+/// jelly skewing. Keeps twinkling ornament glows and soft snow pillows on its boughs.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_fir_tree(
     p: &Painter,
@@ -405,187 +239,167 @@ pub(super) fn draw_fir_tree(
     base: Pos2,
     scale: f32,
     t: f64,
-    wind: WindSample,
+    _wind: WindSample,
     snow_amount: f32,
     new_year: bool,
 ) {
+    let ctx = p.ctx();
+    let unit = pixel_unit(ctx);
+    let px_sprites = pixel_art::sprites(ctx);
+    let tex = if new_year {
+        &px_sprites.fir_newyear
+    } else {
+        &px_sprites.fir_winter
+    };
+    let int_scale = scale.round().clamp(1.0, 3.0);
+    let tree_unit = unit * int_scale;
+    let size = tex.size_vec2() * tree_unit;
     let tf = (t.rem_euclid(36_000.0)) as f32;
-    let sway = (fbm1(tf * 0.45 + 3.1, 613) * 0.6 + wind.base_x * 0.025).clamp(-4.0, 4.0) * scale;
 
     // Ground shadow strictly beneath the fir trunk.
-    draw_ground_shadow(p, base + Vec2::new(0.0, 1.0), 22.0 * scale, 5.5 * scale, 0.48);
+    draw_ground_shadow(p, base + Vec2::new(0.0, 1.0), size.x * 0.34, 6.0 * unit, 0.48);
 
-    // Textured trunk.
-    let trunk_w = 7.0 * scale;
-    let trunk_h = 14.0 * scale;
-    let trunk_dark = mix(THEME.accent_amber, THEME.bg_dark, 0.72);
-    let trunk_lit = mix(THEME.accent_amber, THEME.bg_dark, 0.54);
-    p.rect_filled(
-        Rect::from_center_size(base + Vec2::new(0.0, -trunk_h * 0.5), Vec2::new(trunk_w, trunk_h)),
-        CornerRadius::same(2),
-        trunk_dark,
-    );
-    p.rect_filled(
-        Rect::from_center_size(
-            base + Vec2::new(-trunk_w * 0.16, -trunk_h * 0.5),
-            Vec2::new(trunk_w * 0.42, trunk_h * 0.9),
-        ),
-        CornerRadius::same(1),
-        trunk_lit,
-    );
+    // Rock-solid upright crisp pixel tree (zero jelly shearing).
+    let center = snap_pos(ctx, Pos2::new(base.x, base.y - size.y * 0.5));
+    paint_sprite(p, tex, center, size, false, 0.0, Color32::WHITE);
 
-    let bough_dark = mix(THEME.accent_emerald, THEME.bg_dark, 0.68);
-    let bough_mid = mix(THEME.accent_emerald, THEME.bg_surface, 0.44);
-    let bough_lit = mix(THEME.accent_emerald, THEME.text_primary, 0.08);
-    let pal = palette::snow_colors();
-
-    // Four overlapping organic pine tiers from bottom to crown, swaying softly toward the top.
-    let tiers: [(f32, f32, f32, f32); 4] = [
-        (50.0, 10.0, 26.0, 0.14),
-        (42.0, 24.0, 24.0, 0.38),
-        (32.0, 38.0, 22.0, 0.68),
-        (21.0, 51.0, 21.0, 1.00),
-    ];
-
-    for (idx, (w, y_off, h, sway_k)) in tiers.into_iter().enumerate() {
-        let w = w * scale;
-        let y_bot = base.y - y_off * scale;
-        let h = h * scale;
-        let sx = sway * sway_k;
-        let apex = Pos2::new(base.x + sx, y_bot - h);
-        let cx = base.x + sx * 0.52;
-        let left_tip = Pos2::new(cx - w * 0.50, y_bot + 2.5 * scale);
-        let right_tip = Pos2::new(cx + w * 0.50, y_bot + 2.5 * scale);
-        let left_inner = Pos2::new(cx - w * 0.22, y_bot + 1.0 * scale);
-        let right_inner = Pos2::new(cx + w * 0.22, y_bot + 1.0 * scale);
-        let center_drop = Pos2::new(cx, y_bot + 3.2 * scale);
-
-        // 1. Deep pine shadow under-boughs (3 scalloped drooping fronds instead of a stiff triangle!).
-        for (l, m, r) in [
-            (left_tip, left_inner + Vec2::new(-w * 0.14, 2.2 * scale), left_inner),
-            (left_inner, center_drop + Vec2::new(0.0, 1.4 * scale), right_inner),
-            (right_inner, right_inner + Vec2::new(w * 0.14, 2.2 * scale), right_tip),
-        ] {
-            p.add(Shape::convex_polygon(vec![l, m, r, apex], bough_dark, Stroke::NONE));
-        }
-
-        // 2. Main lush mid-green foliage boughs slightly above the dark underside shadow.
-        let lift = Vec2::new(0.0, -2.6 * scale);
-        for (l, m, r, col) in [
-            (
-                left_tip + Vec2::new(1.6 * scale, -1.8 * scale),
-                left_inner + Vec2::new(-w * 0.12, 0.2 * scale),
-                left_inner + lift,
-                bough_mid,
-            ),
-            (left_inner + lift, center_drop + lift, right_inner + lift, bough_mid),
-            (
-                right_inner + lift,
-                right_inner + Vec2::new(w * 0.12, 0.2 * scale),
-                right_tip + Vec2::new(-1.6 * scale, -1.8 * scale),
-                mix(bough_mid, bough_dark, 0.25),
-            ),
-        ] {
-            p.add(Shape::convex_polygon(vec![l, m, r, apex], col, Stroke::NONE));
-        }
-
-        // 3. Soft sunlit highlight on the upper-left pine needles.
-        p.add(Shape::convex_polygon(
-            vec![
-                left_tip + Vec2::new(3.5 * scale, -3.5 * scale),
-                Pos2::new(cx - w * 0.06, y_bot - h * 0.16),
-                apex,
-            ],
-            bough_lit.gamma_multiply(0.55),
-            Stroke::NONE,
-        ));
-
-        // 4. Organic scalloped snow eaves draped over the upper tips and shoulder of each bough
-        //    (curved soft snow caps — zero flat geometric trapezoids!).
-        if snow_amount > 0.05 {
-            let cap = (2.6 + 3.4 * snow_amount) * scale;
-            // Delicate continuous scalloped ribbon along both slopes via overlapping feathery snow pads.
-            let n_pads = 7usize;
-            for j in 0..n_pads {
-                let u = j as f32 / (n_pads - 1) as f32;
-                let (pt, rot, lit_k) = if u < 0.5 {
-                    let k = u * 2.0; // 0 = left tip, 1 = apex
-                    let p_slope = left_tip.lerp(apex, 0.10 + 0.86 * k) + Vec2::new(1.5 * scale * (1.0 - k), -scale);
-                    (p_slope, -0.52, 0.85 + 0.15 * k)
-                } else {
-                    let k = (u - 0.5) * 2.0; // 0 = apex, 1 = right tip
-                    let p_slope = apex.lerp(right_tip, 0.04 + 0.86 * k) + Vec2::new(-1.5 * scale * k, -0.7 * scale);
-                    (p_slope, 0.52, 0.65 - 0.15 * k)
-                };
-                let pad_w = (w * 0.20).max(5.5) * (0.78 + 0.28 * snow_amount);
-                let pad_h = cap * (0.95 + 0.35 * (1.0 - (u - 0.5).abs() * 1.4));
-                let top_c = mix(pal.crest_lo, pal.crest_hi, lit_k);
-                let bot_c = pal.body_mid;
+    // Soft snow pillows gently draped across the lower/middle pine boughs.
+    if snow_amount > 0.05 {
+        let pal = palette::snow_colors();
+        let tiers: [(f32, f32); 3] = [(0.24, 0.68), (0.46, 0.48), (0.66, 0.30)];
+        for (y_frac, w_frac) in tiers {
+            let ty = base.y - size.y * (1.0 - y_frac);
+            let tw = size.x * w_frac;
+            for j in [-1.0_f32, 0.0, 1.0] {
+                let pt = Pos2::new(base.x + j * tw * 0.28, ty + j.abs() * 3.0 * tree_unit);
+                let pad_w = tw * 0.34 * (0.7 + 0.3 * snow_amount);
+                let pad_h = (2.8 + 2.8 * snow_amount) * tree_unit;
                 sprites.quad_gradient(
                     pt,
                     pad_w,
                     pad_h,
-                    rot,
+                    j * 0.20,
                     Sprite::SoftDot,
-                    top_c.gamma_multiply(0.95),
-                    bot_c.gamma_multiply(0.82),
-                );
-            }
-        }
-
-        // Glowing New Year baubles tucked onto the boughs.
-        if new_year && idx < 3 {
-            let offsets = [-0.28_f32, 0.04, 0.28];
-            for (j, &ox) in offsets.iter().enumerate() {
-                if idx == 2 && j == 1 {
-                    continue;
-                }
-                let orb = Pos2::new(base.x + sx * 0.5 + ox * w, y_bot - h * (0.24 + 0.08 * (j % 2) as f32));
-                let k = (idx * 3 + j) as u32;
-                let glow = (tf * 1.8 + k as f32 * 1.1).sin() * 0.3 + 0.7;
-                let col = bulb_color(k);
-                sprites.quad(
-                    orb,
-                    14.0 * scale,
-                    14.0 * scale,
-                    0.0,
-                    Sprite::SoftGlow,
-                    col.gamma_multiply(0.36 * glow),
-                );
-                p.circle_filled(orb, 2.5 * scale, col.gamma_multiply(0.75 + 0.25 * glow));
-                p.circle_filled(
-                    orb + Vec2::new(-0.7 * scale, -0.7 * scale),
-                    0.9 * scale,
-                    THEME.text_primary.gamma_multiply(0.85),
+                    pal.crest_hi.gamma_multiply(0.50 * snow_amount),
+                    pal.body_mid.gamma_multiply(0.38 * snow_amount),
                 );
             }
         }
     }
 
-    // Luminous star on top of the New Year fir tree.
+    // Soft twinkling ornament glows + pulsing star topper on the New Year tree.
     if new_year {
-        let star = Pos2::new(base.x + sway, base.y - 72.0 * scale);
+        let star = Pos2::new(base.x, base.y - size.y * 0.92);
         let pulse = 0.85 + 0.15 * (tf * 2.2).sin();
         sprites.quad(
             star,
-            24.0 * scale * pulse,
-            24.0 * scale * pulse,
+            24.0 * tree_unit * pulse,
+            24.0 * tree_unit * pulse,
             0.0,
             Sprite::SoftGlow,
-            THEME.accent_amber.gamma_multiply(0.42 * pulse),
+            THEME.accent_amber.gamma_multiply(0.38 * pulse),
         );
         sprites.quad(
             star,
-            15.0 * scale * pulse,
-            15.0 * scale * pulse,
+            12.0 * tree_unit * pulse,
+            12.0 * tree_unit * pulse,
             0.0,
             Sprite::Sparkle,
-            mix(THEME.accent_amber, THEME.text_primary, 0.40),
+            mix(THEME.accent_amber, THEME.text_primary, 0.40).gamma_multiply(0.84 * pulse),
         );
+        for (k, (ox, oy)) in [
+            (-0.18_f32, 0.26_f32),
+            (0.16, 0.38),
+            (-0.22, 0.56),
+            (0.20, 0.64),
+            (-0.10, 0.74),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let glow = (tf * 1.9 + k as f32 * 1.4).sin() * 0.35 + 0.65;
+            sprites.quad(
+                Pos2::new(base.x + ox * size.x, base.y - oy * size.y),
+                10.0 * tree_unit,
+                10.0 * tree_unit,
+                0.0,
+                Sprite::SoftGlow,
+                bulb_color(k as u32).gamma_multiply(0.26 * glow),
+            );
+        }
     }
 }
 
-// ---------------------------------------------------------------- luminous swaying New Year garland
+/// Draws the embedded `NEAREST` pixel-art seasonal tree for Spring (blossom cherry), Summer
+/// (lush oak), or Autumn (golden maple) standing firmly upright behind the Workshop hint text
+/// at an integer scale (`scale.round().clamp(1.0, 3.0) * pixel_unit`).
+pub(super) fn draw_seasonal_tree(
+    p: &Painter,
+    sprites: &mut SpriteBatch,
+    base: Pos2,
+    scale: f32,
+    t: f64,
+    season: super::Season,
+) {
+    let ctx = p.ctx();
+    let unit = pixel_unit(ctx);
+    let px = pixel_art::sprites(ctx);
+    let tex = match season {
+        super::Season::Spring => &px.tree_spring,
+        super::Season::Summer => &px.tree_summer,
+        super::Season::Autumn => &px.tree_autumn,
+        super::Season::NewYear | super::Season::Winter => return,
+    };
+    let int_scale = scale.round().clamp(1.0, 3.0);
+    let tree_unit = unit * int_scale;
+    let size = tex.size_vec2() * tree_unit;
+    let tf = (t.rem_euclid(36_000.0)) as f32;
+
+    // Ground shadow strictly beneath the trunk base.
+    draw_ground_shadow(p, base + Vec2::new(0.0, 1.0), size.x * 0.34, 6.0 * unit, 0.44);
+
+    // Rock-solid upright crisp pixel tree (no jelly shearing).
+    let center = snap_pos(ctx, Pos2::new(base.x, base.y - size.y * 0.5));
+    paint_sprite(p, tex, center, size, false, 0.0, Color32::WHITE);
+
+    // Subtle seasonal atmosphere glows nestled around the canopy.
+    match season {
+        super::Season::Summer => {
+            let ff_col = palette::firefly_color();
+            for (k, (ox, oy)) in [(-0.24_f32, 0.56_f32), (0.18, 0.68), (0.04, 0.80)]
+                .into_iter()
+                .enumerate()
+            {
+                let blink = ((tf * 1.1 + k as f32 * 2.1).sin() * 0.5 + 0.5).powi(3);
+                if blink > 0.08 {
+                    let pos = Pos2::new(base.x + ox * size.x, base.y - oy * size.y);
+                    sprites.quad(
+                        pos,
+                        10.0 * tree_unit * (0.7 + 0.5 * blink),
+                        10.0 * tree_unit * (0.7 + 0.5 * blink),
+                        0.0,
+                        Sprite::SoftGlow,
+                        ff_col.gamma_multiply(0.30 * blink),
+                    );
+                }
+            }
+        }
+        super::Season::Spring => {
+            for (k, (ox, oy)) in [(-0.20_f32, 0.62_f32), (0.16, 0.72)].into_iter().enumerate() {
+                let glow = (tf * 1.2 + k as f32 * 2.6).sin() * 0.25 + 0.75;
+                sprites.quad(
+                    Pos2::new(base.x + ox * size.x, base.y - oy * size.y),
+                    12.0 * tree_unit,
+                    12.0 * tree_unit,
+                    0.0,
+                    Sprite::SoftGlow,
+                    THEME.accent_rose.gamma_multiply(0.14 * glow),
+                );
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Paints a softly swaying catenary New Year garland with braided wire, sockets, glowing
 /// teardrop bulbs, soft multi-layer bloom, and calm chasing light waves.
@@ -706,8 +520,8 @@ pub(super) fn draw_garland(
 
 // ---------------------------------------------------------------- articulated wing-flap butterfly
 
-/// Draws a graceful butterfly oriented along `heading` with realistic wing-flap foreshortening,
-/// forewing/hindwing layering, vein accents, and soft lift bob.
+/// Draws an embedded `NEAREST` pixel-art butterfly (24×17 px) oriented in crisp 45° steps
+/// with wing-flap foreshortening and soft lift bob.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_butterfly(
     p: &Painter,
@@ -717,18 +531,25 @@ pub(super) fn draw_butterfly(
     heading: f32,
     flap: f32,
     primary: Color32,
-    accent: Color32,
+    _accent: Color32,
     alpha: f32,
 ) {
     if alpha <= 0.02 {
         return;
     }
-    // Flap in 0..1 drives wing foreshortening smoothly (never collapses into an invisible sliver).
-    let span = 0.28 + 0.72 * flap;
-    let lift = (0.5 - flap) * size * 0.22;
-    let c = center + Vec2::new(0.0, lift);
-    let (s, co) = heading.sin_cos();
-    let xform = |lx: f32, ly: f32| Pos2::new(c.x + lx * co - ly * s, c.y + lx * s + ly * co);
+    let ctx = p.ctx();
+    let unit = pixel_unit(ctx);
+    let px_sprites = pixel_art::sprites(ctx);
+    let tex = if primary.r() >= primary.b() {
+        &px_sprites.butterfly_amber
+    } else {
+        &px_sprites.butterfly_info
+    };
+
+    // Crisp 2-step discrete wing flap (open / half-closed) instead of continuous jelly squash.
+    let span = if flap > 0.48 { 1.0 } else { 0.46 };
+    let lift = if flap > 0.48 { -unit } else { unit };
+    let c = snap_pos(ctx, center + Vec2::new(0.0, lift));
 
     // Subtle soft glow beneath the butterfly so it stands out delicately on dark cards.
     sprites.quad(
@@ -740,57 +561,11 @@ pub(super) fn draw_butterfly(
         primary.gamma_multiply(0.14 * alpha),
     );
 
-    let fore_col = primary.gamma_multiply(alpha);
-    let hind_col = mix(primary, accent, 0.38).gamma_multiply(alpha * 0.90);
-    let tip_col = mix(accent, THEME.text_primary, 0.35).gamma_multiply(alpha * 0.85);
-
-    // Local coordinates: +x is flight direction (head), ±y are left/right wings.
-    for side in [-1.0_f32, 1.0] {
-        let wy = side * size * span;
-        // Forewing (swept gracefully forward and rounded).
-        p.add(Shape::convex_polygon(
-            vec![
-                xform(size * 0.15, 0.0),
-                xform(size * 0.85, wy * 0.82),
-                xform(size * 0.45, wy * 1.18),
-                xform(-size * 0.15, wy * 0.92),
-                xform(-size * 0.10, 0.0),
-            ],
-            fore_col,
-            Stroke::NONE,
-        ));
-        // Wingtip highlight mark on forewing.
-        p.circle_filled(xform(size * 0.46, wy * 0.82), size * 0.18 * span.sqrt(), tip_col);
-
-        // Hindwing (rounded scalloped lower wing).
-        p.add(Shape::convex_polygon(
-            vec![
-                xform(-size * 0.05, 0.0),
-                xform(-size * 0.12, wy * 0.82),
-                xform(-size * 0.65, wy * 0.78),
-                xform(-size * 0.82, wy * 0.34),
-                xform(-size * 0.48, 0.0),
-            ],
-            hind_col,
-            Stroke::NONE,
-        ));
-    }
-
-    // Slender thorax + antennae.
-    let body_col = THEME.bg_dark.gamma_multiply(alpha.min(0.9));
-    p.line_segment(
-        [xform(-size * 0.52, 0.0), xform(size * 0.42, 0.0)],
-        Stroke::new((size * 0.18).max(1.2), body_col),
-    );
-    let head = xform(size * 0.42, 0.0);
-    p.line_segment(
-        [head, xform(size * 0.78, size * 0.24)],
-        Stroke::new(0.8, THEME.text_muted.gamma_multiply(alpha * 0.7)),
-    );
-    p.line_segment(
-        [head, xform(size * 0.78, -size * 0.24)],
-        Stroke::new(0.8, THEME.text_muted.gamma_multiply(alpha * 0.7)),
-    );
+    let base_size = tex.size_vec2() * unit;
+    let draw_size = Vec2::new((base_size.x * span).round(), base_size.y);
+    // Sprite faces upward (-Y), heading 0 faces right (+X), quantized to 45° steps.
+    let angle = snap_angle_45(heading + std::f32::consts::FRAC_PI_2);
+    paint_sprite(p, tex, c, draw_size, false, angle, Color32::WHITE.gamma_multiply(alpha));
 }
 
 // ---------------------------------------------------------------- mini bottom-edge sweeper / snowplow
@@ -803,10 +578,9 @@ pub(super) enum SweeperKind {
     PetalSweeper,
 }
 
-/// Draws a refined compact snowplow / street-sweeper rover (`~44×20 px`) driving at `x` along
-/// `ground_y` in direction `facing` (`+1.0` right, `-1.0` left), with sloped cab, feathered
-/// volumetric headlight beam, spinning wheels, front plow or rotary brush, subtle exhaust wisps,
-/// and a pulsing amber roof warning beacon ("сигнал").
+/// Draws the embedded `NEAREST` pixel-art snowplow / street-sweeper truck with a rigid body
+/// and two independently spinning pixel tires rotating with `wheel_angle`, plus volumetric
+/// headlight beam, exhaust wisps, and pulsing amber roof beacon.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_sweeper(
     p: &Painter,
@@ -819,131 +593,134 @@ pub(super) fn draw_sweeper(
     hovered: bool,
     kind: SweeperKind,
 ) {
-    let tf = (t.rem_euclid(36_000.0)) as f32;
-    let bounce = (wheel_angle * 2.0).sin() * 0.6;
-    let base = Pos2::new(x, ground_y - 1.0 + bounce);
-    let fx = |dx: f32, dy: f32| Pos2::new(base.x + dx * facing, base.y + dy);
-
-    // Soft grounded shadow right under the rover.
-    draw_ground_shadow(p, Pos2::new(x, ground_y - 0.5), 22.0, 3.6, 0.50);
-
-    let (body_col, accent_col) = match kind {
+    let ctx = p.ctx();
+    let unit = pixel_unit(ctx);
+    let px = pixel_art::sprites(ctx);
+    let (body_tex, wheel_tex, w_rear_x, w_front_x, w_center_y, beacon_dx, beacon_dy, lamp_dx, lamp_dy) = match kind {
         SweeperKind::Snowplow => (
-            mix(THEME.accent_amber, THEME.bg_surface, 0.18),
-            mix(THEME.accent_rose, THEME.accent_amber, 0.35),
+            &px.sweeper_snowplow_body,
+            &px.wheel_snowplow,
+            10.5_f32,
+            34.5,
+            27.5,
+            0.5,
+            -29.5,
+            12.0,
+            -14.0,
         ),
         SweeperKind::LeafSweeper => (
-            mix(THEME.accent_amber, THEME.accent_rose, 0.30),
-            mix(THEME.accent_emerald, THEME.bg_surface, 0.25),
+            &px.sweeper_leaf_body,
+            &px.wheel_van,
+            10.0,
+            34.0,
+            25.5,
+            4.0,
+            -27.5,
+            16.0,
+            -15.5,
         ),
         SweeperKind::PetalSweeper => (
-            mix(THEME.accent_emerald, THEME.bg_surface, 0.22),
-            mix(THEME.accent_cyan, THEME.text_primary, 0.25),
+            &px.sweeper_petal_body,
+            &px.wheel_van,
+            10.0,
+            34.0,
+            25.5,
+            4.0,
+            -27.5,
+            16.0,
+            -15.5,
         ),
     };
-    let body_shade = mix(body_col, THEME.bg_dark, 0.40);
-    let body_hi = mix(body_col, THEME.text_primary, 0.22);
-    let metal = mix(THEME.text_secondary, THEME.accent_info, 0.22);
-    let glass = mix(THEME.accent_info, THEME.bg_dark, 0.44);
-    let tire_col = mix(THEME.bg_dark, THEME.text_muted, 0.20);
-    let hub_col = THEME.text_secondary.gamma_multiply(0.85);
+    let size = body_tex.size_vec2() * unit;
+    let tf = (t.rem_euclid(36_000.0)) as f32;
+    let flip = facing < 0.0;
+    // Crisp 0/1-px engine bounce (no rubbery pitch rock!).
+    let bounce = if (wheel_angle * 2.0).sin() > 0.35 { -unit } else { 0.0 };
+    let base = Pos2::new(x, ground_y - 1.0 + bounce);
+    let body_left = base.x - size.x * 0.5;
+    let body_top = base.y - size.y;
+    let fx = |dx: f32, dy: f32| Pos2::new(base.x + dx * facing * unit, base.y + dy * unit);
 
-    // Soft feathered volumetric headlight cone (vertex-alpha fades smoothly to 0, zero hard edges!).
-    let lamp = fx(14.0, -8.5);
+    // Soft grounded shadow right under the truck.
+    draw_ground_shadow(p, Pos2::new(x, ground_y - 0.5), size.x * 0.42, 3.6 * unit, 0.50);
+
+    // Soft feathered volumetric headlight cone (vertex-alpha fades smoothly to 0).
+    let lamp = fx(lamp_dx, lamp_dy);
     let beam_col = mix(THEME.accent_amber, THEME.text_primary, 0.42);
     let beam_clear = Color32::from_rgba_unmultiplied(beam_col.r(), beam_col.g(), beam_col.b(), 0);
     let mut cone = Mesh::default();
     cone.colored_vertex(lamp, beam_col.gamma_multiply(0.24));
-    cone.colored_vertex(fx(52.0, -16.0), beam_clear);
-    cone.colored_vertex(fx(56.0, -6.5), beam_clear);
-    cone.colored_vertex(fx(48.0, 0.0), beam_clear);
+    cone.colored_vertex(fx(lamp_dx + 40.0, lamp_dy - 8.5), beam_clear);
+    cone.colored_vertex(fx(lamp_dx + 44.0, lamp_dy + 2.0), beam_clear);
+    cone.colored_vertex(fx(lamp_dx + 36.0, lamp_dy + 10.5), beam_clear);
     cone.add_triangle(0, 1, 2);
     cone.add_triangle(0, 2, 3);
     p.add(Shape::mesh(cone));
-    sprites.quad(lamp, 11.0, 11.0, 0.0, Sprite::SoftGlow, beam_col.gamma_multiply(0.42));
+    sprites.quad(
+        lamp,
+        11.0 * unit,
+        11.0 * unit,
+        0.0,
+        Sprite::SoftGlow,
+        beam_col.gamma_multiply(0.38),
+    );
 
     // Tiny gentle exhaust wisps puffing behind the rear tailpipe.
     for k in 0..2u32 {
         let q = (tf * 1.4 + k as f32 * 0.5).fract();
-        let puff = fx(-17.0 - 11.0 * q, -9.5 - 5.5 * q);
+        let puff = fx(-size.x * 0.48 / unit - 10.0 * q, -8.5 - 6.0 * q);
         sprites.quad(
             puff,
-            4.5 + 5.5 * q,
-            4.5 + 5.5 * q,
+            (4.5 + 5.5 * q) * unit,
+            (4.5 + 5.5 * q) * unit,
             q * 2.0,
             Sprite::SmokePuff,
             THEME.text_secondary.gamma_multiply((1.0 - q) * 0.20),
         );
     }
 
-    // Lower chassis skirt + dark wheel wells.
-    p.rect_filled(
-        Rect::from_two_pos(fx(-15.5, -8.5), fx(14.5, -4.0)),
-        CornerRadius::same(2),
-        body_shade,
-    );
+    // Two real independently spinning pixel tires mounted inside the clean wheel wells.
+    let wheel_size = wheel_tex.size_vec2() * unit;
+    let wheel_rot = wheel_angle * facing;
+    for wx in [w_rear_x, w_front_x] {
+        let local_x = if flip { size.x - wx * unit } else { wx * unit };
+        let wc = snap_pos(
+            ctx,
+            Pos2::new(
+                body_left + local_x,
+                ground_y - 1.0 - (body_tex.size()[1] as f32 - w_center_y) * unit,
+            ),
+        );
+        paint_sprite(p, wheel_tex, wc, wheel_size, false, wheel_rot, Color32::WHITE);
+    }
 
-    // Rear utility hopper with sloped back edge & stripe accent.
-    p.add(Shape::convex_polygon(
-        vec![fx(-15.5, -8.0), fx(-14.5, -14.2), fx(-2.0, -14.2), fx(-2.0, -8.0)],
-        body_col,
-        Stroke::NONE,
-    ));
-    p.rect_filled(
-        Rect::from_two_pos(fx(-14.0, -11.5), fx(-3.2, -9.8)),
-        CornerRadius::same(1),
-        accent_col.gamma_multiply(0.82),
-    );
+    // Rigid nearest-neighbor chassis/cab/blade drawn cleanly over the top wheel arches.
+    let center = snap_pos(ctx, Pos2::new(base.x, body_top + size.y * 0.5));
+    paint_sprite(p, body_tex, center, size, flip, 0.0, Color32::WHITE);
 
-    // Aerodynamic sloped cab + rounded nose hood (no stacked boxy rectangles!).
-    p.add(Shape::convex_polygon(
-        vec![
-            fx(-2.5, -8.0),
-            fx(-2.5, -18.0),
-            fx(6.5, -18.0),
-            fx(10.8, -12.0),
-            fx(14.8, -11.2),
-            fx(14.8, -7.8),
-        ],
-        body_col,
-        Stroke::NONE,
-    ));
-    // Subtle roof highlight edge.
-    p.line_segment(
-        [fx(-2.0, -17.6), fx(6.2, -17.6)],
-        Stroke::new(1.1, body_hi.gamma_multiply(0.7)),
-    );
-    // Sloped tinted windshield + crisp sky reflection.
-    p.add(Shape::convex_polygon(
-        vec![fx(2.2, -16.8), fx(6.0, -16.8), fx(9.6, -11.8), fx(2.2, -11.8)],
-        glass,
-        Stroke::NONE,
-    ));
-    p.line_segment(
-        [fx(3.8, -16.0), fx(5.8, -12.4)],
-        Stroke::new(1.1, THEME.text_primary.gamma_multiply(0.45)),
-    );
-    // Warm headlight dot & red rear taillight.
-    p.circle_filled(lamp, 1.6, THEME.text_primary);
-    p.circle_filled(fx(-15.2, -9.5), 1.3, THEME.accent_rose.gamma_multiply(0.9));
+    // Animated bristle shimmer on leaf/petal sweeper front rotary brush.
+    if matches!(kind, SweeperKind::LeafSweeper | SweeperKind::PetalSweeper) {
+        let brush_x = fx(21.5, -2.5);
+        let wobble = (wheel_angle * 4.0).sin() * 1.5 * unit;
+        p.line_segment(
+            [
+                brush_x + Vec2::new(-3.0 * unit, wobble),
+                brush_x + Vec2::new(3.0 * unit, -wobble),
+            ],
+            Stroke::new(1.5 * unit, THEME.text_muted.gamma_multiply(0.55)),
+        );
+    }
 
-    // Pulsing amber roof signal beacon ("сигнал"!) — friendly double-blink when hovered!
-    let beacon = fx(2.2, -19.6);
+    // Pulsing amber roof signal beacon ("сигнал") — double-blink when hovered.
+    let beacon = fx(beacon_dx, beacon_dy);
     let freq = if hovered { 10.5 } else { 4.8 };
     let pulse = ((tf * freq).sin() * 0.5 + 0.5).powf(1.6);
     let beacon_col = THEME.accent_amber;
     let beacon_core = mix(beacon_col, THEME.text_primary, 0.58);
-    p.rect_filled(
-        Rect::from_center_size(fx(2.2, -18.3), Vec2::new(3.8, 1.5)),
-        CornerRadius::same(1),
-        tire_col,
-    );
-    p.circle_filled(beacon, 2.0, beacon_col.gamma_multiply(0.55 + 0.45 * pulse));
-    p.circle_filled(beacon, 1.0, beacon_core.gamma_multiply(0.7 + 0.3 * pulse));
     sprites.quad(
         beacon,
-        16.0 + 9.0 * pulse,
-        16.0 + 9.0 * pulse,
+        (16.0 + 9.0 * pulse) * unit,
+        (16.0 + 9.0 * pulse) * unit,
         0.0,
         Sprite::SoftGlow,
         beacon_col.gamma_multiply(0.16 + 0.34 * pulse),
@@ -951,56 +728,11 @@ pub(super) fn draw_sweeper(
     if pulse > 0.48 {
         sprites.quad(
             beacon,
-            10.0 * pulse,
-            10.0 * pulse,
+            10.0 * pulse * unit,
+            10.0 * pulse * unit,
             0.0,
             Sprite::Sparkle,
             beacon_core.gamma_multiply(0.62 * pulse),
         );
-    }
-
-    // Front clearing attachment: curved snowplow blade OR spinning rotary brush.
-    match kind {
-        SweeperKind::Snowplow => {
-            p.line_segment([fx(13.0, -6.0), fx(19.5, -5.0)], Stroke::new(2.0, metal));
-            p.add(Shape::convex_polygon(
-                vec![
-                    fx(17.8, -12.2),
-                    fx(22.8, -11.0),
-                    fx(24.2, -2.2),
-                    fx(19.5, -1.4),
-                    fx(17.4, -6.8),
-                ],
-                metal,
-                Stroke::NONE,
-            ));
-            p.line_segment(
-                [fx(18.2, -11.8), fx(22.5, -10.5)],
-                Stroke::new(1.2, THEME.text_primary.gamma_multiply(0.75)),
-            );
-            p.line_segment([fx(19.5, -1.4), fx(24.4, -2.0)], Stroke::new(1.6, accent_col));
-        }
-        SweeperKind::LeafSweeper | SweeperKind::PetalSweeper => {
-            let brush_c = fx(19.8, -4.8);
-            p.line_segment([fx(13.0, -6.8), brush_c], Stroke::new(1.8, metal));
-            p.circle_filled(brush_c, 4.8, accent_col.gamma_multiply(0.42));
-            let bristle_col = mix(accent_col, THEME.text_primary, 0.32);
-            for k in 0..6u32 {
-                let a = wheel_angle * 2.2 * facing + k as f32 / 6.0 * TAU;
-                let dir = Vec2::angled(a) * 5.2;
-                p.line_segment([brush_c - dir, brush_c + dir], Stroke::new(1.2, bristle_col));
-            }
-            p.circle_filled(brush_c, 1.8, metal);
-        }
-    }
-
-    // Two rugged spinning tires with wheel arches & hubcaps.
-    for wx in [-9.5_f32, 8.5] {
-        let wc = Pos2::new(base.x + wx * facing, ground_y - 4.4);
-        p.circle_filled(wc, 5.2, THEME.bg_dark.gamma_multiply(0.65));
-        p.circle_filled(wc, 4.4, tire_col);
-        p.circle_filled(wc, 2.2, hub_col);
-        let spoke = Vec2::angled(wheel_angle * facing) * 2.0;
-        p.line_segment([wc - spoke, wc + spoke], Stroke::new(1.0, tire_col));
     }
 }

@@ -11,6 +11,7 @@
 mod backdrop;
 mod noise;
 mod pawn;
+mod pixel_art;
 mod scenes;
 mod snow;
 mod sprites;
@@ -263,11 +264,6 @@ mod palette {
             body_mid,
             base_shadow,
         }
-    }
-
-    /// Warm colonist skin tone derived strictly from the active theme's text and amber.
-    pub(super) fn skin_color() -> Color32 {
-        mix(THEME.text_primary, THEME.accent_amber, 0.36)
     }
 
     /// Two-tone `(upper_side, underside)` color pair for autumn leaves.

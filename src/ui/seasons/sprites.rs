@@ -5,8 +5,13 @@
 //! `THEME` tint it live without rebuilding textures when the user switches themes.
 
 use std::f32::consts::{PI, TAU};
+use std::sync::{Mutex, OnceLock};
 
-use eframe::egui::{self, Color32, ColorImage, Mesh, Pos2, Rect, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, Mesh, Pos2, Rect, Shape, TextureHandle, TextureId, TextureOptions, Vec2,
+};
+
+use super::pixel_art::{self, snap_angle_45};
 
 const ATLAS_SIZE: usize = 256;
 const TILE_SIZE: usize = 64;
@@ -50,31 +55,107 @@ impl Sprite {
 }
 
 /// Returns the cached seasonal sprite atlas texture for `ctx`, generating it on first use.
+/// Also caches a companion `TextureOptions::NEAREST` pixel-art leaf atlas mapped by `tex.id()`
+/// so leaves always sample with crisp nearest-neighbor filtering without altering call sites.
 pub(super) fn atlas(ctx: &egui::Context) -> TextureHandle {
-    let key = egui::Id::unique("seasons_sprite_atlas_v1");
+    let key = egui::Id::unique("seasons_sprite_atlas_v2");
     if let Some(handle) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
         return handle;
     }
     let image = build_atlas_image();
     let handle = ctx.load_texture("seasons_sprite_atlas", image, TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp(key, handle.clone()));
+    let leaf_handle = ctx.load_texture(
+        "seasons_leaf_pixel_atlas",
+        build_leaf_atlas_image(),
+        TextureOptions::NEAREST,
+    );
+    register_leaf_atlas(handle.id(), leaf_handle.id());
+    // Keep the texture handle alive for the lifetime of this egui::Context.
+    ctx.data_mut(|d| {
+        d.insert_temp(key, handle.clone());
+        d.insert_temp(egui::Id::unique("seasons_leaf_pixel_atlas_v1"), leaf_handle);
+    });
     handle
 }
 
-/// Batches many textured quads from the shared atlas into a single `egui::Mesh`.
+fn leaf_atlas_map() -> &'static Mutex<Vec<(TextureId, TextureId)>> {
+    static MAP: OnceLock<Mutex<Vec<(TextureId, TextureId)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn register_leaf_atlas(main_id: TextureId, leaf_id: TextureId) {
+    if let Ok(mut map) = leaf_atlas_map().lock() {
+        if let Some(entry) = map.iter_mut().find(|(k, _)| *k == main_id) {
+            entry.1 = leaf_id;
+        } else {
+            map.push((main_id, leaf_id));
+        }
+    }
+}
+
+fn leaf_atlas_id(main_id: TextureId) -> Option<TextureId> {
+    leaf_atlas_map()
+        .lock()
+        .ok()
+        .and_then(|map| map.iter().find(|(k, _)| *k == main_id).map(|(_, v)| *v))
+}
+
+fn leaf_uv(sprite: Sprite) -> Option<Rect> {
+    let col = match sprite {
+        Sprite::LeafMaple => 0,
+        Sprite::LeafBirch => 1,
+        Sprite::LeafOak => 2,
+        _ => return None,
+    };
+    let atlas_w = 96.0_f32;
+    let atlas_h = 32.0_f32;
+    let u0 = (col as f32 * 32.0) / atlas_w;
+    let u1 = ((col + 1) as f32 * 32.0) / atlas_w;
+    Some(Rect::from_min_max(Pos2::new(u0, 0.0), Pos2::new(u1, 32.0 / atlas_h)))
+}
+
+fn build_leaf_atlas_image() -> ColorImage {
+    let w = 96usize;
+    let h = 32usize;
+    let mut pixels = vec![Color32::TRANSPARENT; w * h];
+    let masks = pixel_art::leaf_masks();
+    for (col, img) in [&masks.maple, &masks.birch, &masks.oak].into_iter().enumerate() {
+        let [sw, sh] = img.size;
+        let ox = col * 32 + (32usize.saturating_sub(sw)) / 2;
+        let oy = (32usize.saturating_sub(sh)) / 2;
+        for sy in 0..sh.min(30) {
+            for sx in 0..sw.min(30) {
+                let c = img.pixels[sy * sw + sx];
+                if c.a() >= 128 {
+                    let dx = ox + sx;
+                    let dy = oy + sy;
+                    if dx < w && dy < h {
+                        pixels[dy * w + dx] = Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 255);
+                    }
+                }
+            }
+        }
+    }
+    ColorImage::new([w, h], pixels)
+}
+
+/// Batches many textured quads from the shared atlas into a single `egui::Mesh`, routing
+/// pixel-art autumn leaves to the companion `TextureOptions::NEAREST` leaf atlas.
 pub(super) struct SpriteBatch {
     mesh: Mesh,
+    leaf_mesh: Option<Mesh>,
 }
 
 impl SpriteBatch {
     pub(super) fn new(tex: &TextureHandle) -> Self {
         Self {
             mesh: Mesh::with_texture(tex.id()),
+            leaf_mesh: leaf_atlas_id(tex.id()).map(Mesh::with_texture),
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.mesh.indices.is_empty()
+        self.mesh.indices.is_empty() && self.leaf_mesh.as_ref().is_none_or(|m| m.indices.is_empty())
     }
 
     /// Adds a rotated quad centered at `center` with full width `w` and height `h`.
@@ -98,35 +179,46 @@ impl SpriteBatch {
         if w <= 0.1 || h <= 0.1 || (top_color.a() == 0 && bottom_color.a() == 0) {
             return;
         }
-        let uv = sprite.uv();
+        // Leaves and petals rotate in crisp 45° steps.
+        let is_leaf = matches!(sprite, Sprite::LeafMaple | Sprite::LeafBirch | Sprite::LeafOak);
+        let eff_angle = if is_leaf || sprite == Sprite::Petal {
+            snap_angle_45(angle)
+        } else {
+            angle
+        };
+        let (target_mesh, uv) = if let (Some(l_uv), Some(l_mesh)) = (leaf_uv(sprite), self.leaf_mesh.as_mut()) {
+            (l_mesh, l_uv)
+        } else {
+            (&mut self.mesh, sprite.uv())
+        };
         let hw = w * 0.5;
         let hh = h * 0.5;
-        let (s, c) = angle.sin_cos();
+        let (s, c) = eff_angle.sin_cos();
         let rot = |dx: f32, dy: f32| Pos2::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c);
 
-        let base = self.mesh.vertices.len() as u32;
-        self.mesh.vertices.push(egui::epaint::Vertex {
+        let base = target_mesh.vertices.len() as u32;
+        target_mesh.vertices.push(egui::epaint::Vertex {
             pos: rot(-hw, -hh),
             uv: uv.left_top(),
             color: top_color,
         });
-        self.mesh.vertices.push(egui::epaint::Vertex {
+        target_mesh.vertices.push(egui::epaint::Vertex {
             pos: rot(hw, -hh),
             uv: uv.right_top(),
             color: top_color,
         });
-        self.mesh.vertices.push(egui::epaint::Vertex {
+        target_mesh.vertices.push(egui::epaint::Vertex {
             pos: rot(hw, hh),
             uv: uv.right_bottom(),
             color: bottom_color,
         });
-        self.mesh.vertices.push(egui::epaint::Vertex {
+        target_mesh.vertices.push(egui::epaint::Vertex {
             pos: rot(-hw, hh),
             uv: uv.left_bottom(),
             color: bottom_color,
         });
-        self.mesh.add_triangle(base, base + 1, base + 2);
-        self.mesh.add_triangle(base, base + 2, base + 3);
+        target_mesh.add_triangle(base, base + 1, base + 2);
+        target_mesh.add_triangle(base, base + 2, base + 3);
     }
 
     /// Adds an oriented trail quad from `tail` to `head` with perpendicular width `width`.
@@ -173,7 +265,14 @@ impl SpriteBatch {
     }
 
     pub(super) fn into_shape(self) -> egui::Shape {
-        egui::Shape::mesh(self.mesh)
+        let has_main = !self.mesh.indices.is_empty();
+        match self.leaf_mesh {
+            Some(leaves) if !leaves.indices.is_empty() && has_main => {
+                Shape::Vec(vec![Shape::mesh(self.mesh), Shape::mesh(leaves)])
+            }
+            Some(leaves) if !leaves.indices.is_empty() => Shape::mesh(leaves),
+            _ => Shape::mesh(self.mesh),
+        }
     }
 }
 
@@ -356,70 +455,37 @@ fn sample_tile(idx: usize, x: f32, y: f32) -> (f32, f32) {
     }
 }
 
-/// 5-lobed autumn maple leaf oriented with tip at +x, stem at -x.
+/// Samples a nearest-neighbor pixel from an embedded grayscale leaf mask into normalized [-1, 1] space.
+fn sample_leaf_mask(img: &ColorImage, x: f32, y: f32) -> (f32, f32) {
+    let [w, h] = img.size;
+    let max_dim = w.max(h) as f32;
+    let u = (x * 0.5 + 0.5) * max_dim - (max_dim - w as f32) * 0.5;
+    let v = (y * 0.5 + 0.5) * max_dim - (max_dim - h as f32) * 0.5;
+    let ix = u.floor() as isize;
+    let iy = v.floor() as isize;
+    if ix < 0 || iy < 0 || ix >= w as isize || iy >= h as isize {
+        return (0.0, 0.0);
+    }
+    let c = img.pixels[iy as usize * w + ix as usize];
+    if c.a() < 128 {
+        return (0.0, 0.0);
+    }
+    (c.r() as f32 / 255.0, 1.0)
+}
+
+/// 5-lobed autumn maple leaf from the embedded pixel-art PNG mask.
 fn sample_leaf_maple(x: f32, y: f32) -> (f32, f32) {
-    let sx = x - 0.05;
-    let r = (sx * sx + y * y).sqrt();
-    let theta = y.atan2(sx);
-    // Pointed lobes along front (+x) and sides, tucked base near stem (-x).
-    let front_lobe = (-((theta) / 0.42).powi(2)).exp() * 0.88;
-    let side_lobes = (-((theta.abs() - 0.92) / 0.40).powi(2)).exp() * 0.76;
-    let back_lobes = (-((theta.abs() - 1.85) / 0.38).powi(2)).exp() * 0.44;
-    let radius = (0.34 + front_lobe.max(side_lobes).max(back_lobes)) * (0.94 + 0.06 * (theta * 15.0).cos());
-    let body = 1.0 - smoothstep(radius - 0.06, radius + 0.04, r);
-    let stem = 1.0 - smoothstep(0.028, 0.062, seg_dist(x, y, -0.92, 0.0, -0.25, 0.0));
-    let alpha = body.max(stem * 0.9);
-    // Midrib and 3 main veins slightly darker/brighter for crisp botanical detail.
-    let v0 = 1.0 - smoothstep(0.015, 0.05, seg_dist(x, y, -0.35, 0.0, 0.78, 0.0));
-    let v1 = 1.0 - smoothstep(0.012, 0.045, seg_dist(x, y.abs(), -0.15, 0.0, 0.42, 0.56));
-    let v2 = 1.0 - smoothstep(0.012, 0.045, seg_dist(x, y.abs(), -0.25, 0.0, -0.18, 0.42));
-    let vein = v0.max(v1).max(v2) * body;
-    // Slight crease shading across the midrib (one half lit, one half slightly shaded).
-    let half_shade = if y < 0.0 { 0.97 } else { 0.84 };
-    let lum = (half_shade + 0.08 * sx - 0.16 * vein).clamp(0.55, 1.0);
-    (lum, alpha)
+    sample_leaf_mask(&pixel_art::leaf_masks().maple, x, y)
 }
 
-/// Teardrop serrated birch/elm leaf oriented along x (-x stem, +x tip).
+/// Teardrop serrated birch leaf from the embedded pixel-art PNG mask.
 fn sample_leaf_birch(x: f32, y: f32) -> (f32, f32) {
-    // Tapered oval profile along x in [-0.75, 0.90].
-    let t = ((x + 0.75) / 1.65).clamp(0.0, 1.0);
-    let serration = 0.035 * (t * 26.0).sin().abs();
-    let half_w = (t * PI).sin().powf(0.85) * (1.0 - 0.35 * t) * 0.62 + serration * (t * (1.0 - t) * 4.0);
-    let inside = if (-0.78..=0.92).contains(&x) {
-        1.0 - smoothstep(half_w - 0.055, half_w + 0.035, y.abs())
-    } else {
-        0.0
-    };
-    let stem = 1.0 - smoothstep(0.025, 0.055, seg_dist(x, y, -0.95, 0.02, -0.68, 0.0));
-    let alpha = inside.max(stem * 0.9);
-    // Midrib and angled lateral veins.
-    let mid = 1.0 - smoothstep(0.014, 0.045, seg_dist(x, y, -0.70, 0.0, 0.76, 0.0));
-    let lateral_phase = ((x - y.abs() * 0.85) * 10.5).sin().abs();
-    let lateral = (1.0 - smoothstep(0.0, 0.22, lateral_phase)) * 0.45 * inside;
-    let vein = mid.max(lateral);
-    let half_shade = if y < 0.0 { 0.98 } else { 0.83 };
-    let lum = (half_shade + 0.07 * t - 0.17 * vein).clamp(0.55, 1.0);
-    (lum, alpha)
+    sample_leaf_mask(&pixel_art::leaf_masks().birch, x, y)
 }
 
-/// Scalloped oak leaf oriented along x (-x stem, +x tip).
+/// Scalloped oak leaf from the embedded pixel-art PNG mask.
 fn sample_leaf_oak(x: f32, y: f32) -> (f32, f32) {
-    let t = ((x + 0.80) / 1.70).clamp(0.0, 1.0);
-    let base_w = (t * PI).sin().powf(0.75) * 0.56;
-    let scallops = 0.14 * (0.5 + 0.5 * (t * PI * 6.0 - 0.8).sin()) * (t * (1.0 - t) * 4.0).sqrt();
-    let half_w = base_w + scallops;
-    let inside = if (-0.82..=0.92).contains(&x) {
-        1.0 - smoothstep(half_w - 0.055, half_w + 0.035, y.abs())
-    } else {
-        0.0
-    };
-    let stem = 1.0 - smoothstep(0.026, 0.055, seg_dist(x, y, -0.96, 0.0, -0.72, 0.0));
-    let alpha = inside.max(stem * 0.9);
-    let mid = 1.0 - smoothstep(0.016, 0.048, seg_dist(x, y, -0.74, 0.0, 0.80, 0.0));
-    let half_shade = if y < 0.0 { 0.96 } else { 0.82 };
-    let lum = (half_shade + 0.06 * x - 0.18 * mid * inside).clamp(0.55, 1.0);
-    (lum, alpha)
+    sample_leaf_mask(&pixel_art::leaf_masks().oak, x, y)
 }
 
 /// Delicate notched cherry/apple blossom petal oriented along x (-x base, +x notched tip).
