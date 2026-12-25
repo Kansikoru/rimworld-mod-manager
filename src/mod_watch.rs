@@ -7,6 +7,7 @@
 //! themselves are read again only now and then (`rescan_due`).
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -20,8 +21,12 @@ const FLOW_EVERY: Duration = Duration::from_secs(10);
 /// ...and never more than a tenth of the time is spent on it.
 const SCAN_SHARE: u32 = 10;
 
-/// The mods on disk: folder -> size and date of its About.xml.
-pub type Snapshot = HashMap<PathBuf, (u64, Option<SystemTime>)>;
+/// The size and the date of a file.
+type Stamp = (u64, Option<SystemTime>);
+
+/// The mods on disk: folder -> size and date of its About.xml. An update may leave that file
+/// alone, so Steam's record of the installed versions is here too, with a number for them all.
+pub type Snapshot = HashMap<PathBuf, Stamp>;
 
 /// The mod folders in `dirs`. One without About.xml is not a mod (Steam leaves empty ones).
 pub fn look(dirs: &[PathBuf]) -> Snapshot {
@@ -39,6 +44,29 @@ pub fn look(dirs: &[PathBuf]) -> Snapshot {
         .collect()
 }
 
+/// The number for the versions in Steam's record. The file is read only when it is another one
+/// than before: Steam writes other things into it as well, such as each start of the game.
+fn versions(record: &Path, known: &mut HashMap<PathBuf, (Stamp, u64)>) -> u64 {
+    let stamp = std::fs::metadata(record).map(|m| (m.len(), m.modified().ok())).ok();
+    let before = known.get(record).copied();
+    if let Some((_, number)) = before.filter(|(old, _)| Some(*old) == stamp) {
+        return number;
+    }
+    // Being written right now: the next look reads it.
+    let (Some(stamp), Ok(text)) = (stamp, std::fs::read_to_string(record)) else {
+        return before.map_or(0, |(_, number)| number);
+    };
+    let of_item = |item: (&String, &u64)| {
+        let mut hasher = DefaultHasher::new();
+        item.hash(&mut hasher);
+        hasher.finish()
+    };
+    let installed = crate::mod_updates::parse_acf_installed(&text);
+    let number = installed.iter().map(of_item).fold(0, u64::wrapping_add);
+    known.insert(record.to_path_buf(), (stamp, number));
+    number
+}
+
 /// Whether the mods are to be read again: something has changed since they were read last,
 /// `changed` ago since the last change, `scanned` ago since they were read (which took `took`).
 pub fn rescan_due(changed: Duration, scanned: Duration, took: Duration) -> bool {
@@ -51,6 +79,8 @@ struct Seen {
     /// None: the folders haven't been looked at yet.
     mods: Option<Arc<Snapshot>>,
     changed_at: Option<Instant>,
+    /// Steam's records as last read.
+    records: HashMap<PathBuf, (Stamp, u64)>,
 }
 
 /// The manager's handle on the thread.
@@ -104,14 +134,25 @@ impl ModWatch {
 
 /// One look at the folders; whether anything changed.
 fn step(seen: &Mutex<Seen>) -> bool {
-    let dirs = lock(seen).dirs.clone();
+    let (dirs, mut records) = {
+        let seen = lock(seen);
+        (seen.dirs.clone(), seen.records.clone())
+    };
     if dirs.is_empty() {
         return false;
     }
-    let now = look(&dirs);
+    let mut now = look(&dirs);
+    for record in dirs.iter().filter_map(|dir| crate::mod_updates::acf_path(dir)) {
+        let number = versions(&record, &mut records);
+        now.insert(record, (number, None));
+    }
     let mut seen = lock(seen);
-    // Other folders were set meanwhile, or nothing is new.
-    if seen.dirs != dirs || seen.mods.as_deref() == Some(&now) {
+    // Other folders were set meanwhile.
+    if seen.dirs != dirs {
+        return false;
+    }
+    seen.records = records;
+    if seen.mods.as_deref() == Some(&now) {
         return false;
     }
     seen.changed_at = Some(Instant::now());
@@ -160,6 +201,30 @@ mod tests {
         assert!(watch.seen().is_some());
         watch.set_dirs([None, Some(Path::new("no_such_folder"))]);
         assert!(watch.seen().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_update_that_leaves_about_xml_alone_is_noticed() {
+        let root = std::env::temp_dir().join(format!("rwmm_watch_record_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mods = root.join("workshop/content/294100");
+        add_mod(&mods, "7", "<a/>");
+        let record = |last_run: u32, updated: u32| {
+            let text = format!(
+                r#""AppWorkshop" {{ "TimeLastAppRan" "{last_run}"
+                    "WorkshopItemsInstalled" {{ "7" {{ "timeupdated" "{updated}" }} }} }}"#
+            );
+            std::fs::write(root.join("workshop/appworkshop_294100.acf"), text).unwrap();
+        };
+        record(1, 5);
+        let watch = ModWatch::default();
+        watch.set_dirs([Some(&mods), None]);
+        assert!(step(&watch.seen) && !step(&watch.seen));
+        record(22, 5);
+        assert!(!step(&watch.seen), "the game was started, no mod has changed");
+        record(22, 666);
+        assert!(step(&watch.seen) && !step(&watch.seen));
         let _ = std::fs::remove_dir_all(&root);
     }
 

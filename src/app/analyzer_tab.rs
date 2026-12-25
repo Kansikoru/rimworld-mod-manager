@@ -226,8 +226,7 @@ impl App {
         let workshop = self.steam_paths.workshop_path.clone();
         let steamcmd = self.steamcmd_dir();
         self.analyzer.last_good_rx = Some(self.spawn_task(move || {
-            let timestamps =
-                crate::last_good::collect_mod_timestamps(&active, &mods, workshop.as_deref(), Some(&steamcmd));
+            let timestamps = crate::last_good::collect_mod_timestamps(&active, &mods, workshop.as_deref(), &steamcmd);
             snapshot.diff(&active, &timestamps)
         }));
     }
@@ -256,7 +255,7 @@ impl App {
         let mods: Vec<ModInfo> = active.iter().filter_map(|id| self.find_mod(id)).cloned().collect();
         let steam_paths = self.steam_paths.clone();
         self.analyzer.last_good_save_rx = Some(self.spawn_task(move || {
-            let snap = crate::last_good::LastGoodSnapshot::create(&active, &mods, &steam_paths, Some(&steamcmd));
+            let snap = crate::last_good::LastGoodSnapshot::create(&active, &mods, &steam_paths, &steamcmd);
             let _ = snap.save();
             snap
         }));

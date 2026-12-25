@@ -137,17 +137,10 @@ pub fn count(save: impl BufRead, owners: &Owners, mods: usize) -> Result<Vec<Use
     Ok(out)
 }
 
-/// `count` of a file; a save may be packed with gzip.
+/// `count` of a file.
 pub fn count_in(path: &Path, owners: &Owners, mods: usize) -> Result<Vec<Used>, String> {
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut file = std::io::BufReader::with_capacity(1 << 20, file);
-    let packed = file.fill_buf().is_ok_and(|b| b.starts_with(&[0x1F, 0x8B]));
-    if packed {
-        let unpacked = flate2::bufread::MultiGzDecoder::new(file);
-        count(std::io::BufReader::with_capacity(1 << 20, unpacked), owners, mods)
-    } else {
-        count(file, owners, mods)
-    }
+    let save = crate::saves::open_save(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    count(std::io::BufReader::with_capacity(1 << 20, save), owners, mods)
 }
 
 #[cfg(test)]
@@ -225,8 +218,10 @@ mod tests {
         let plain = count_in(&path, &mods(), 2).unwrap();
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gz.write_all(SAVE.as_bytes()).unwrap();
-        std::fs::write(&path, gz.finish().unwrap()).unwrap();
-        assert_eq!(count_in(&path, &mods(), 2).unwrap(), plain);
+        for packed in [gz.finish().unwrap(), crate::saves::tests::zstd(SAVE)] {
+            std::fs::write(&path, packed).unwrap();
+            assert_eq!(count_in(&path, &mods(), 2).unwrap(), plain);
+        }
         let _ = std::fs::remove_file(&path);
         assert!(count_in(&path, &mods(), 2).is_err());
     }

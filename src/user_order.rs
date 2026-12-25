@@ -60,13 +60,7 @@ pub fn load(path: &Path) -> Vec<OrderRule> {
 }
 
 pub fn save(path: &Path, rules: &[OrderRule]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let text = serde_json::to_string_pretty(rules).map_err(std::io::Error::other)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
+    crate::fs_util::save_json(path, rules)
 }
 
 /// Adds `rule`, replacing a rule about the same two mods (in either direction): the newer

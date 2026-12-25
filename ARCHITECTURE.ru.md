@@ -37,6 +37,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 - **Всё состояние** хранится в одной структуре `App` (`src/app.rs`). У больших областей своя часть состояния и свой файл в `src/app/`.
 - **Долгая работа** идёт в фоновых потоках: `App::spawn_task` запускает, `App::poll_background_tasks` каждый кадр забирает результат. Окно при этом не зависает.
 - **Со Steam** программа разговаривает через отдельный невидимый процесс: тот же exe, запущенный с `--steam-helper`. Почему, см. [Steam и Workshop](#steam-и-workshop).
+- **Остальные окна** рисует `ui::windows`: `dialog` — вопрос или список, `ask` — вопрос с полем, `pane` — открепленная часть программы. Это окна системы; внутри программы они остаются только в тестах и в игровом режиме Steam Deck.
 - **Тексты** на трёх языках: русский, английский, китайский.
 
 ## Где искать, если нужно поменять…
@@ -51,6 +52,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | Удаление модов | [cleaner.rs](src/cleaner.rs), запуск из `App::confirm_pending_delete` |
 | Удаление сборки вместе с модами | [app/pack_delete.rs](src/app/pack_delete.rs) |
 | Обновление счётчиков само по себе | [mod_watch.rs](src/mod_watch.rs) |
+| «Обновились с последнего сейва» | [mod_updates.rs](src/mod_updates.rs), [app/updated_mods.rs](src/app/updated_mods.rs), [ui/view_updated.rs](src/ui/view_updated.rs) |
 | Вкладку Workshop и «Скачанные» | [workshop_browse.rs](src/workshop_browse.rs), [app/workshop_tab.rs](src/app/workshop_tab.rs), [ui/view_workshop.rs](src/ui/view_workshop.rs) |
 | Поиск переводов | [matcher.rs](src/matcher.rs), [app/translations_tab.rs](src/app/translations_tab.rs) |
 | Разбор логов и вылетов | [analyzer.rs](src/analyzer.rs) |
@@ -58,6 +60,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | Цвета и темы | [ui/theme.rs](src/ui/theme.rs) |
 | Сезонное оформление (снег, листья, гирлянда) | [ui/seasons.rs](src/ui/seasons.rs) |
 | Кнопки, метки, карточки | [ui/components.rs](src/ui/components.rs) |
+| Окна с вопросами и списками | [ui/windows.rs](src/ui/windows.rs) |
 | Пути и особенности Windows, Linux, macOS | [platform/](src/platform) |
 | Номер версии | [Cargo.toml](Cargo.toml) |
 
@@ -81,26 +84,30 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [modpacks_tab.rs](src/app/modpacks_tab.rs) | Сборки: создать, включить, переименовать, сравнить, объединить, импорт и экспорт |
 | [pack_delete.rs](src/app/pack_delete.rs) | «Удалить вместе с модами»: что удалится, что останется и кто это держит |
 | [saves_tab.rs](src/app/saves_tab.rs) | Сохранения: моды из сохранения, сравнение, переименование, удаление |
-| [translations_tab.rs](src/app/translations_tab.rs) | Поиск переводов для мода и для всей сборки, галочки, подписка |
+| [translations_tab.rs](src/app/translations_tab.rs) | Каким модам нужен перевод, поиск для одного мода и для всей сборки, галочки, подписка |
 | [optimizer_tab.rs](src/app/optimizer_tab.rs) | Запуск и откат оптимизации текстур, проверка видеопамяти перед игрой |
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Анализ лога, компаньон, последний рабочий порядок |
 | [backups_tab.rs](src/app/backups_tab.rs) | Копии порядка модов, сейвов и настроек: список и восстановление |
+| [updated_mods.rs](src/app/updated_mods.rs) | Какие моды Steam обновил после последнего сейва, возврат прошлой версии |
 | [content_check.rs](src/app/content_check.rs) | Проверка списка по файлам модов: недостающий чужой код, перекрытия, потери сейва, причины места, замены |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Поиск сломанного мода по шагам |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Установка SteamCMD и загрузки через него |
+| [tab_windows.rs](src/app/tab_windows.rs) | Вкладки, вынесенные из программы в отдельные окна |
+| [picture.rs](src/app/picture.rs) | Большая картинка открытого: карта сохранения, превью мода |
 
 ## Моды на диске
 
 | Файл | За что отвечает |
 |---|---|
 | [scanner.rs](src/scanner.rs) | Читает папки модов и `About.xml`, определяет содержимое и языки, убирает дубли с одинаковым packageId |
-| [mod_watch.rs](src/mod_watch.rs) | Следит за папками модов: взгляд раз в 2 секунды двигает счётчики, полное сканирование само запускается изредка |
+| [mod_watch.rs](src/mod_watch.rs) | Следит за папками модов и за записью Steam об их версиях: взгляд раз в 2 секунды двигает счётчики, полное сканирование само запускается изредка |
 | [categories.rs](src/categories.rs) | Категория мода по тому, что у него внутри. Ручные категории пользователя важнее |
 | [matcher.rs](src/matcher.rs) | Что является переводом и чей он, подбор переводов по названию |
 | [game_install.rs](src/game_install.rs) | Какая игра установлена (1.6 Unity или 1.7 Waylith), где её файлы, запущена ли, очистка кэша |
 | [cleaner.rs](src/cleaner.rs) | Отписка и перемещение папок в Корзину. Core и DLC не удаляет никогда |
 | [freeze.rs](src/freeze.rs) | «Заморозка»: оставить текущую версию мода |
 | [mod_colors.rs](src/mod_colors.rs) | Цветные метки модов |
+| [mod_notes.rs](src/mod_notes.rs) | Заметки игрока о модах и его названия цветов |
 | [relations.rs](src/relations.rs) | Подсветка связанных модов: переводы, дополнения, зависимости |
 | [icon_cache.rs](src/icon_cache.rs) | Кэш картинок модов |
 | [mod_content.rs](src/mod_content.rs) | Что игра загрузит из каждого мода при этом списке: DLL, предметы (Defs), заменяющие патчи. Прочитанное хранится в кэше |
@@ -146,7 +153,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [workshop_search.rs](src/workshop_search.rs) | Поиск в Workshop по названию |
 | [workshop_db.rs](src/workshop_db.rs) | База «packageId ↔ номер в Workshop» |
 | [name_search.rs](src/name_search.rs) | Поиск недостающих модов по названию |
-| [mod_updates.rs](src/mod_updates.rs) | Какие моды устарели, загрузка состава коллекций |
+| [mod_updates.rs](src/mod_updates.rs) | Какие моды устарели, какие Steam уже обновил, загрузка состава коллекций |
 | [changelog.rs](src/changelog.rs) | Список изменений мода со страницы Workshop |
 | [steamcmd.rs](src/steamcmd.rs) | Загрузка модов без клиента Steam |
 
@@ -167,9 +174,9 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [modlist_settings.rs](src/modlist_settings.rs) | Настройки модов, сохранённые вместе со сборкой |
 | [modlist_images.rs](src/modlist_images.rs) | Картинки сборок |
 | [modlist_tags.rs](src/modlist_tags.rs) | Метки сборок |
-| [saves.rs](src/saves.rs) | Список модов из сохранения, резервные копии сохранений |
+| [saves.rs](src/saves.rs) | Список модов из сохранения, резервные копии сохранений. Читает сейвы, сжатые модами (gzip, zstd), папки, снимки карты и заметки мода RimSaves |
 | [save_content.rs](src/save_content.rs) | Что из модов есть в сохранении: существа, предметы, прочее |
-| [mod_versions.rs](src/mod_versions.rs) | Прошлая версия мода перед обновлением и её возврат |
+| [mod_versions.rs](src/mod_versions.rs) | Какие версии мода стояли раньше (по журналу и записи Steam) и возврат одной из них. Скачивает её [steamcmd.rs](src/steamcmd.rs) по номеру |
 | [last_good.rs](src/last_good.rs) | Последний рабочий набор модов: что изменилось с тех пор |
 
 ## Диагностика
@@ -196,7 +203,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | Файл | За что отвечает |
 |---|---|
 | [settings.rs](src/settings.rs) | Настройки программы: пути, язык, параметры запуска, SteamCMD |
-| [ui_prefs.rs](src/ui_prefs.rs) | Внешний вид: тема, шрифт, размер текста, видимые вкладки |
+| [ui_prefs.rs](src/ui_prefs.rs) | Внешний вид: тема, акцент, цвета иконки, шрифт, размер текста, видимые вкладки, где карточка мода |
 | [settings_backup.rs](src/settings_backup.rs) | Перенос настроек одним файлом |
 | [fonts.rs](src/fonts.rs) | Загрузка шрифтов |
 | [update_check.rs](src/update_check.rs) | Проверка новой версии на GitHub при запуске (не чаще раза в час) и по кнопке. Сама ничего не скачивает |
@@ -207,10 +214,12 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 
 | Файл | Что показывает |
 |---|---|
-| [view_mods.rs](src/ui/view_mods.rs) | Моды: доступные, активные, описание справа |
+| [view_mods.rs](src/ui/view_mods.rs) | Моды: списки доступных и активных |
+| [mod_card.rs](src/ui/mod_card.rs) | Карточка выбранного мода: под списком активных, справа или в отдельном окне с картинкой мода |
 | [view_workshop.rs](src/ui/view_workshop.rs) | Workshop: моды, коллекции, скачанные |
 | [view_sets.rs](src/ui/view_sets.rs) | Сборки |
 | [view_saves.rs](src/ui/view_saves.rs) | Сохранения |
+| [pack_view.rs](src/ui/pack_view.rs) | Общее у «Сборок» и «Сохранений»: список слева, моды открытой сборки или сейва, карточка с недостающими |
 | [view_translations.rs](src/ui/view_translations.rs) | Переводы |
 | [view_optimizer.rs](src/ui/view_optimizer.rs) | Оптимизация |
 | [view_analyzer.rs](src/ui/view_analyzer.rs) | Анализатор логов и все его разделы |
@@ -219,11 +228,15 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [view_bisect.rs](src/ui/view_bisect.rs) | Окно «Поиск сломанного мода» |
 | [view_name_search.rs](src/ui/view_name_search.rs) | Окно «Найти моды по названию» |
 | [view_changelog.rs](src/ui/view_changelog.rs) | Окно «Что изменилось» |
+| [view_updated.rs](src/ui/view_updated.rs) | Строка на вкладке «Моды» и окно «Обновились с последнего сейва» |
 | [view_content.rs](src/ui/view_content.rs) | Всё, что показывает `content_check`: строки в предупреждении о зависимостях, заметки в карточке мода, раздел анализатора «Что чем перекрыто», потери сейва |
 | [view_steamcmd.rs](src/ui/view_steamcmd.rs) | Окно SteamCMD |
 | [view_search.rs](src/ui/view_search.rs) | Общий поиск (Ctrl+K) |
-| [components.rs](src/ui/components.rs) | Общие элементы: кнопки, метки, карточки, пункты меню |
-| [theme.rs](src/ui/theme.rs) | Темы и цвета, заголовок окна |
+| [components.rs](src/ui/components.rs) | Общие элементы: кнопки, метки, карточки, строки настроек, пункты меню |
+| [windows.rs](src/ui/windows.rs) | Все окна, кроме самой программы: вопросы, списки, открепленные вкладки. Это настоящие окна системы, их размер, место и заголовки |
+| [theme.rs](src/ui/theme.rs) | Темы и цвета |
+| [app_icon.rs](src/ui/app_icon.rs) | Иконка окна и панели задач и логотип в боковой панели: в цветах темы, обычных или своих |
+| [color_picker.rs](src/ui/color_picker.rs) | Выбор любого цвета RGB |
 | [seasons.rs](src/ui/seasons.rs) | Сезонное оформление по дате: снег и гирлянда, лепестки, светлячки, листья. Снег на неоткрытых вкладках, сценка в пустой колонке Workshop |
 | [icons.rs](src/ui/icons.rs) | Значки |
 
@@ -264,6 +277,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | `steam_queue.json` | Что ещё скачать и удалить. Есть, только пока есть работа |
 | `downloaded_collections.json` | Раздел «Скачанные» |
 | `category_overrides.json`, `mod_colors.json` | Категории и цвета, выбранные вручную |
+| `mod_notes.json` | Заметки о модах и названия цветов |
 | `user_order_rules.json` | Свои правила порядка |
 | `ignored_order_warnings.json` | Пары модов, о порядке которых не предупреждать |
 | `community_rules.json` | Скачанные правила сообщества |
@@ -271,7 +285,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | `modlist_tags.json`, `modlist_images\`, `modlist_settings\` | Метки, картинки и настройки сборок |
 | `mod_settings_backup\` | Настройки модов до замены настройками сборки |
 | `backups\` | Копии `ModsConfig.xml` |
-| `mod_versions\` | Прошлые версии модов |
+| `mod_versions.json` | Номера версий, которые стояли у модов |
 | `texture_backup\`, `dds_manifest.tsv` | Для отката оптимизации текстур |
 | `last_good.json`, `load_times.json`, `bisect.json` | Последний рабочий порядок, история загрузок, незаконченный поиск сломанного мода |
 | `load_probe.csv`, `verbose_log_for_load_profile.txt` | Замеры загрузки |
@@ -290,7 +304,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 |---|---|
 | `assets/` | Значки, иконка, шрифты Montserrat |
 | `data/` | Встроенные правила порядка |
-| `tests/` | [steam_helper.rs](tests/steam_helper.rs): проверка процесса-помощника. `data/`: образцы логов и отчётов. Остальные тесты лежат внутри самих модулей. Настоящие данные менеджера и игры они не трогают: у них своя папка рядом с программой тестов (ручным `live_*` тестам нужна переменная `RWMM_REAL_DATA=1`) |
+| `tests/` | [steam_helper.rs](tests/steam_helper.rs): проверка процесса-помощника. `data/`: образцы логов и отчётов. Остальные тесты лежат внутри самих модулей; [test_screen.rs](src/ui/test_screen.rs) рисует для них страницу без окна. Настоящие данные менеджера и игры они не трогают: у них своя папка рядом с программой тестов (ручным `live_*` тестам нужна переменная `RWMM_REAL_DATA=1`) |
 | `packaging/` | Упаковка для Linux и macOS |
 | `docs/` | Скриншоты для README, план |
 | `.github/workflows/` | Проверки и релизы |

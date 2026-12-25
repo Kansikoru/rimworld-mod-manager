@@ -11,6 +11,7 @@
 //!   most likely first;
 //! - `manager_data_base()`: the folder that holds this manager's `RimWorldModManager` folder;
 //! - `desktop_dir()`: the user's desktop;
+//! - `shows_one_window()`: other windows of the program would hide it, they stay inside it;
 //! - `game_pid()`: the running game's process ID;
 //! - `system_font(file)`, `has_system_font(file)`: a font file of the system, by its file name;
 //! - `STEAMCMD_INSTALLER_URL`, `STEAMCMD_EXE`: Valve's SteamCMD for this OS and the file that

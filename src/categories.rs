@@ -448,7 +448,7 @@ pub fn compute_categories(m: &ModInfo, dependents: usize) -> Vec<ModCategory> {
     if id_lower.starts_with("ludeon.rimworld") {
         return Vec::new();
     }
-    if m.is_translation_mod || m.translation_like {
+    if m.is_translation_mod || m.translation_of.is_some() {
         return vec![ModCategory::Translation];
     }
 

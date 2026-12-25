@@ -1,7 +1,6 @@
 use eframe::egui::{self, Color32, CornerRadius, Stroke, Visuals};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::RwLock;
 
 /// Interface colors of a theme (F9 of the plan: themes and accent palettes).
 /// Field names are kept from the first theme so every screen picks up any palette:
@@ -177,7 +176,8 @@ impl ThemeKind {
     }
 }
 
-/// The accent of buttons, selection and links: the theme's own, or one of six palettes.
+/// The accent of buttons, selection and links: the theme's own, or one of six palettes. Any other
+/// color is `with_own_accent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Accent {
     #[default]
@@ -246,28 +246,89 @@ pub fn build(theme: ThemeKind, accent: Accent) -> ThemeColors {
     c
 }
 
-/// Every theme × accent, built once; `CURRENT` says which one is shown.
-fn table() -> &'static [ThemeColors] {
-    static TABLE: OnceLock<Vec<ThemeColors>> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        ThemeKind::ALL
-            .iter()
-            .flat_map(|t| Accent::ALL.iter().map(|a| build(*t, *a)))
-            .collect()
-    })
+/// A theme with any color as its accent. It stays as picked where it can be read; a color too dark
+/// for these dark themes gets lighter, and a filled button takes a shade its light text is seen
+/// on. The names of DLCs and versions are written in that shade too, so it can't be too dark.
+pub fn with_own_accent(theme: ThemeKind, [r, g, b]: [u8; 3]) -> ThemeColors {
+    let c = theme.colors();
+    let own = Color32::from_rgb(r, g, b);
+    let main = lighter(own, |x| contrast(x, c.bg_card) >= 4.0);
+    let fill = darker(own, |x| contrast(c.text_primary, x) >= 4.0);
+    let fill = lighter(fill, |x| contrast(x, c.bg_card) >= 2.5);
+    ThemeColors {
+        accent_cyan: main,
+        accent_cyan_hover: mix(main, Color32::WHITE, 0.3),
+        accent_purple: fill,
+        accent_purple_hover: mix(fill, Color32::WHITE, 0.1),
+        ..c
+    }
 }
 
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-
-fn index(theme: ThemeKind, accent: Accent) -> usize {
-    let t = ThemeKind::ALL.iter().position(|x| *x == theme).unwrap_or(0);
-    let a = Accent::ALL.iter().position(|x| *x == accent).unwrap_or(0);
-    t * Accent::ALL.len() + a
+/// `color` as light as it takes to be `enough`: brighter first, and only then paler.
+fn lighter(color: Color32, enough: impl Fn(Color32) -> bool) -> Color32 {
+    let [r, g, b, _] = color.to_array();
+    // Almost black has no color to speak of: it goes to grey.
+    let top = u16::from(r.max(g).max(b).max(48));
+    let [r, g, b] = [r, g, b].map(|v| (u16::from(v) * 255 / top) as u8);
+    toward(
+        toward(color, Color32::from_rgb(r, g, b), &enough),
+        Color32::WHITE,
+        &enough,
+    )
 }
+
+/// `color` as dark as it takes to be `enough`: the white in it goes first, then the light.
+fn darker(color: Color32, enough: impl Fn(Color32) -> bool) -> Color32 {
+    let [r, g, b, _] = color.to_array();
+    let white = r.min(g).min(b);
+    let deep = Color32::from_rgb(r - white, g - white, b - white);
+    toward(toward(color, deep, &enough), Color32::BLACK, &enough)
+}
+
+/// `color` mixed with `end` only as far as it takes to be `enough`.
+fn toward(color: Color32, end: Color32, enough: impl Fn(Color32) -> bool) -> Color32 {
+    if enough(color) {
+        return color;
+    }
+    let (mut near, mut far) = (0.0, 1.0);
+    for _ in 0..8 {
+        let middle = (near + far) / 2.0;
+        if enough(mix(color, end, middle)) {
+            far = middle;
+        } else {
+            near = middle;
+        }
+    }
+    mix(color, end, far)
+}
+
+/// Contrast of two colors by their relative luminance (WCAG), from 1 to 21.
+fn contrast(a: Color32, b: Color32) -> f64 {
+    let luminance = |c: Color32| {
+        let ch = |v: u8| {
+            let v = v as f64 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    };
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// The colors on the screen. A set is never freed: what `THEME` gave out stays valid for the
+/// whole run. It takes 76 bytes, so even an accent dragged for a minute costs next to nothing.
+static CURRENT: RwLock<&'static ThemeColors> = RwLock::new(&LAVENDER);
 
 /// Chooses the colors every screen reads through `THEME` (then `apply_theme`).
-pub fn set_theme(theme: ThemeKind, accent: Accent) {
-    CURRENT.store(index(theme, accent), Ordering::Relaxed);
+pub fn set_theme(colors: ThemeColors) {
+    let mut current = CURRENT.write().unwrap_or_else(|e| e.into_inner());
+    if **current != colors {
+        *current = Box::leak(Box::new(colors));
+    }
 }
 
 /// The colors of the chosen theme: `THEME.accent_cyan` and so on, as before.
@@ -276,8 +337,7 @@ pub struct CurrentTheme;
 impl std::ops::Deref for CurrentTheme {
     type Target = ThemeColors;
     fn deref(&self) -> &ThemeColors {
-        let table = table();
-        &table[CURRENT.load(Ordering::Relaxed).min(table.len() - 1)]
+        *CURRENT.read().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -386,109 +446,12 @@ pub fn apply_theme(ctx: &egui::Context) {
     });
 }
 
-/// Paints the window's title bar (Windows 11) in the theme's colors: the caption like the
-/// side bar, its text like the app's text, the window border like the card edges. Called
-/// every frame; it touches the window only when the colors change. Older Windows ignores it.
-#[cfg(windows)]
-pub fn paint_title_bar(frame: &eframe::Frame) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use std::sync::atomic::AtomicU64;
-
-    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
-    let colorref = |c: Color32| -> u32 { c.r() as u32 | (c.g() as u32) << 8 | (c.b() as u32) << 16 };
-    let caption = colorref(THEME.bg_surface);
-    let text = colorref(THEME.text_primary);
-    let border = colorref(THEME.border_subtle);
-    let key = (caption as u64) << 32 | text as u64 ^ (border as u64) << 8;
-    if LAST.swap(key, Ordering::Relaxed) == key {
-        return;
-    }
-    let Ok(handle) = frame.window_handle() else {
-        LAST.store(u64::MAX, Ordering::Relaxed);
-        return;
-    };
-    let RawWindowHandle::Win32(win) = handle.as_raw() else {
-        return;
-    };
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmSetWindowAttribute(hwnd: isize, attribute: u32, value: *const u32, size: u32) -> i32;
-    }
-    // DWMWA_BORDER_COLOR = 34, DWMWA_CAPTION_COLOR = 35, DWMWA_TEXT_COLOR = 36.
-    for (attribute, value) in [(34u32, border), (35, caption), (36, text)] {
-        unsafe {
-            DwmSetWindowAttribute(win.hwnd.get(), attribute, &value, 4);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn paint_title_bar(_frame: &eframe::Frame) {}
-
-/// Gives the window both its icons from the exe's own resource (id 1, `build.rs`): the small
-/// one for the title bar and the big one the taskbar shows (eframe sets only the small one,
-/// so the taskbar had a blank page). Once per run.
-#[cfg(windows)]
-pub fn set_window_icons(frame: &eframe::Frame) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use std::sync::atomic::AtomicBool;
-
-    static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.load(Ordering::Relaxed) {
-        return;
-    }
-    let Ok(handle) = frame.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(win) = handle.as_raw() else {
-        return;
-    };
-    DONE.store(true, Ordering::Relaxed);
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetSystemMetrics(index: i32) -> i32;
-        fn LoadImageW(instance: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
-        fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn SetClassLongPtrW(hwnd: isize, index: i32, value: isize) -> usize;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetModuleHandleW(name: *const u16) -> isize;
-    }
-    const IMAGE_ICON: u32 = 1;
-    const WM_SETICON: u32 = 0x0080;
-    // (ICON_SMALL / ICON_BIG, SM_CXSMICON / SM_CXICON, GCLP_HICONSM / GCLP_HICON). The window
-    // class gets them too: winit leaves its icons empty, and the taskbar may ask the class.
-    for (which, metric, class_index) in [(0usize, 49, -34), (1usize, 11, -14)] {
-        unsafe {
-            let size = GetSystemMetrics(metric);
-            // MAKEINTRESOURCE(1): the icon's id as the pointer value.
-            let icon = LoadImageW(
-                GetModuleHandleW(std::ptr::null()),
-                std::ptr::without_provenance::<u16>(1),
-                IMAGE_ICON,
-                size,
-                size,
-                0,
-            );
-            if icon != 0 {
-                SendMessageW(win.hwnd.get(), WM_SETICON, which, icon);
-                SetClassLongPtrW(win.hwnd.get(), class_index, icon);
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn set_window_icons(_frame: &eframe::Frame) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn every_theme_and_accent_is_built_and_chosen() {
-        assert_eq!(table().len(), ThemeKind::ALL.len() * Accent::ALL.len());
         // The theme's own accent keeps the theme as it is; a palette changes only the accent.
         for theme in ThemeKind::ALL {
             assert_eq!(build(theme, Accent::Theme), theme.colors());
@@ -498,32 +461,17 @@ mod tests {
         }
         assert_eq!(Accent::Theme.swatch(ThemeKind::Mint), rgb(0x39C5BB));
 
-        set_theme(ThemeKind::RimWorld, Accent::Rose);
+        set_theme(build(ThemeKind::RimWorld, Accent::Rose));
         assert_eq!(THEME.bg_dark, RIMWORLD.bg_dark);
         assert_eq!(THEME.accent_purple, rgb(0xC9406A));
-        set_theme(ThemeKind::Lavender, Accent::Theme);
-        assert_eq!(*THEME, LAVENDER, "the first theme is the default");
+        set_theme(LAVENDER);
+        assert_eq!(*THEME, LAVENDER);
     }
 
     #[test]
     fn text_stays_readable_on_every_theme() {
         // Relative luminance contrast (WCAG): body text at least 7:1 on the window and the
         // cards, muted text at least 3:1, the filled button's text at least 3:1.
-        fn lum(c: Color32) -> f64 {
-            let ch = |v: u8| {
-                let v = v as f64 / 255.0;
-                if v <= 0.03928 {
-                    v / 12.92
-                } else {
-                    ((v + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
-        }
-        fn contrast(a: Color32, b: Color32) -> f64 {
-            let (x, y) = (lum(a), lum(b));
-            (x.max(y) + 0.05) / (x.min(y) + 0.05)
-        }
         for theme in ThemeKind::ALL {
             for accent in Accent::ALL {
                 let c = build(theme, accent);
@@ -537,6 +485,56 @@ mod tests {
                     "{name}: filled button"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn any_own_accent_can_be_read() {
+        let steps = || (0..=255u8).step_by(51);
+        for theme in ThemeKind::ALL {
+            for (r, g, b) in steps().flat_map(|r| steps().flat_map(move |g| steps().map(move |b| (r, g, b)))) {
+                let c = with_own_accent(theme, [r, g, b]);
+                let name = format!("{theme:?}/{r},{g},{b}");
+                assert!(contrast(c.accent_cyan, c.bg_card) >= 4.0, "{name}: accent");
+                assert!(
+                    contrast(c.text_primary, c.accent_purple) >= 4.0,
+                    "{name}: filled button"
+                );
+                assert!(
+                    contrast(c.text_primary, c.accent_purple_hover) >= 3.0,
+                    "{name}: under the mouse"
+                );
+                // A tag's name on its own tint: no worse than with the palettes.
+                let tag = mix(c.bg_card, c.accent_purple, 0.18);
+                assert!(contrast(c.accent_purple, tag) >= 2.0, "{name}: tag");
+                // Only the accent is another one.
+                let own = theme.colors();
+                let back = ThemeColors {
+                    accent_cyan: own.accent_cyan,
+                    accent_cyan_hover: own.accent_cyan_hover,
+                    accent_purple: own.accent_purple,
+                    accent_purple_hover: own.accent_purple_hover,
+                    ..c
+                };
+                assert_eq!(back, own, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_own_accent_stays_the_color_that_was_picked() {
+        for theme in ThemeKind::ALL {
+            // Light enough as it is, like the main color of every palette: not touched.
+            for accent in Accent::ALL {
+                let picked = accent.swatch(theme);
+                let c = with_own_accent(theme, [picked.r(), picked.g(), picked.b()]);
+                assert_eq!(c.accent_cyan, picked, "{theme:?}/{accent:?}");
+            }
+            // A dark blue becomes a bright one, not a grey one; a pale one gives a deep button.
+            let dark = with_own_accent(theme, [0, 0, 90]);
+            assert!(dark.accent_cyan.b() == 255 && dark.accent_cyan.r() < 130, "{theme:?}");
+            let pale = with_own_accent(theme, [170, 200, 255]).accent_purple;
+            assert!(pale.b() > pale.r() + 80, "{theme:?}: {pale:?}");
         }
     }
 }

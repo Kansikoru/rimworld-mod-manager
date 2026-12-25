@@ -1,19 +1,24 @@
 //! Saves (F7): the mod list a save was made with. A save starts with the same `<meta>`
 //! block as a mod list file (game version, mod IDs, Workshop IDs, names), so only the
-//! start of the file is read; saves are 15-30 MB. Old 1.5 saves may be gzip-compressed.
+//! start of the file is read; saves are 15-30 MB. A mod may have packed them (gzip, zstd).
+//!
+//! RimSaves, a mod, has folders for saves in their file names alone: `Folder#§#Name.rws`. What
+//! was deleted in the game stays for some days as `__Trash__#§#Folder__Name.rws`. The picture of
+//! the map and the player's note are in `RimSaves` next to the `Saves` folder.
 
+use crate::i18n::tr;
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 
 /// The `<meta>` block ends within the first few KB; stop looking after this much.
 const META_LIMIT: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SaveInfo {
-    /// File name without `.rws`.
+    /// File name without `.rws` (`shown_name` is for people).
     pub name: String,
     pub path: PathBuf,
     pub size: u64,
@@ -25,9 +30,17 @@ pub struct SaveInfo {
     pub names: Vec<String>,
     /// Workshop item IDs by lowercase package ID.
     pub steam_ids: HashMap<String, String>,
+    /// RimSaves' picture of the map, and when it was taken.
+    pub picture: Option<(PathBuf, std::time::SystemTime)>,
+    /// What the player wrote about the save in RimSaves.
+    pub note: Option<String>,
 }
 
 impl SaveInfo {
+    pub fn mods(&self) -> impl Iterator<Item = crate::modlists::ListedMod<'_>> {
+        crate::modlists::listed_mods(&self.ids, &self.names, &self.steam_ids)
+    }
+
     pub fn steam_id(&self, id: &str) -> Option<&str> {
         self.steam_ids.get(&id.to_lowercase()).map(String::as_str)
     }
@@ -40,6 +53,107 @@ impl SaveInfo {
             .and_then(|i| self.names.get(i))
             .map(String::as_str)
     }
+}
+
+const IN_FOLDER: &str = "#§#";
+/// RimSaves' own trash.
+pub const TRASH: &str = "__Trash__";
+
+/// The RimSaves folder of a save and its name there, from the file name without `.rws`.
+pub fn split_folder(file: &str) -> (Option<&str>, &str) {
+    match file.split_once(IN_FOLDER) {
+        Some((TRASH, name)) => (Some(TRASH), name.split_once("__").map_or(name, |(_, name)| name)),
+        Some((folder, name)) if folder.eq_ignore_ascii_case("default") => (None, name),
+        Some((folder, name)) if !folder.is_empty() => (Some(folder), name),
+        _ => (None, file),
+    }
+}
+
+/// Deleted in the game, but still in RimSaves' trash.
+pub fn in_trash(file: &str) -> bool {
+    split_folder(file).0 == Some(TRASH)
+}
+
+pub fn folder_title(folder: Option<&str>) -> &str {
+    match folder {
+        Some(TRASH) => tr!("Корзина RimSaves", "RimSaves trash", "RimSaves 回收站"),
+        Some(folder) => folder,
+        None => tr!("Без папки", "No folder", "未分类"),
+    }
+}
+
+/// How a save is called where its folder isn't seen otherwise.
+pub fn shown_name(file: &str) -> String {
+    match split_folder(file) {
+        (None, name) => name.to_string(),
+        (folder, name) => format!("{} / {name}", folder_title(folder)),
+    }
+}
+
+/// The files RimSaves keeps about a save: the picture (`.jpg` in its old versions), then the rest.
+fn rimsaves_files(saves_dir: &Path, file: &str) -> [PathBuf; 3] {
+    let root = saves_dir.with_file_name("RimSaves");
+    let (previews, meta) = (root.join("Previews"), root.join("Meta"));
+    [
+        previews.join(format!("{file}.dat")),
+        previews.join(format!("{file}.jpg")),
+        meta.join(format!("{file}.dat")),
+    ]
+}
+
+/// The ones of them that are there.
+pub fn kept_by_rimsaves(save: &Path) -> Vec<PathBuf> {
+    let files = |save: &Path| Some(rimsaves_files(save.parent()?, save.file_stem()?.to_str()?));
+    files(save)
+        .into_iter()
+        .flatten()
+        .filter(|file| file.is_file())
+        .collect()
+}
+
+/// Gives a save another name. Its picture and note go with it.
+pub fn rename_save(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)?;
+    let name = to.file_stem().unwrap_or_default();
+    for file in kept_by_rimsaves(from) {
+        // Not `with_extension`: a name may have dots of its own.
+        let mut renamed = name.to_os_string();
+        renamed.push(".");
+        renamed.push(file.extension().unwrap_or_default());
+        let _ = std::fs::rename(&file, file.with_file_name(renamed));
+    }
+    Ok(())
+}
+
+/// The note in RimSaves' file about a save: pairs of strings, as .NET's `BinaryWriter` writes
+/// them. Older files are plain text and have no note.
+fn note_in(meta: &[u8]) -> Option<String> {
+    fn string<'a>(bytes: &mut &'a [u8]) -> Option<&'a str> {
+        let (mut len, mut shift) = (0usize, 0);
+        loop {
+            let (&byte, rest) = bytes.split_first()?;
+            *bytes = rest;
+            len |= usize::from(byte & 0x7F) << shift;
+            shift += 7;
+            if byte < 0x80 {
+                break;
+            }
+            if shift > 28 {
+                return None;
+            }
+        }
+        let (text, rest) = bytes.split_at_checked(len)?;
+        *bytes = rest;
+        std::str::from_utf8(text).ok()
+    }
+    let (count, mut rest) = meta.strip_prefix(b"RSM1")?.split_first_chunk()?;
+    for _ in 0..i32::from_le_bytes(*count) {
+        let (key, value) = (string(&mut rest)?, string(&mut rest)?);
+        if key == "note" {
+            return Some(value.trim().to_string()).filter(|note| !note.is_empty());
+        }
+    }
+    None
 }
 
 /// `...\RimWorld by Ludeon Studios\Config\ModsConfig.xml` -> `...\RimWorld by Ludeon Studios\Saves`.
@@ -56,7 +170,8 @@ pub fn save_backups_dir(saves_dir: &Path) -> PathBuf {
     saves_dir.join("Backups")
 }
 
-/// Backs up the most recently modified `.rws` save file to `<saves_dir>/Backups` (F12).
+/// Backs up the most recently modified `.rws` save file to `<saves_dir>/Backups` (F12), unless
+/// it was deleted in the game.
 ///
 /// Keeps at most `keep` backups per save stem (e.g. `MyColony.00000000001761480000-000.rws`).
 /// If `keep` is 0, no backup is made.
@@ -77,6 +192,7 @@ pub fn backup_latest_save(saves_dir: &Path, keep: usize) -> std::io::Result<Opti
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("rws"))
+            && !path.file_stem().and_then(|s| s.to_str()).is_some_and(in_trash)
         {
             if let Ok(meta) = entry.metadata() {
                 if let Ok(mtime) = meta.modified() {
@@ -276,12 +392,17 @@ pub fn list_saves(dir: &Path) -> Vec<SaveInfo> {
 
 /// Reads the header of one save.
 pub fn read_save(path: &Path) -> Option<SaveInfo> {
-    let file = std::fs::File::open(path).ok()?;
-    let meta = file.metadata().ok()?;
-    let head = read_head(file)?;
+    let meta = std::fs::metadata(path).ok()?;
+    let head = read_until_meta_end(open_save(path).ok()?)?;
     let mut info = parse_meta(&head)?;
     info.name = path.file_stem()?.to_string_lossy().to_string();
     info.path = path.to_path_buf();
+    let [picture, old_picture, about] = rimsaves_files(path.parent()?, &info.name);
+    let taken = |file: PathBuf| Some((std::fs::metadata(&file).ok()?.modified().ok()?, file));
+    info.picture = taken(picture)
+        .or_else(|| taken(old_picture))
+        .map(|(when, file)| (file, when));
+    info.note = std::fs::read(about).ok().and_then(|about| note_in(&about));
     info.size = meta.len();
     info.modified = meta
         .modified()
@@ -291,19 +412,20 @@ pub fn read_save(path: &Path) -> Option<SaveInfo> {
     Some(info)
 }
 
-/// The start of the file up to and including `</meta>` (unpacked if gzip).
-fn read_head(mut file: std::fs::File) -> Option<String> {
-    let mut magic = [0u8; 2];
-    file.read_exact(&mut magic).ok()?;
-    let rest: Box<dyn Read> = if magic == [0x1f, 0x8b] {
-        let chained = std::io::Cursor::new(magic).chain(file);
-        Box::new(flate2::read::GzDecoder::new(chained))
-    } else {
-        Box::new(std::io::Cursor::new(magic).chain(file))
-    };
-    read_until_meta_end(rest)
+/// The text of a save, unpacked on the way if a mod has packed it.
+pub fn open_save(path: &Path) -> std::io::Result<Box<dyn Read>> {
+    let mut file = std::io::BufReader::with_capacity(64 * 1024, std::fs::File::open(path)?);
+    Ok(match file.fill_buf()? {
+        [0x1F, 0x8B, ..] => Box::new(flate2::bufread::MultiGzDecoder::new(file)),
+        [0x28, 0xB5, 0x2F, 0xFD, ..] => {
+            let unpacked = ruzstd::decoding::StreamingDecoder::new(file);
+            Box::new(unpacked.map_err(std::io::Error::other)?)
+        }
+        _ => Box::new(file),
+    })
 }
 
+/// The start of a save up to and including `</meta>`.
 fn read_until_meta_end(mut reader: impl Read) -> Option<String> {
     const END: &[u8] = b"</meta>";
     let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -374,14 +496,11 @@ pub fn parse_meta(text: &str) -> Option<SaveInfo> {
     }
     let steam_ids = crate::modlists::steam_id_map(&ids, &steam);
     Some(SaveInfo {
-        name: String::new(),
-        path: PathBuf::new(),
-        size: 0,
-        modified: None,
         game_version,
         ids,
         names,
         steam_ids,
+        ..Default::default()
     })
 }
 
@@ -438,10 +557,14 @@ pub fn compare(save_ids: &[String], active: &[String], installed: impl Fn(&str) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const HEAD: &str = "\u{feff}<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<savegame>\n\t<meta>\n\t\t<gameVersion>1.6.4871 rev591</gameVersion>\n\t\t<modIds>\n\t\t\t<li>brrainz.harmony</li>\n\t\t\t<li>ludeon.rimworld</li>\n\t\t\t<li>brrainz.achtung</li>\n\t\t</modIds>\n\t\t<modSteamIds>\n\t\t\t<li>0</li>\n\t\t\t<li>0</li>\n\t\t\t<li>730936602</li>\n\t\t</modSteamIds>\n\t\t<modNames>\n\t\t\t<li>Harmony</li>\n\t\t\t<li>Core</li>\n\t\t\t<li>Achtung!</li>\n\t\t</modNames>\n\t</meta>\n\t<game>\n\t\t<currentMapIndex>0</currentMapIndex>";
+
+    pub(crate) fn zstd(text: &str) -> Vec<u8> {
+        ruzstd::encoding::compress_to_vec(text.as_bytes(), ruzstd::encoding::CompressionLevel::Fastest)
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rwmm_saves_{}_{}", name, std::process::id()));
@@ -462,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_plain_and_gzip_files_without_loading_everything() {
+    fn reads_plain_and_packed_files_without_loading_everything() {
         use std::io::Write;
         let dir = temp_dir("files");
         // A big body after the header: only the start is needed.
@@ -473,18 +596,89 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(plain.as_bytes()).unwrap();
         std::fs::write(dir.join("Old 1.5.rws"), gz.finish().unwrap()).unwrap();
+        std::fs::write(dir.join("Zstd.rws"), zstd(&plain)).unwrap();
         std::fs::write(dir.join("broken.rws"), "not a save").unwrap();
+        std::fs::write(dir.join("broken zstd.rws"), &zstd(&plain)[..40]).unwrap();
         std::fs::write(dir.join("notes.txt"), HEAD).unwrap();
 
         let saves = list_saves(&dir);
         let mut names: Vec<&str> = saves.iter().map(|s| s.name.as_str()).collect();
         names.sort();
-        assert_eq!(names, ["Colony", "Old 1.5"]);
+        assert_eq!(names, ["Colony", "Old 1.5", "Zstd"]);
         for save in &saves {
             assert_eq!(save.ids.len(), 3);
             assert!(save.size > 0 && save.modified.is_some());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rimsaves_keeps_the_folder_in_the_file_name() {
+        for (file, folder, name) in [
+            ("Colony", None, "Colony"),
+            ("Tribe#§#Autosave-1", Some("Tribe"), "Autosave-1"),
+            ("default#§#Colony", None, "Colony"),
+            ("#§#Colony", None, "#§#Colony"),
+            ("__Trash__#§#Tribe__My__save", Some(TRASH), "My__save"),
+        ] {
+            assert_eq!(split_folder(file), (folder, name), "{file}");
+            assert_eq!(in_trash(file), folder == Some(TRASH), "{file}");
+        }
+        assert_eq!(shown_name("Tribe#§#Autosave-1"), "Tribe / Autosave-1");
+        assert_eq!(shown_name("Colony"), "Colony");
+    }
+
+    /// A file about a save as RimSaves writes it.
+    fn about(pairs: &[(&str, &str)]) -> Vec<u8> {
+        let mut out = b"RSM1".to_vec();
+        out.extend((pairs.len() as i32).to_le_bytes());
+        for text in pairs.iter().flat_map(|(key, value)| [key, value]) {
+            let mut len = text.len();
+            while len >= 0x80 {
+                out.push(len as u8 | 0x80);
+                len >>= 7;
+            }
+            out.push(len as u8);
+            out.extend(text.as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_renamed_save_keeps_its_picture_and_note() {
+        let root = temp_dir("rimsaves");
+        let (dir, kept) = (root.join("Saves"), root.join("RimSaves"));
+        for dir in [&dir, &kept.join("Previews"), &kept.join("Meta")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(dir.join("Tribe#§#v1.2 day 5.rws"), HEAD).unwrap();
+        std::fs::write(kept.join("Previews/Tribe#§#v1.2 day 5.jpg"), "picture").unwrap();
+        let long = "Рейд\n".repeat(200);
+        let meta = about(&[("lastIncident", &long), ("note", " До рейда\nна базу ")]);
+        std::fs::write(kept.join("Meta/Tribe#§#v1.2 day 5.dat"), &meta).unwrap();
+        let read = || list_saves(&dir).remove(0);
+        let before = read();
+        assert_eq!(before.note.as_deref(), Some("До рейда\nна базу"));
+        assert_eq!(kept_by_rimsaves(&before.path).len(), 2);
+
+        rename_save(&before.path, &path_for(&dir, "Tribe#§#v1.3")).unwrap();
+        let after = read();
+        assert_eq!((after.name.as_str(), &after.note), ("Tribe#§#v1.3", &before.note));
+        let picture = after.picture.unwrap().0;
+        assert_eq!(picture, kept.join("Previews/Tribe#§#v1.3.jpg"));
+        assert_eq!(std::fs::read_to_string(picture).unwrap(), "picture");
+        assert!(kept_by_rimsaves(&before.path).is_empty());
+
+        // Cut short, from an older version, or without a note.
+        for meta in [
+            &meta[..meta.len() - 1],
+            b"seed:1,note:x",
+            &about(&[("note", " ")]),
+            b"RSM1",
+        ] {
+            assert_eq!(note_in(meta), None);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -574,6 +768,11 @@ mod tests {
 
         let backups_all = list_save_backups(&dir, None);
         assert_eq!(backups_all.len(), 3, "2 from ColonyB + 1 from ColonyA");
+
+        // Written last, but deleted in the game since.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(dir.join("__Trash__#§#Default__Gone.rws"), "gone").unwrap();
+        assert_eq!(backup_latest_save(&dir, 2).unwrap(), None);
 
         // "ColonyB.2" starts like "ColonyB.": its backups are its own, never rotated away
         // with ColonyB's.

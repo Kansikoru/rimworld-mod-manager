@@ -14,6 +14,8 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
+use crate::i18n::tr;
+
 mod unpack;
 
 /// Valve's SteamCMD for this OS: `steamcmd.zip` on Windows, `steamcmd_linux.tar.gz` on Linux.
@@ -480,6 +482,8 @@ pub struct Job {
     pub items: Vec<JobItem>,
     pub phase: Phase,
     pub log: VecDeque<String>,
+    /// What to say in the end instead of how many mods were downloaded.
+    pub done_text: Option<String>,
 }
 
 impl Job {
@@ -495,6 +499,7 @@ impl Job {
                 .collect(),
             phase: Phase::Starting,
             log: VecDeque::new(),
+            done_text: None,
         }
     }
 
@@ -850,6 +855,104 @@ pub fn run_job(
     finish(if linked { Phase::Done } else { Phase::Stopped });
 }
 
+/// Where `download_depot` puts its files: below SteamCMD's folder, on Linux below that of its
+/// program. All downloads go into this one folder, and SteamCMD doesn't clear it before.
+fn depot_dirs(dir: &Path) -> [PathBuf; 2] {
+    ["", "linux32"].map(|root| dir.join(root).join("steamapps/content/app_294100/depot_294100"))
+}
+
+/// Why no version came: what SteamCMD said last about it.
+fn version_failure(said: &str) -> String {
+    let reason = said.strip_prefix("Depot download failed : ").unwrap_or(said).trim();
+    if reason.contains("Manifest unavailable") {
+        return tr!(
+            "Steam больше не отдаёт эту версию мода",
+            "Steam doesn't give this version of the mod any more",
+            "Steam 不再提供该模组的这个版本"
+        )
+        .to_string();
+    }
+    reason.to_string()
+}
+
+/// Downloads one older version of a mod (`manifest`: Steam's number for it) in the calling
+/// thread, installing SteamCMD first if needed. `put` gets the folder with it and puts it where it
+/// belongs.
+pub fn run_version_job(
+    dir: &Path,
+    item: &str,
+    manifest: &str,
+    put: impl FnOnce(&Path) -> Result<(), String>,
+    kill: &KillSwitch,
+    tx: &Sender<Msg>,
+    repaint: &dyn Fn(),
+) {
+    let send = |msg: Msg| {
+        let _ = tx.send(msg);
+        repaint();
+    };
+    let state = |state: ItemState| send(Msg::Item(item.to_string(), state));
+    let result = prepare(dir, kill, &send).and_then(|()| {
+        send(Msg::Phase(Phase::Downloading));
+        state(ItemState::Downloading);
+        download_version(dir, manifest, put, kill, &send)
+    });
+    let phase = match result {
+        Ok(()) => {
+            state(ItemState::Linked);
+            Phase::Done
+        }
+        Err(phase) => {
+            state(ItemState::Failed(String::new()));
+            phase
+        }
+    };
+    send(Msg::Phase(phase));
+}
+
+/// Err = the phase the job ends with.
+fn download_version(
+    dir: &Path,
+    manifest: &str,
+    put: impl FnOnce(&Path) -> Result<(), String>,
+    kill: &KillSwitch,
+    send: &dyn Fn(Msg),
+) -> Result<(), Phase> {
+    // What another download left there would get into this mod.
+    let clear = || {
+        let mut left = depot_dirs(dir).into_iter().filter(|d| d.exists());
+        left.try_for_each(|d| std::fs::remove_dir_all(&d).map_err(|e| format!("{}: {e}", d.display())))
+    };
+    clear().map_err(Phase::Failed)?;
+    let (mut complete, mut why, mut last_line) = (false, None, String::new());
+    let mut on_line = |line: String| {
+        complete |= line.starts_with("Depot download complete");
+        if line.starts_with("Depot download failed") {
+            why = Some(line.clone());
+        }
+        last_line.clone_from(&line);
+        send(Msg::Line(line));
+    };
+    let app = RIMWORLD_APP_ID;
+    let args = ["+login", "anonymous", "+download_depot", app, app, manifest, "+quit"].map(str::to_string);
+    match run(&exe_path(dir), &args, kill, None, &mut on_line) {
+        Err(e) if e == STOPPED => return Err(Phase::Stopped),
+        Err(e) => return Err(Phase::Failed(e)),
+        Ok(_) => {}
+    }
+    let mut dirs = depot_dirs(dir).into_iter();
+    let downloaded = dirs.find(|d| complete && crate::scanner::about_xml(d).is_some());
+    let result = match downloaded {
+        Some(downloaded) => {
+            send(Msg::Phase(Phase::Linking));
+            put(&downloaded)
+        }
+        None => Err(version_failure(&why.unwrap_or(last_line))),
+    };
+    let _ = clear();
+    result.map_err(Phase::Failed)
+}
+
 /// Links what this job has downloaded into the game's Mods folder. `false`: stopped on the way.
 fn link_downloads(
     dir: &Path,
@@ -1089,6 +1192,87 @@ mod tests {
         stop(&kill);
         assert!(cancelled(&kill));
         drop(busy);
+    }
+
+    /// With a SteamCMD of our own: a script that does what the real one does.
+    #[cfg(unix)]
+    #[test]
+    fn an_older_version_comes_without_the_files_of_another_mod() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("rwmm_steamcmd_version_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let depot = &depot_dirs(&dir)[1];
+        let script = r#"#!/bin/sh
+            depot="$HOME/linux32/steamapps/content/app_294100/depot_294100"
+            case "$6" in
+            222) mkdir -p "$depot/About"; echo "<ModMetaData/>" > "$depot/About/About.xml"
+                echo "Depot download complete : \"$depot\" (manifest 222)";;
+            *) echo "Depot download failed : Failed downloading 1 manifests (Manifest unavailable)"; exit 14;;
+            esac"#;
+        std::fs::create_dir_all(depot.join("Textures")).unwrap();
+        std::fs::write(depot.join("Textures/of_another_mod.png"), "").unwrap();
+        std::fs::write(exe_path(&dir), script).unwrap();
+        std::fs::set_permissions(exe_path(&dir), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let kill = KillSwitch::default();
+        let files = std::cell::RefCell::new(Vec::new());
+        let get = |manifest: &str, result: Result<(), String>| {
+            files.borrow_mut().clear();
+            let put = |from: &Path| {
+                let all = walkdir::WalkDir::new(from).into_iter().flatten();
+                let all = all
+                    .filter(|e| e.file_type().is_file())
+                    .map(|e| e.file_name().to_owned());
+                files.borrow_mut().extend(all);
+                result
+            };
+            let got = download_version(&dir, manifest, put, &kill, &|_| {});
+            assert!(!depot.exists(), "nothing is left for the next one");
+            got
+        };
+        assert_eq!(get("222", Ok(())), Ok(()));
+        assert_eq!(*files.borrow(), ["About.xml"]);
+        assert_eq!(get("222", Err("no room".into())), Err(Phase::Failed("no room".into())));
+        // Steam doesn't have it any more: there is nothing to put anywhere.
+        let gone = version_failure("Depot download failed : (Manifest unavailable)");
+        assert_eq!(get("333", Ok(())), Err(Phase::Failed(gone)));
+        assert!(files.borrow().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn why_a_version_did_not_come() {
+        let reason = version_failure("Depot download failed : No connection");
+        assert_eq!(reason, "No connection");
+        assert!(!version_failure("Depot download failed : x (Manifest unavailable)").contains("Manifest"));
+    }
+
+    /// Downloads a version of 30 November of a mod that was updated many times since (run by hand:
+    /// `cargo test live_old_version -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn live_old_version() {
+        let dir = std::env::temp_dir().join("rwmm_steamcmd_live").join("steamcmd");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let put = |from: &Path| {
+            let id = std::fs::read_to_string(from.join("About/PublishedFileId.txt")).unwrap();
+            assert_eq!(id.trim(), "3833016652");
+            Ok(())
+        };
+        run_version_job(
+            &dir,
+            "3833016652",
+            "264787058993180146",
+            put,
+            &KillSwitch::default(),
+            &tx,
+            &|| {},
+        );
+        drop(tx);
+        let mut job = Job::new(&["3833016652".to_string()]);
+        rx.into_iter().for_each(|msg| job.apply(msg));
+        println!("{:#?}", job.log);
+        assert_eq!((job.phase, &job.items[0].state), (Phase::Done, &ItemState::Linked));
     }
 
     #[test]

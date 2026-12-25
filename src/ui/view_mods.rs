@@ -10,6 +10,8 @@ use crate::app::{
 use crate::categories::ModCategory;
 use crate::dependencies::DependencyProblem;
 use crate::i18n::{fmt, tr, TranslationKey};
+use crate::mod_colors::ModColor;
+use crate::mod_notes::Notes;
 use crate::models::{is_protected_package_id, ModInfo, ModOrigin};
 
 pub fn render_mods_view(app: &mut App, ui: &mut Ui) {
@@ -19,8 +21,10 @@ pub fn render_mods_view(app: &mut App, ui: &mut Ui) {
     // The lists set the drop target again every frame while something is dragged.
     app.drop_target = None;
     let view = ui.max_rect();
-    ui.ctx().data_mut(|d| d.remove::<egui::Rect>(details_rect_id()));
+    ui.ctx()
+        .data_mut(|d| d.remove::<egui::Rect>(super::mod_card::card_rect_id()));
     render_mods_view_inner(app, ui);
+    undo_keys(app, ui.ctx());
     clear_on_empty_click(app, ui, view);
     handle_mod_drag(app, ui.ctx());
     if app.mod_sweep.is_some() && ui.input(|i| !i.pointer.primary_down()) {
@@ -28,6 +32,23 @@ pub fn render_mods_view(app: &mut App, ui: &mut Ui) {
     }
     if app.active_mods != active_before {
         app.validate_deps();
+    }
+}
+
+/// Ctrl+Z / Ctrl+Y, unless a text field has the keyboard.
+fn undo_keys(app: &mut App, ctx: &egui::Context) {
+    if ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    let (redo, undo) = ctx.input_mut(|i| {
+        let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z)
+            || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
+        (redo, i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
+    });
+    if redo {
+        app.redo_active();
+    } else if undo {
+        app.undo_active();
     }
 }
 
@@ -206,11 +227,6 @@ fn start_sweep(app: &mut App, ctx: &egui::Context, id: String, from_active: bool
     });
 }
 
-/// Where the details card was drawn this frame (kept in egui's memory, not in the app).
-fn details_rect_id() -> egui::Id {
-    egui::Id::unique("mod_details_card_rect")
-}
-
 /// A plain click on an empty spot of the tab (no row, button, field or text under it) clears
 /// the selection. The details card is left out: its empty spots are part of reading it.
 fn clear_on_empty_click(app: &mut App, ui: &Ui, view: egui::Rect) {
@@ -233,7 +249,7 @@ fn clear_on_empty_click(app: &mut App, ui: &Ui, view: egui::Rect) {
     };
     let on_tab = view.contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id());
     let on_details = ctx
-        .data(|d| d.get_temp::<egui::Rect>(details_rect_id()))
+        .data(|d| d.get_temp::<egui::Rect>(super::mod_card::card_rect_id()))
         .is_some_and(|r| r.contains(pos));
     if on_tab && !on_details && ctx.interaction_snapshot(|s| s.clicked.is_none()) {
         app.selected_mod_ids.clear();
@@ -412,25 +428,73 @@ fn dlc_badges(ui: &mut Ui, m: &ModInfo, all: &[ModInfo], t: crate::i18n::I18n) {
     }
 }
 
+/// The name of a colour mark: the player's own, or the colour itself.
+fn color_name(notes: &Notes, color: ModColor, t: crate::i18n::I18n) -> &str {
+    notes.color_name(color).unwrap_or(t.get(color.key()))
+}
+
+fn color_of(color: ModColor) -> Color32 {
+    let [r, g, b] = color.rgb();
+    Color32::from_rgb(r, g, b)
+}
+
 /// The mod's colour mark (F9 of the plan): a small dot before its name.
-fn color_dot(ui: &mut Ui, color: Option<crate::mod_colors::ModColor>, t: crate::i18n::I18n) {
+fn color_dot(ui: &mut Ui, color: Option<ModColor>, notes: &Notes, t: crate::i18n::I18n) {
     if let Some(c) = color {
-        let [r, g, b] = c.rgb();
-        ui.add(svg_icon(ICON_DOT, Vec2::splat(10.0), Color32::from_rgb(r, g, b)))
-            .on_hover_text(t.get(c.key()));
+        ui.add(svg_icon(ICON_DOT, Vec2::splat(10.0), color_of(c)))
+            .on_hover_text(color_name(notes, c, t));
     }
 }
 
-/// "Colour" submenu of a mod's menu: this mod, or every selected one when the row is part
-/// of a selection. `out` gets the mods and the colour (`None`: no colour).
-fn color_context_menu(
+/// After the name of a mod the player wrote a note on; the note itself under the mouse.
+fn note_mark(ui: &mut Ui, note: Option<&str>) {
+    let Some(note) = note.filter(|_| fits(ui, 14.0)) else {
+        return;
+    };
+    let mark = ui.add(svg_icon(ICON_NOTE, Vec2::splat(14.0), THEME.accent_cyan));
+    mark.on_hover_ui(|ui| {
+        ui.set_max_width(360.0);
+        ui.add(egui::Label::new(note).wrap());
+    });
+}
+
+/// What was chosen about the player's marks in the menu of a mod.
+enum MarkAction {
+    Color(Vec<String>, Option<ModColor>),
+    Note(String),
+    NameColors,
+}
+
+impl MarkAction {
+    fn run(self, app: &mut App) {
+        match self {
+            MarkAction::Color(ids, color) => app.set_mod_color(&ids, color),
+            MarkAction::Note(id) => app.write_note(&id),
+            MarkAction::NameColors => app.naming_colors = true,
+        }
+    }
+}
+
+fn name_colors_label() -> &'static str {
+    tr!("Назвать цвета…", "Name the colours…", "命名颜色…")
+}
+
+/// "Note" and the "Colour" submenu of a mod's menu. The colour is for this mod, or for every
+/// selected one when the row is part of a selection.
+fn marks_context_menu(
     ui: &mut Ui,
     t: crate::i18n::I18n,
     lists: &ModLists,
     pkg_id: &str,
-    current: Option<crate::mod_colors::ModColor>,
-    out: &mut Option<(Vec<String>, Option<crate::mod_colors::ModColor>)>,
+    current: Option<ModColor>,
+    notes: &Notes,
+    out: &mut Option<MarkAction>,
 ) {
+    if lookup_mod(lists.index, lists.all, pkg_id).is_some() && ui.button(tr!("Заметка…", "Note…", "备注…")).clicked()
+    {
+        *out = Some(MarkAction::Note(pkg_id.to_string()));
+        ui.close();
+    }
     let in_selection = lists.selected.len() > 1 && lists.selected.iter().any(|s| s.eq_ignore_ascii_case(pkg_id));
     let ids: Vec<String> = if in_selection {
         lists.selected.iter().cloned().collect()
@@ -443,44 +507,54 @@ fn color_context_menu(
         t.get(TranslationKey::ModsCtxColor).to_string()
     };
     ui.menu_button(title, |ui| {
-        for c in crate::mod_colors::ModColor::ALL {
-            let [r, g, b] = c.rgb();
-            let text = egui::RichText::new(format!("●  {}", t.get(c.key()))).color(Color32::from_rgb(r, g, b));
+        for c in ModColor::ALL {
+            let text = egui::RichText::new(format!("●  {}", color_name(notes, c, t))).color(color_of(c));
             if ui.selectable_label(!in_selection && current == Some(c), text).clicked() {
-                *out = Some((ids.clone(), Some(c)));
+                *out = Some(MarkAction::Color(ids.clone(), Some(c)));
                 ui.close();
             }
         }
-        if in_selection || current.is_some() {
-            ui.separator();
-            if ui.button(t.get(TranslationKey::ModsCtxColorNone)).clicked() {
-                *out = Some((ids.clone(), None));
-                ui.close();
-            }
+        ui.separator();
+        if (in_selection || current.is_some()) && ui.button(t.get(TranslationKey::ModsCtxColorNone)).clicked() {
+            *out = Some(MarkAction::Color(ids.clone(), None));
+            ui.close();
+        }
+        if ui.button(name_colors_label()).clicked() {
+            *out = Some(MarkAction::NameColors);
+            ui.close();
         }
     });
 }
 
-/// "Restore previous version (date)" when a copy was saved before an update (F9 of the plan).
-fn restore_version_item(
-    ui: &mut Ui,
-    t: crate::i18n::I18n,
-    saved: Option<&crate::mod_versions::SavedVersion>,
-    pkg_id: &str,
-    out: &mut Option<String>,
-) {
-    let Some(v) = saved else { return };
-    if ui
-        .button(fmt(
-            t.get(TranslationKey::ModsCtxRestoreVersion),
-            &[&local_date(v.saved_at)],
-        ))
-        .on_hover_text(t.get(TranslationKey::ModsCtxRestoreVersionHint))
-        .clicked()
-    {
-        *out = Some(pkg_id.to_string());
-        ui.close();
+/// The window where the player calls the colour marks by names of their own.
+pub fn render_color_names(app: &mut App, ctx: &egui::Context) {
+    if !app.naming_colors {
+        return;
     }
+    let t = app.i18n;
+    let mut done = false;
+    let title = tr!("Названия цветов", "Names of the colours", "颜色名称");
+    let open = super::windows::dialog(ctx, "color_names", title, 320.0, |ui, _| {
+        // As tall as a field from the start, so the dot before it is level with it.
+        ui.spacing_mut().interact_size.y = 30.0;
+        for color in ModColor::ALL {
+            ui.horizontal(|ui| {
+                ui.add(svg_icon(ICON_DOT, Vec2::splat(12.0), color_of(color)));
+                let mut name = app.notes.color_name(color).unwrap_or_default().to_string();
+                let field = egui::TextEdit::singleline(&mut name)
+                    .hint_text(t.get(color.key()))
+                    .margin(egui::Margin::symmetric(8, 6))
+                    .char_limit(30)
+                    .desired_width(f32::INFINITY);
+                if ui.add(field).changed() {
+                    app.name_color(color, &name);
+                }
+            });
+        }
+        ui.add_space(6.0);
+        done |= primary_button(ui, tr!("Готово", "Done", "完成")).clicked();
+    });
+    app.naming_colors = open && !done;
 }
 
 /// What the chosen order of the available list sorts a mod by, for a muted tag in its row.
@@ -506,13 +580,14 @@ const SIDE_DETAILS_W: f32 = 320.0;
 
 /// The mod's details on the right, as a strip the full height of the tab, when the window
 /// is wide enough for it and both lists; otherwise (or after its close button) as a card
-/// under the active list.
+/// under the active list. Neither while they are in a window of their own.
 fn render_mods_view_inner(app: &mut App, ui: &mut Ui) {
+    let detached = app.ui_prefs.card_window;
     let side = app.is_details_panel_visible
         && app.ui_prefs.details_side
         && ui.available_width() >= NARROW_MODS + SIDE_DETAILS_W;
-    if !side {
-        render_mods_main(app, ui, false);
+    if detached || !side {
+        render_mods_main(app, ui, detached);
         return;
     }
     egui::Panel::right("mod_details_side")
@@ -530,7 +605,7 @@ fn render_mods_view_inner(app: &mut App, ui: &mut Ui) {
         // scrolls inside it.
         .show(ui, |ui| {
             unclip_edges(ui);
-            render_mod_details_panel(app, ui, true)
+            super::mod_card::render_card(app, ui, true)
         });
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
         unclip_edges(ui);
@@ -902,8 +977,8 @@ fn render_dependency_details(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Toolbar, filters and the two lists. `side`: the details are in the strip on the right,
-/// so the active list gets no card under it.
+/// Toolbar, filters and the two lists. `side`: the details are in the strip on the right or in
+/// their own window, so the active list gets no card under it.
 fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
     let t = app.i18n;
     // The tab's own width, taken before anything is drawn: a row that comes out too wide
@@ -1049,7 +1124,6 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
                     3 => app.check_mod_updates(),
                     _ => {
                         app.is_details_panel_visible = true;
-                        app.is_details_panel_collapsed = false;
                     }
                 }
             }
@@ -1132,6 +1206,7 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
         app.ignore_duplicate(&id);
     }
 
+    super::view_updated::updated_line(app, ui);
     render_version_issues(app, ui);
 
     // Narrow window: one list at a time, with a switch between them; the "Filters" button
@@ -1233,7 +1308,7 @@ fn render_active_panel(app: &mut App, ui: &mut Ui, details_fit: bool, card: bool
                 // A panel has the height its content had in the last frame: without this the
                 // scroll area would fit itself into that, and the card would never grow.
                 .min_scrolled_height(max_h - 24.0)
-                .show(ui, |ui| render_mod_details_panel(app, ui, false));
+                .show(ui, |ui| super::mod_card::render_card(app, ui, false));
         });
     }
     egui::CentralPanel::default()
@@ -1440,7 +1515,7 @@ fn finish_row(ui: &mut Ui, left: &Ui, split: &RowSplit) -> egui::Rect {
 /// the current font. Rows of different heights make a long list shake at its end:
 /// `show_rows` works from one height for all rows, so the list's length would change with
 /// the rows in view, the scroll position be clamped, other rows come into view, and so on.
-fn row_content_height(ui: &Ui) -> f32 {
+pub(crate) fn row_content_height(ui: &Ui) -> f32 {
     badge_height(ui).max(24.0).ceil()
 }
 
@@ -1694,7 +1769,7 @@ fn translation_badge(
 }
 
 /// A mod name cut to `max` characters with "…" (for button labels).
-fn short_name(name: &str, max: usize) -> String {
+pub(super) fn short_name(name: &str, max: usize) -> String {
     if name.chars().count() <= max {
         name.to_string()
     } else {
@@ -1778,7 +1853,7 @@ fn render_category_filter(app: &mut App, ui: &mut Ui, toggle_drawn: bool) {
     }
 
     let mut update_all = false;
-    let mut delete_color: Option<crate::mod_colors::ModColor> = None;
+    let mut delete_color: Option<ModColor> = None;
     // Mods SteamCMD can update (the Steam client updates its own subscriptions).
     let updatable = if app.steamcmd_active() {
         app.steamcmd_updatable_ids().len()
@@ -1955,11 +2030,10 @@ fn render_category_filter(app: &mut App, ui: &mut Ui, toggle_drawn: bool) {
                 // Colour marks: a chip per colour in use; right-click deletes the whole group.
                 for (color, n) in &colors {
                     let selected = app.color_filter.contains(color);
-                    let [r, g, b] = color.rgb();
                     let resp = chip(
                         ui,
-                        Some((ICON_DOT, Color32::from_rgb(r, g, b))),
-                        t.get(color.key()),
+                        Some((ICON_DOT, color_of(*color))),
+                        color_name(&app.notes, *color, t),
                         *n,
                         selected,
                     )
@@ -1988,6 +2062,10 @@ fn render_category_filter(app: &mut App, ui: &mut Ui, toggle_drawn: bool) {
                             ui.close();
                         }
                     });
+                }
+                if small_button(ui, name_colors_label(), ButtonStyle::Secondary).clicked() {
+                    app.naming_colors = true;
+                    ui.close();
                 }
             });
         }
@@ -2083,7 +2161,7 @@ fn apply_category_actions(app: &mut App, toggle: Option<(String, ModCategory)>, 
 
 /// Helper function to draw a distinctive mod icon badge or real image
 /// "Steam" (Workshop) or "Local" badge with its icon.
-fn origin_badge(ui: &mut Ui, origin: ModOrigin) {
+pub(super) fn origin_badge(ui: &mut Ui, origin: ModOrigin) {
     let (icon, text, color) = match origin {
         ModOrigin::Workshop => (ICON_STATUS_WORKSHOP, "Steam", THEME.accent_info),
         ModOrigin::Local => (ICON_STATUS_LOCAL, "Local", THEME.text_muted),
@@ -2103,7 +2181,7 @@ fn origin_icon(ui: &mut Ui, origin: ModOrigin, t: crate::i18n::I18n) {
 
 /// Icon, background and foreground for a mod without a preview image:
 /// shield for protected content, otherwise the icon of its strongest category.
-fn mod_fallback_icon(
+pub(super) fn mod_fallback_icon(
     is_protected: bool,
     category: Option<ModCategory>,
 ) -> (egui::ImageSource<'static>, Color32, Color32) {
@@ -2205,7 +2283,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
         }
     });
     if open_history {
-        app.open_history();
+        app.history = true;
     }
     if move_selected != 0 {
         // The selection may come from the left list, where IDs keep the case of
@@ -2226,9 +2304,9 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
     let mut move_up_idx = None;
     let mut move_down_idx = None;
     let mut pin_place_id: Option<String> = None;
-    let mut color_set: Option<(Vec<String>, Option<crate::mod_colors::ModColor>)> = None;
+    let mut mark_action: Option<MarkAction> = None;
     let mut forget_order_id: Option<String> = None;
-    let mut restore_id: Option<String> = None;
+    let mut restore = None;
     let mut deactivate_idx = None;
     let mut enable_dep_id = None;
     let mut download_dep_ws_id = None;
@@ -2355,7 +2433,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                 {
                                     origin_icon(ui, m.origin, t);
                                 }
-                                color_dot(ui, app.mod_colors.get(&pkg_id.to_lowercase()).copied(), t);
+                                color_dot(ui, app.mod_colors.get(&pkg_id.to_lowercase()).copied(), &app.notes, t);
 
                                 // Mod Name (selectable)
                                 let name_text = egui::RichText::new(display_name)
@@ -2529,7 +2607,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                             &mut cat_reset,
                                         );
                                     }
-                                    color_context_menu(
+                                    marks_context_menu(
                                         ui,
                                         t,
                                         &ModLists {
@@ -2540,15 +2618,12 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                         },
                                         pkg_id,
                                         app.mod_colors.get(&pkg_id.to_lowercase()).copied(),
-                                        &mut color_set,
+                                        &app.notes,
+                                        &mut mark_action,
                                     );
-                                    restore_version_item(
-                                        ui,
-                                        t,
-                                        app.mod_versions.get(&pkg_id.to_lowercase()),
-                                        pkg_id,
-                                        &mut restore_id,
-                                    );
+                                    if let Some(m) = mod_info_opt {
+                                        super::view_updated::versions_submenu(&app.updated, ui, m, &mut restore);
+                                    }
                                     remove_mods_items(
                                         ui,
                                         t,
@@ -2565,6 +2640,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                     );
                                 });
 
+                                note_mark(ui, app.notes.of(pkg_id));
                                 // Badges: Core, categories, version, "not on disk"
                                 if is_protected {
                                     tag_if_fits(ui, "Core", THEME.accent_amber);
@@ -2900,11 +2976,11 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
         app.subscribe_steam_mod(&ws_id);
     }
     apply_category_actions(app, cat_toggle, cat_reset);
-    if let Some((ids, color)) = color_set {
-        app.set_mod_color(&ids, color);
+    if let Some(action) = mark_action {
+        action.run(app);
     }
-    if let Some(id) = restore_id {
-        app.ask_restore_version(&id);
+    if let Some((id, version)) = restore {
+        app.ask_restore_version(&id, version);
     }
 
     if let Some(req_id) = enable_dep_id {
@@ -3000,8 +3076,8 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
     let mut cat_toggle: Option<(String, ModCategory)> = None;
     let mut cat_reset: Option<String> = None;
     let mut download_dep_ws_id: Option<String> = None;
-    let mut color_set: Option<(Vec<String>, Option<crate::mod_colors::ModColor>)> = None;
-    let mut restore_id: Option<String> = None;
+    let mut mark_action: Option<MarkAction> = None;
+    let mut restore = None;
     let steamcmd_active = app.steamcmd_active();
 
     app.sort_inactive(&mut visible_mods);
@@ -3070,7 +3146,12 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                     if !is_official_content(m, game_data.as_deref()) {
                                         origin_icon(ui, m.origin, t);
                                     }
-                                    color_dot(ui, app.mod_colors.get(&m.package_id.to_lowercase()).copied(), t);
+                                    color_dot(
+                                        ui,
+                                        app.mod_colors.get(&m.package_id.to_lowercase()).copied(),
+                                        &app.notes,
+                                        t,
+                                    );
 
                                     let name_text = egui::RichText::new(&m.name).color(THEME.text_primary).size(13.0);
                                     let name_resp =
@@ -3187,7 +3268,7 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                                 &mut cat_reset,
                                             );
                                         }
-                                        color_context_menu(
+                                        marks_context_menu(
                                             ui,
                                             t,
                                             &ModLists {
@@ -3198,15 +3279,10 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                             },
                                             &pkg_id_ctx,
                                             app.mod_colors.get(&pkg_id_ctx.to_lowercase()).copied(),
-                                            &mut color_set,
+                                            &app.notes,
+                                            &mut mark_action,
                                         );
-                                        restore_version_item(
-                                            ui,
-                                            t,
-                                            app.mod_versions.get(&pkg_id_ctx.to_lowercase()),
-                                            &pkg_id_ctx,
-                                            &mut restore_id,
-                                        );
+                                        super::view_updated::versions_submenu(&app.updated, ui, m, &mut restore);
                                         remove_mods_items(
                                             ui,
                                             t,
@@ -3223,6 +3299,7 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                         );
                                     });
 
+                                    note_mark(ui, app.notes.of(&m.package_id));
                                     relation_badge(ui, relation, t);
                                     category_badges(ui, &m.categories, t, 2);
                                     dlc_badges(ui, m, &app.all_mods, t);
@@ -3372,11 +3449,11 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
         app.subscribe_steam_mod(&ws_id);
     }
     apply_category_actions(app, cat_toggle, cat_reset);
-    if let Some((ids, color)) = color_set {
-        app.set_mod_color(&ids, color);
+    if let Some(action) = mark_action {
+        action.run(app);
     }
-    if let Some(id) = restore_id {
-        app.ask_restore_version(&id);
+    if let Some((id, version)) = restore {
+        app.ask_restore_version(&id, version);
     }
     if let Some(sort) = new_sort {
         app.set_inactive_sort(sort);
@@ -3392,324 +3469,98 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
     app.warn_no_version(&enabled);
 }
 
-/// Mod details panel at the bottom of the right column.
-/// The selected mod's details (or the summary). `side`: drawn in the strip on the right,
-/// where the close button moves them back under the active list.
-fn render_mod_details_panel(app: &mut App, ui: &mut Ui, side: bool) {
-    let selected_opt = app.selected_mod_id.as_ref().and_then(|sel_id| {
-        app.all_mods
-            .iter()
-            .find(|m| m.package_id.eq_ignore_ascii_case(sel_id))
-            .cloned()
-    });
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+    use crate::ui::test_screen::Screen;
 
-    let frame = egui::Frame {
-        inner_margin: egui::Margin::same(12),
-        outer_margin: egui::Margin::ZERO,
-        corner_radius: CornerRadius::same(6),
-        fill: THEME.bg_dark,
-        stroke: Stroke::new(1.0_f32, THEME.border_subtle),
-        shadow: egui::epaint::Shadow::NONE,
-    };
+    fn app_with_mods() -> App {
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        app.notes = Notes::default();
+        app.all_mods = ["note.on", "note.off"]
+            .map(|id| ModInfo {
+                package_id: id.into(),
+                name: id.into(),
+                name_lower: id.into(),
+                ..Default::default()
+            })
+            .to_vec();
+        app.rebuild_mod_index();
+        app.active_mods = vec!["note.on_steam".into()];
+        app
+    }
 
-    let card = frame.show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        if side {
-            // The strip on the right: the card reaches the bottom of the tab.
-            ui.set_min_height(ui.available_height());
+    #[test]
+    fn a_note_is_written_in_the_card_and_found_in_both_lists() {
+        let mut app = app_with_mods();
+        let mut screen = Screen::new(1200.0, 800.0, 1.0);
+        for (id, note) in [("note.on", "Раса Кирин"), ("note.off", "проверить КИРИНОВ")] {
+            app.write_note(id);
+            screen.draw(|ui| render_mods_view(&mut app, ui));
+            screen.write(note, |ui| render_mods_view(&mut app, ui));
+            assert_eq!(app.notes.of(id), Some(note));
+            assert!(screen.shows(note), "in the card");
         }
-        ui.spacing_mut().item_spacing.y = 8.0;
-        // Header: icon + title (click collapses), close button on the right
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let title = if selected_opt.is_some() {
-                app.i18n.get(TranslationKey::ModsDetailsTitle)
-            } else {
-                app.i18n.get(TranslationKey::ModsSummaryHeader)
-            };
-            ui.add(svg_icon(
-                if selected_opt.is_some() { ICON_INFO } else { ICON_CHECK_ALL },
-                Vec2::splat(16.0),
-                THEME.accent_cyan,
-            ));
-            let title_resp = ui
-                .add(
-                    egui::Label::new(egui::RichText::new(title).color(THEME.text_primary).size(13.0).strong())
-                        .sense(egui::Sense::click()),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            if title_resp.clicked() {
-                app.is_details_panel_collapsed = !app.is_details_panel_collapsed;
-            }
+        assert_eq!(
+            app.notes.of("note.on_steam"),
+            Some("Раса Кирин"),
+            "the other copy of the mod"
+        );
+        assert_eq!(
+            Notes::load(&crate::mod_notes::path()).of("note.off"),
+            app.notes.of("note.off")
+        );
 
-            // Close button [✕]: the strip on the right goes back to the card under the list;
-            // the card hides. The card can move to the right again.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let close_hint = if side {
-                    app.i18n.get(TranslationKey::ModsDetailsToBottom)
-                } else {
-                    app.i18n.get(TranslationKey::ModsHideInfoPanel)
+        app.active_search_query = "кирин".into();
+        app.mod_search_query = "Кирин".into();
+        assert_eq!(app.visible_active_rows(), [0]);
+        assert_eq!(app.visible_available_rows(), (1, vec![1]));
+        app.active_search_query = "проверить".into();
+        assert!(app.visible_active_rows().is_empty());
+    }
+
+    #[test]
+    fn the_menu_of_a_mod_writes_its_note_and_names_the_colours() {
+        let mut app = app_with_mods();
+        app.notes.name_color(ModColor::Red, "Races");
+        let t = app.i18n;
+        let mut screen = Screen::new(640.0, 480.0, 1.0);
+        let mut chosen = None;
+        let mut click = |app: &mut App, path: &[&str]| {
+            let mut menu = |ui: &mut Ui| {
+                let lists = ModLists {
+                    selected: &app.selected_mod_ids,
+                    active: &app.active_mods,
+                    all: &app.all_mods,
+                    index: &app.mod_index,
                 };
-                if icon_button(ui, ICON_CLOSE, Vec2::new(14.0, 14.0), THEME.text_muted)
-                    .on_hover_text(close_hint)
-                    .clicked()
-                {
-                    if side {
-                        app.ui_prefs.details_side = false;
-                        let _ = app.ui_prefs.save();
-                    } else {
-                        app.is_details_panel_visible = false;
-                    }
-                }
-                if !side
-                    && small_button(ui, app.i18n.get(TranslationKey::ModsDetailsToSide), ButtonStyle::Secondary)
-                        .on_hover_text(app.i18n.get(TranslationKey::ModsDetailsToSideHint))
-                        .clicked()
-                {
-                    app.ui_prefs.details_side = true;
-                    let _ = app.ui_prefs.save();
-                }
-            });
-        });
-
-        // If collapsed: only show one-line summary
-        if app.is_details_panel_collapsed {
-            return;
-        }
-
-        ui.add_space(4.0);
-
-        if let Some(m) = selected_opt {
-            let is_protected = is_protected_package_id(&m.package_id);
-
-            ui.horizontal(|ui| {
-                // Large Preview Image
-                let tex_key = m.package_id.to_lowercase();
-                if !app.mod_textures.contains_key(&tex_key) {
-                    if let Some(ref path) = m.preview_path {
-                        let _ = app.icon_tx.send((tex_key.clone(), path.clone()));
-                        app.mod_textures.insert(tex_key.clone(), None);
-                    }
-                }
-
-                if let Some(Some(tex)) = app.mod_textures.get(&tex_key) {
-                    // Show actual image
-                    ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(64.0, 64.0)));
-                } else {
-                    // Fallback block if no image or loading
-                    let (icon, bg_col, fg_col) =
-                        mod_fallback_icon(is_protected, m.categories.first().copied());
-
-                    let frame = egui::Frame {
-                        inner_margin: egui::Margin::ZERO,
-                        outer_margin: egui::Margin::ZERO,
-                        corner_radius: CornerRadius::same(6),
-                        fill: bg_col,
-                        stroke: Stroke::new(1.0_f32, fg_col.linear_multiply(0.4)),
-                        shadow: egui::epaint::Shadow::NONE,
-                    };
-                    frame.show(ui, |ui| {
-                        ui.allocate_ui(egui::vec2(64.0, 64.0), |ui| {
-                            ui.centered_and_justified(|ui| {
-                                ui.add(svg_icon(icon, Vec2::splat(32.0), fg_col));
-                            });
-                        });
-                    });
-                }
-
-                // Text column: exactly the width left of the card, so every line wraps
-                // inside it instead of running past the edge in a narrow window.
-                let text_width = ui.available_width().max(120.0);
-                ui.allocate_ui_with_layout(
-                    Vec2::new(text_width, 0.0),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
-                    ui.set_max_width(text_width);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&m.name).color(THEME.text_primary).size(14.0).strong(),
-                        )
-                        .wrap(),
-                    );
-
-            // Badges, categories and the Folder / Steam buttons: one row that wraps when narrow.
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                if is_protected {
-                    icon_badge(ui, ICON_SHIELD, app.i18n.get(TranslationKey::ModsBadgeProtected), Color32::from_rgb(107, 33, 168).linear_multiply(0.4), Color32::from_rgb(192, 132, 252));
-                }
-                origin_badge(ui, m.origin);
-                if !m.package_id.to_lowercase().starts_with("ludeon.rimworld") {
-                    if m.categories.is_empty() {
-                        ui.label(
-                            egui::RichText::new(app.i18n.get(TranslationKey::CategoriesNone))
-                                .color(THEME.text_muted)
-                                .size(12.0),
-                        );
-                    } else {
-                        category_badges(ui, &m.categories, app.i18n, usize::MAX);
-                    }
-                    if app.category_overrides.contains_key(&m.package_id.to_lowercase()) {
-                        ui.label(
-                            egui::RichText::new(format!("({})", app.i18n.get(TranslationKey::CategoriesManual)))
-                                .color(THEME.text_muted)
-                                .size(12.0),
-                        );
-                    }
-                }
-                if small_button(ui, app.i18n.get(TranslationKey::ModsBtnFolder), ButtonStyle::Secondary).clicked() {
-                    open_external(&m.dir_path);
-                }
-                if let Some(steam_id) = workshop_id_of(&m) {
-                    if small_button(ui, "Workshop", ButtonStyle::Secondary).clicked() {
-                        open_in_workshop_tab(ui.ctx(), &steam_id);
-                    }
-                }
-            });
-
-            // Package ID and author, each on its own line (a long author list wraps on its own).
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("Package ID: {}", m.package_id))
-                        .color(Color32::from_rgb(245, 158, 11))
-                        .monospace()
-                        .size(12.0),
-                )
-                .wrap(),
-            );
-            if !m.author.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(app.i18n.get(TranslationKey::ModsAuthor).replace("{}", &m.author))
-                            .color(THEME.text_muted)
-                            .size(12.0),
-                    )
-                    .wrap(),
-                );
+                marks_context_menu(ui, t, &lists, "note.off", None, &app.notes, &mut chosen);
+            };
+            screen.draw(&mut menu);
+            for item in path {
+                let at = screen.text(item).center();
+                screen.click(at, &mut menu);
             }
+            chosen.take().expect("something was chosen").run(app);
+        };
+        click(&mut app, &[tr!("Заметка…", "Note…", "备注…")]);
+        assert!(app.focus_note && app.selected_mod_id.as_deref() == Some("note.off"));
+        let colour = t.get(TranslationKey::ModsCtxColor);
+        click(&mut app, &[colour, "●  Races"]);
+        assert_eq!(app.mod_color("note.off"), Some(ModColor::Red));
+        app.set_mod_color(&["note.off".into()], None);
+        click(&mut app, &[colour, name_colors_label()]);
+        assert!(app.naming_colors);
 
-            // Dependencies list
-            let mut dep_download_ws_id = None;
-            if !m.dependencies.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                    ui.label(egui::RichText::new(app.i18n.get(TranslationKey::ModsDependencies)).color(THEME.text_muted).size(12.0));
-                    for dep in &m.dependencies {
-                        let installed = app.find_mod(dep);
-                        let label = installed
-                            .map(|im| im.name.as_str())
-                            .or_else(|| {
-                                app.workshop_index
-                                    .as_ref()
-                                    .and_then(|idx| idx.name_for_package(dep))
-                            })
-                            .unwrap_or(dep.as_str());
-                        if installed.is_some() {
-                            badge(ui, label, THEME.bg_dark, THEME.text_secondary).on_hover_text(dep);
-                        } else {
-                            tag(ui, label, THEME.accent_rose).on_hover_text(dep);
-                            if let Some(ws_id) = app.workshop_id_for(dep, None, None) {
-                                if small_button_if(
-                                    ui,
-                                    !app.steam_busy(),
-                                    app.i18n.get(TranslationKey::ModsDepDownload),
-                                    ButtonStyle::Secondary,
-                                )
-                                .on_hover_text(format!("{label} (#{ws_id})"))
-                                    .clicked()
-                                {
-                                    dep_download_ws_id = Some(ws_id);
-                                }
-                            }
-                        }
-                    }
-                });
-            }
-            if let Some(ws_id) = dep_download_ws_id {
-                app.subscribe_steam_mod(&ws_id);
-            }
-
-            // Description box (the card under the list: a small scrolling box next to the
-            // preview; the strip on the right: below, full width, see after this block)
-            if !side && !m.description.is_empty() {
-                egui::ScrollArea::vertical()
-                    .id_salt("mod_desc_scroll")
-                    .max_height(60.0)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&m.description)
-                                    .color(THEME.text_secondary)
-                                    .size(12.0),
-                            )
-                            .wrap(),
-                        );
-                    });
-            }
-                }); // close text column
-            }); // close horizontal
-
-            if side {
-                // The notes take their own height, up to a half: the description is below.
-                egui::ScrollArea::vertical()
-                    .id_salt("mod_notes_scroll")
-                    .auto_shrink([false, true])
-                    .max_height((ui.available_height() * 0.5).max(80.0))
-                    .show(ui, |ui| super::view_content::mod_notes(app, ui, &m));
-            } else {
-                super::view_content::mod_notes(app, ui, &m);
-            }
-
-            // The strip on the right: the description takes the rest of the height, full width.
-            if side && !m.description.is_empty() {
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("mod_desc_side_scroll")
-                    .auto_shrink([false, false])
-                    .max_height(ui.available_height().max(80.0))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&m.description)
-                                    .color(THEME.text_secondary)
-                                    .size(13.0),
-                            )
-                            .wrap(),
-                        );
-                    });
-            }
-        } else {
-            // No mod selected: counts + reminder ("Mod list summary")
-            let available = app.all_mods.len().saturating_sub(app.active_mods.len());
-            let incompatible = app.dependency_report.incompatible_count();
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                ui.label(
-                    egui::RichText::new(tr!("Активно: {}", "{} active", "已启用 {}", app.active_mods.len()))
-                        .color(THEME.text_secondary)
-                        .size(12.0),
-                );
-                ui.label(egui::RichText::new(tr!("Доступно: {}", "{} available", "可用 {}", available)).color(THEME.text_secondary).size(12.0));
-                if incompatible > 0 {
-                    ui.label(
-                        egui::RichText::new(tr!("Несовместимых: {}", "{} incompatible", "不兼容 {}", incompatible))
-                            .color(THEME.accent_rose)
-                            .size(12.0),
-                    );
-                }
-            });
-            ui.label(
-                egui::RichText::new(tr!(
-                    "Проверьте совместимость и сохраните порядок перед игрой. Нажмите на мод, чтобы увидеть подробности.",
-                    "Review compatibility and save your order before playing. Click a mod for details.", "运行游戏前请检查兼容性并保存排序。点击模组查看详情。"
-                ))
-                .color(THEME.text_muted)
-                .size(12.0),
-            );
-        }
-    });
-    let rect = card.response.rect;
-    ui.ctx().data_mut(|d| d.insert_temp(details_rect_id(), rect));
+        let done = tr!("Готово", "Done", "完成");
+        screen.draw(|ui| render_color_names(&mut app, ui.ctx()));
+        assert!(screen.shows("Races") && screen.shows(t.get(ModColor::Blue.key())));
+        let at = screen.text(done).center();
+        screen.click(at, |ui| render_color_names(&mut app, ui.ctx()));
+        assert!(!app.naming_colors);
+    }
 }
 
 #[cfg(test)]

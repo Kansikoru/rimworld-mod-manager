@@ -347,6 +347,43 @@ fn resolve_for_containment(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Writes a zip whole or not at all; `fill` gets a function that adds a file to it.
+pub fn write_zip<T>(
+    target: &Path,
+    fill: impl FnOnce(&mut dyn FnMut(&str, &[u8]) -> Result<(), String>) -> Result<T, String>,
+) -> Result<T, String> {
+    let told = |e: &dyn std::fmt::Display| e.to_string();
+    if let Some(dir) = target.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| told(&e))?;
+    }
+    let tmp = target.with_extension("zip.tmp");
+    let write = || {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&tmp).map_err(|e| told(&e))?);
+        let packed = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let done = fill(&mut |name, bytes| {
+            zip.start_file(name, packed).map_err(|e| told(&e))?;
+            zip.write_all(bytes).map_err(|e| told(&e))
+        })?;
+        zip.finish().map_err(|e| told(&e))?;
+        std::fs::rename(&tmp, target).map_err(|e| told(&e))?;
+        Ok(done)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Writes a small file of the program's own: whole or not at all, but without waiting for the
+/// disk as `write_atomic` does, since it may be written again at every key pressed.
+pub fn save_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(value).map_err(io::Error::other)?)?;
+    std::fs::rename(&tmp, path)
+}
+
 /// Writes the file through a unique temporary file next to it, flushes to disk (`sync_all`),
 /// and atomically renames it into place. A crash, full disk, or concurrent writer never
 /// leaves a truncated file behind.

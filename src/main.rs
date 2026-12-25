@@ -4,22 +4,8 @@ use eframe::egui;
 use rimworld_mod_manager::app::App;
 use rimworld_mod_manager::fonts::setup_custom_fonts;
 use rimworld_mod_manager::steam::helper::{helper_main, HELPER_ARG};
+use rimworld_mod_manager::ui::app_icon::Icon;
 use rimworld_mod_manager::ui::theme::{apply_theme, set_theme};
-
-fn load_app_icon() -> Option<egui::IconData> {
-    let icon_bytes = include_bytes!("../assets/icon.png");
-    if let Ok(img) = image::load_from_memory_with_format(icon_bytes, image::ImageFormat::Png) {
-        let rgba = img.to_rgba8();
-        let (width, height) = rgba.dimensions();
-        Some(egui::IconData {
-            rgba: rgba.into_raw(),
-            width,
-            height,
-        })
-    } else {
-        None
-    }
-}
 
 fn main() {
     // Panics are logged to %LOCALAPPDATA%\RimWorldModManager\crash_log.txt (appended),
@@ -60,16 +46,15 @@ fn main() {
 
     // The screenshot mode (see `promo_screenshot`) draws its picture off screen: no window over
     // the user's work, no focus taken, nothing on the taskbar.
-    if std::env::var_os("RWMM_SCREENSHOT").is_some_and(|p| !p.is_empty()) {
+    if rimworld_mod_manager::app::taking_picture() {
         viewport = viewport
             .with_position([-10_000.0, -10_000.0])
             .with_active(false)
             .with_taskbar(false);
     }
 
-    if let Some(icon) = load_app_icon() {
-        viewport = viewport.with_icon(icon);
-    }
+    let prefs = rimworld_mod_manager::ui_prefs::UiPrefs::load();
+    viewport = viewport.with_icon(Icon::chosen(&prefs).data());
 
     // VSync on and hardware acceleration where available are eframe's defaults.
     let native_options = eframe::NativeOptions {
@@ -80,13 +65,15 @@ fn main() {
     let result = eframe::run_native(
         "RimWorld Mod & Load Order Manager",
         native_options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
+            if rimworld_mod_manager::platform::shows_one_window() {
+                cc.egui_ctx.set_embed_viewports(true);
+            }
             // Always dark, whatever the Windows theme; styles are set once here (and again
             // when the theme is changed in Settings), not every frame.
-            let prefs = rimworld_mod_manager::ui_prefs::UiPrefs::load();
             cc.egui_ctx.set_theme(egui::Theme::Dark);
-            set_theme(prefs.theme, prefs.accent);
+            set_theme(prefs.colors());
             rimworld_mod_manager::ui::seasons::set(prefs.season_shown());
             apply_theme(&cc.egui_ctx);
             setup_custom_fonts(&cc.egui_ctx, &prefs);

@@ -121,7 +121,7 @@ impl App {
                     "Сейв восстановлен под именем «{}»",
                     "The save is back as \"{}\"",
                     "存档已恢复为“{}”",
-                    name
+                    crate::saves::shown_name(&name)
                 )
             }
             Err(e) => tr!(

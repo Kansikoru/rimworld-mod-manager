@@ -14,6 +14,12 @@ pub const WAYLITH_EXE: &str = "RimWorld";
 pub const STEAM_API_LIB: &str = "libsteam_api.so";
 pub const CASE_INSENSITIVE_PATHS: bool = false;
 
+/// Steam Deck's Game Mode has one window at a time on the screen, whichever comes up last.
+pub fn shows_one_window() -> bool {
+    std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|name| name.eq_ignore_ascii_case("gamescope"))
+        || std::env::var_os("GAMESCOPE_WAYLAND_DISPLAY").is_some()
+}
+
 /// A started program (the game, `steam -applaunch`) is waited for in a thread of its own.
 /// Otherwise its process stays as a zombie after it ends, for as long as this app runs: it
 /// still looks like a running game, and Steam keeps showing the game as "Stopping".

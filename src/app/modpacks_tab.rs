@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// The mods of a modpack or a save that are not on disk (`App::missing_mods`).
+#[derive(Debug, Default)]
+pub struct MissingMods {
+    pub total: usize,
+    /// Workshop IDs of the ones that can be downloaded.
+    pub items: Vec<String>,
+    /// How many have a Workshop page no more: removed or hidden by their authors.
+    pub gone: usize,
+    /// The ones with no link, to look for by name (a DLC has no link either and isn't here).
+    pub wanted: Vec<crate::name_search::Wanted>,
+}
+
 /// State of the Modpacks tab.
 pub struct ModpacksState {
     /// Mod sets from the game's ModLists folder (F4), by name.
@@ -106,11 +118,9 @@ impl App {
             let own = crate::modlist_images::load_image(&dir, &list.name);
             let custom = own.is_some();
             let img = own.unwrap_or_else(|| crate::modlist_images::placeholder(&list.name));
-            let size = [img.width() as usize, img.height() as usize];
-            let color = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
             let tex = ctx.load_texture(
                 format!("modlist_picture/{}", list.name),
-                color,
+                crate::icon_cache::to_color_image(&img),
                 egui::TextureOptions::LINEAR,
             );
             self.modpacks.pictures.insert(list.name.clone(), (tex, custom));
@@ -372,46 +382,20 @@ impl App {
         list.ids.iter().filter(|id| self.find_mod(id).is_none()).count()
     }
 
-    /// Workshop IDs of the set's mods that are not on disk (local mods and DLC have none).
-    pub fn modlist_missing_workshop_ids(&self, list: &crate::modlists::ModList) -> Vec<String> {
-        let mut ids: Vec<String> = list
-            .ids
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| self.find_mod(id).is_none())
-            .filter_map(|(i, id)| self.workshop_id_for(id, list.steam_id(id), list.names.get(i).map(String::as_str)))
-            .filter(|ws| !self.workshop_item_gone(ws))
-            .collect();
-        ids.sort();
-        ids.dedup();
-        ids
-    }
-
-    /// F6: subscribes to every missing mod of the set that has a Workshop ID, in one
-    /// Steam session in the background. Steam downloads them; then the user rescans.
-    pub fn subscribe_modlist_missing(&mut self, name: &str) {
-        if self.steam_busy() {
-            return;
+    /// The mods of a modpack or a save that are not on disk, and where they can be had.
+    pub fn missing_mods<'a>(&self, mods: impl Iterator<Item = crate::modlists::ListedMod<'a>>) -> MissingMods {
+        let mut out = MissingMods::default();
+        for m in mods.filter(|m| self.find_mod(m.id).is_none()) {
+            out.total += 1;
+            match self.workshop_id_for(m.id, m.steam_id, m.name) {
+                Some(item) if self.workshop_item_gone(&item) => out.gone += 1,
+                Some(item) => out.items.push(item),
+                None => out.wanted.extend(self.wanted(m.id, m.steam_id, m.name)),
+            }
         }
-        let Some(list) = self.modpacks.lists.iter().find(|l| l.name == name) else {
-            return;
-        };
-        let ids = self.modlist_missing_workshop_ids(list);
-        self.subscribe_workshop_ids(ids);
-    }
-
-    /// The set's missing mods that have no Workshop link (`only`: just this one).
-    pub fn modlist_wanted(
-        &self,
-        list: &crate::modlists::ModList,
-        only: Option<&str>,
-    ) -> Vec<crate::name_search::Wanted> {
-        list.ids
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| only.is_none_or(|o| o.eq_ignore_ascii_case(id)))
-            .filter_map(|(i, id)| self.wanted(id, list.steam_id(id), list.names.get(i).map(String::as_str)))
-            .collect()
+        out.items.sort();
+        out.items.dedup();
+        out
     }
 
     // ----- Mod settings kept with a modpack (`modlist_settings.rs`) -----
@@ -821,125 +805,77 @@ impl App {
             return;
         };
         let t = self.i18n;
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-        let mut submit = false;
-        let title = match &dialog {
-            ModListDialog::SaveAs { .. } => t.get(TranslationKey::SetsDialogSaveTitle),
-            ModListDialog::Rename { .. } => t.get(TranslationKey::SetsDialogRenameTitle),
-            ModListDialog::Delete { .. } => t.get(TranslationKey::SetsDialogDeleteTitle),
-            ModListDialog::Collection { .. } => t.get(TranslationKey::SetsDialogCollectionTitle),
+        let (title, button, style) = match &dialog {
+            ModListDialog::SaveAs { .. } => (
+                TranslationKey::SetsDialogSaveTitle,
+                TranslationKey::SetsBtnSave,
+                ButtonStyle::Primary,
+            ),
+            ModListDialog::Rename { .. } => (
+                TranslationKey::SetsDialogRenameTitle,
+                TranslationKey::SetsBtnRename,
+                ButtonStyle::Primary,
+            ),
+            ModListDialog::Delete { .. } => (
+                TranslationKey::SetsDialogDeleteTitle,
+                TranslationKey::SetsBtnDelete,
+                ButtonStyle::Danger,
+            ),
+            ModListDialog::Collection { .. } => (
+                TranslationKey::SetsDialogCollectionTitle,
+                TranslationKey::SetsBtnImport,
+                ButtonStyle::Primary,
+            ),
         };
-
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_width(400.0);
-                match &mut dialog {
-                    ModListDialog::SaveAs { name, error } | ModListDialog::Rename { name, error, .. } => {
-                        ui.label(t.get(TranslationKey::SetsNameLabel));
-                        let field = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                        if ui.memory(|m| m.focused().is_none()) {
-                            field.request_focus();
-                        }
-                        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit = true;
-                        }
-                        if let Some(e) = error {
-                            ui.label(egui::RichText::new(e.as_str()).color(THEME.accent_rose).size(12.0));
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(t.get(TranslationKey::SetsHint))
-                                    .color(THEME.text_muted)
-                                    .size(12.0),
-                            )
-                            .wrap(),
-                        );
-                    }
-                    ModListDialog::Delete { name } => {
-                        ui.add(egui::Label::new(fmt(t.get(TranslationKey::SetsDialogDeleteBody), &[name])).wrap());
-                    }
-                    ModListDialog::Collection { url, error } => {
-                        ui.label(t.get(TranslationKey::SetsCollectionLabel));
-                        let field = ui.add(egui::TextEdit::singleline(url).desired_width(f32::INFINITY));
-                        if ui.memory(|m| m.focused().is_none()) {
-                            field.request_focus();
-                        }
-                        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            submit = true;
-                        }
-                        if let Some(e) = error {
-                            ui.label(egui::RichText::new(e.as_str()).color(THEME.accent_rose).size(12.0));
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(t.get(TranslationKey::SetsCollectionHint))
-                                    .color(THEME.text_muted)
-                                    .size(12.0),
-                            )
-                            .wrap(),
-                        );
-                    }
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let (text, style) = match &dialog {
-                        ModListDialog::SaveAs { .. } => (
-                            t.get(TranslationKey::SetsBtnSave),
-                            crate::ui::components::ButtonStyle::Primary,
-                        ),
-                        ModListDialog::Rename { .. } => (
-                            t.get(TranslationKey::SetsBtnRename),
-                            crate::ui::components::ButtonStyle::Primary,
-                        ),
-                        ModListDialog::Delete { .. } => (
-                            t.get(TranslationKey::SetsBtnDelete),
-                            crate::ui::components::ButtonStyle::Danger,
-                        ),
-                        ModListDialog::Collection { .. } => (
-                            t.get(TranslationKey::SetsBtnImport),
-                            crate::ui::components::ButtonStyle::Primary,
-                        ),
-                    };
-                    if crate::ui::components::styled_button(ui, None, text, style).clicked() {
-                        submit = true;
-                    }
-                    if crate::ui::components::secondary_button(ui, t.get(TranslationKey::BtnCancel)).clicked() {
-                        close = true;
-                    }
-                });
-            });
-
-        if submit {
-            let result = match &dialog {
-                ModListDialog::SaveAs { name, .. } => self.save_modlist_as(name),
-                ModListDialog::Rename { from, name, .. } => self.rename_modlist(from, name),
-                ModListDialog::Delete { name } => {
-                    self.delete_modlist(name);
-                    Ok(())
-                }
-                ModListDialog::Collection { url, .. } => self.import_steam_collection(url),
-            };
-            self.modpacks.dialog = match (result, dialog) {
-                (Ok(()), _) => None,
-                (Err(e), ModListDialog::SaveAs { name, .. }) => Some(ModListDialog::SaveAs { name, error: Some(e) }),
-                (Err(e), ModListDialog::Rename { from, name, .. }) => Some(ModListDialog::Rename {
-                    from,
-                    name,
-                    error: Some(e),
-                }),
-                (Err(e), ModListDialog::Collection { url, .. }) => {
-                    Some(ModListDialog::Collection { url, error: Some(e) })
-                }
-                (Err(_), other) => Some(other),
-            };
-        } else if close {
-            self.modpacks.dialog = None;
-        } else {
+        let button = (t.get(button), style);
+        let answer = windows::ask(ctx, "modpack", t.get(title), button, |ui| match &mut dialog {
+            ModListDialog::SaveAs { name, error } | ModListDialog::Rename { name, error, .. } => {
+                let hint = Some(t.get(TranslationKey::SetsHint));
+                windows::field(ui, t.get(TranslationKey::SetsNameLabel), name, error.as_deref(), hint)
+            }
+            ModListDialog::Collection { url, error } => {
+                let hint = Some(t.get(TranslationKey::SetsCollectionHint));
+                windows::field(
+                    ui,
+                    t.get(TranslationKey::SetsCollectionLabel),
+                    url,
+                    error.as_deref(),
+                    hint,
+                )
+            }
+            ModListDialog::Delete { name } => {
+                ui.add(egui::Label::new(fmt(t.get(TranslationKey::SetsDialogDeleteBody), &[name])).wrap());
+                false
+            }
+        });
+        let Some(submit) = answer else {
             self.modpacks.dialog = Some(dialog);
+            return;
+        };
+        if !submit {
+            self.modpacks.dialog = None;
+            return;
         }
+        let result = match &dialog {
+            ModListDialog::SaveAs { name, .. } => self.save_modlist_as(name),
+            ModListDialog::Rename { from, name, .. } => self.rename_modlist(from, name),
+            ModListDialog::Delete { name } => {
+                self.delete_modlist(name);
+                Ok(())
+            }
+            ModListDialog::Collection { url, .. } => self.import_steam_collection(url),
+        };
+        self.modpacks.dialog = match (result, dialog) {
+            (Ok(()), _) => None,
+            (Err(e), ModListDialog::SaveAs { name, .. }) => Some(ModListDialog::SaveAs { name, error: Some(e) }),
+            (Err(e), ModListDialog::Rename { from, name, .. }) => Some(ModListDialog::Rename {
+                from,
+                name,
+                error: Some(e),
+            }),
+            (Err(e), ModListDialog::Collection { url, .. }) => Some(ModListDialog::Collection { url, error: Some(e) }),
+            (Err(_), other) => Some(other),
+        };
     }
 }
 
@@ -1010,6 +946,38 @@ mod tests {
         assert!(ids.iter().any(|id| id == "some.mod"), "{ids:?}");
         assert!(ids.iter().any(|id| id == "workshop.77"), "{ids:?}");
         assert!(!ids.iter().any(|id| id.contains("818773962")), "{ids:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_mods_say_where_each_one_can_be_had() {
+        let (mut app, dir) = app_with("missing", &[]);
+        app.workshop_index = None;
+        app.all_mods = vec![ModInfo {
+            package_id: "Here.Mod".into(),
+            ..Default::default()
+        }];
+        app.rebuild_mod_index();
+        // Steam was asked about 22 and knows no such item.
+        app.ws_item_checked = ["22".to_string()].into();
+        let texts = |list: &[&str]| -> Vec<String> { list.iter().map(|text| text.to_string()).collect() };
+        let ids = texts(&[
+            "here.mod",
+            "has.link",
+            "workshop.33",
+            "removed.mod",
+            "no.link",
+            "ludeon.rimworld.royalty",
+        ]);
+        // The file of a hand-made modpack may have no names at the end.
+        let names = texts(&["Here", "Has link", "In a collection", "Removed", "No link"]);
+        let links = [("has.link", "11"), ("removed.mod", "22")];
+        let links = links.map(|(id, item)| (id.to_string(), item.to_string())).into();
+        let missing = app.missing_mods(crate::modlists::listed_mods(&ids, &names, &links));
+        assert_eq!((missing.total, missing.gone), (5, 1));
+        assert_eq!(missing.items, ["11", "33"]);
+        let wanted: Vec<&str> = missing.wanted.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(wanted, ["No link"], "a DLC is not on the Workshop");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

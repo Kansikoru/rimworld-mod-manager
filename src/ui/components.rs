@@ -2,6 +2,7 @@ use eframe::egui::{self, Color32, CornerRadius, ImageSource, Pos2, Rect, Respons
 
 use super::icons::*;
 use super::theme::{hairline, mix, tint, THEME};
+use crate::i18n::tr;
 
 /// Opens a folder in Explorer or a link in the default browser. One way for the
 /// whole app; doesn't wait for the program it starts.
@@ -53,7 +54,7 @@ pub fn local_date_time(unix_secs: u64) -> String {
     let Some(utc) = chrono::DateTime::from_timestamp(unix_secs as i64, 0) else {
         return String::new();
     };
-    let format = crate::i18n::tr!("%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M");
+    let format = tr!("%d.%m.%Y %H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M");
     utc.with_timezone(&chrono::Local).format(format).to_string()
 }
 
@@ -62,7 +63,7 @@ pub fn local_date(unix_secs: u64) -> String {
     let Some(utc) = chrono::DateTime::from_timestamp(unix_secs as i64, 0) else {
         return String::new();
     };
-    let format = crate::i18n::tr!("%d.%m.%Y", "%Y-%m-%d", "%Y-%m-%d");
+    let format = tr!("%d.%m.%Y", "%Y-%m-%d", "%Y-%m-%d");
     utc.with_timezone(&chrono::Local).format(format).to_string()
 }
 
@@ -369,10 +370,6 @@ pub fn danger_button_icon(ui: &mut Ui, icon: ImageSource<'static>, text: &str) -
     styled_button(ui, Some(icon), text, ButtonStyle::Danger)
 }
 
-pub fn success_button_icon(ui: &mut Ui, icon: ImageSource<'static>, text: &str) -> Response {
-    styled_button(ui, Some(icon), text, ButtonStyle::Success)
-}
-
 /// Small icon-only button without a frame (icon 1:1 on whole pixels; a light square on hover).
 pub fn icon_button(ui: &mut Ui, icon: ImageSource<'static>, size: Vec2, tint_color: Color32) -> Response {
     let pad = 3.0;
@@ -462,16 +459,6 @@ pub fn workshop_links_hint(ui: &mut Ui, t: crate::i18n::I18n, no_link: usize, ha
         });
     }
     clicked
-}
-
-/// A dialog's content width and its largest height for the current window: as wide as
-/// wanted if the window allows, never taller than the window (the rest scrolls).
-pub fn dialog_size(ctx: &egui::Context, wanted_width: f32) -> (f32, f32) {
-    let screen = ctx.content_rect();
-    (
-        wanted_width.min(screen.width() - 64.0).max(240.0),
-        (screen.height() - 96.0).max(200.0),
-    )
 }
 
 /// Filter chip: label + muted count (none for 0); selected = accent on an accent tint.
@@ -628,20 +615,235 @@ pub fn card_container<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -
     response.inner
 }
 
-/// Page title with an optional badge and a muted subtitle.
-pub fn section_header(ui: &mut Ui, title: &str, subtitle: &str, badge_text: Option<(&str, Color32)>) {
-    ui.vertical(|ui| {
-        ui.horizontal(|ui| {
-            ui.heading(egui::RichText::new(title).color(THEME.text_primary).size(18.0).strong());
-            if let Some((b_text, b_color)) = badge_text {
-                tag(ui, b_text, b_color);
-            }
-        });
-        if !subtitle.is_empty() {
-            ui.label(egui::RichText::new(subtitle).color(THEME.text_muted).size(12.0));
-        }
-        ui.add_space(4.0);
+/// A card that takes the whole content width, so every card on a page has the same edges.
+pub fn full_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    card_container(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add_contents(ui)
+    })
+}
+
+/// The heading of a card.
+pub fn group_title(ui: &mut Ui, text: &str) {
+    ui.label(egui::RichText::new(text).color(THEME.text_primary).size(16.0).strong());
+    ui.add_space(4.0);
+}
+
+/// A muted hint that wraps in a narrow window.
+pub fn hint(ui: &mut Ui, text: &str) {
+    wrapped(ui, text, THEME.text_muted);
+}
+
+/// Small text that wraps in a narrow window.
+pub fn wrapped(ui: &mut Ui, text: &str, color: Color32) {
+    ui.add(egui::Label::new(egui::RichText::new(text).color(color).size(12.0)).wrap());
+}
+
+/// A sunken box as wide as the page: a log, what a file says, a list inside a card.
+pub fn sunken<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
+    let frame = egui::Frame {
+        inner_margin: egui::Margin::same(8),
+        corner_radius: CornerRadius::same(6),
+        fill: THEME.bg_dark,
+        stroke: Stroke::new(1.0_f32, THEME.border_subtle),
+        ..Default::default()
+    };
+    let contents = |ui: &mut Ui| {
+        ui.set_width(ui.available_width());
+        add_contents(ui)
+    };
+    frame.show(ui, contents).inner
+}
+
+/// A small line with a chevron: a click shows what belongs to it, or hides it. `open`: at first.
+pub fn fold(ui: &mut Ui, id: impl egui::AsIdSalt, title: &str, open: bool, contents: impl FnOnce(&mut Ui)) {
+    let id = ui.make_persistent_id(id);
+    let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(open);
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let line = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(12.0)));
+        let (mark, _) = ui.allocate_exact_size(Vec2::new(10.0, line), Sense::hover());
+        let title = egui::RichText::new(title).color(THEME.text_secondary).size(12.0);
+        ui.add(egui::Label::new(title).selectable(false).wrap());
+        mark
     });
+    let line = ui.interact(row.response.rect, id, Sense::click());
+    let color = if line.hovered() {
+        THEME.text_primary
+    } else {
+        THEME.text_muted
+    };
+    chevron(ui, row.inner.center(), open, color);
+    if line.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    if open {
+        let inside = egui::Margin {
+            left: 18,
+            ..Default::default()
+        };
+        egui::Frame::NONE.inner_margin(inside).show(ui, contents);
+    }
+}
+
+/// The first `few` rows of a list, and a button that shows them all.
+pub fn few_rows(ui: &mut Ui, id: &str, few: usize, total: usize, mut row: impl FnMut(&mut Ui, usize)) {
+    let id = egui::Id::unique(("few_rows", id));
+    let all = ui.data(|d| d.get_temp(id).unwrap_or(false));
+    for i in 0..if all { total } else { total.min(few) } {
+        row(ui, i);
+    }
+    if total > few {
+        let text = if all {
+            tr!("Свернуть", "Show fewer", "收起").to_string()
+        } else {
+            tr!("Показать все ({})", "Show all ({})", "显示全部（{}）", total)
+        };
+        ui.add_space(4.0);
+        if small_button(ui, &text, ButtonStyle::Secondary).clicked() {
+            ui.data_mut(|d| d.insert_temp(id, !all));
+        }
+    }
+}
+
+/// A card with a warning: its icon and the text in one color.
+pub fn notice_card(ui: &mut Ui, icon: ImageSource<'static>, color: Color32, text: &str) {
+    full_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(svg_icon(icon, Vec2::splat(18.0), color));
+            wrapped(ui, text, color);
+        });
+    });
+}
+
+const SWITCH_SIZE: Vec2 = Vec2::new(36.0, 20.0);
+
+/// An on/off switch: a pill with a round knob, the accent color when on.
+pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    let (rect, mut response) = ui.allocate_exact_size(SWITCH_SIZE, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let t = ui.ctx().animate_bool_responsive(response.id, *on);
+        let off_fill = if response.hovered() {
+            THEME.border_strong.gamma_multiply(1.3)
+        } else {
+            THEME.border_strong
+        };
+        let fill = off_fill.lerp_to_gamma(THEME.accent_cyan, t);
+        let radius = rect.height() / 2.0;
+        ui.painter().rect_filled(rect, CornerRadius::same(radius as u8), fill);
+        let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
+        ui.painter()
+            .circle_filled(Pos2::new(x, rect.center().y), radius - 3.0, THEME.text_primary);
+    }
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// One setting as a row: its title with a muted line under it on the left, the control (`size`
+/// tells how big it is) at the right end; under the text when they don't fit side by side.
+pub fn control_row(ui: &mut Ui, title: &str, hint_text: Option<&str>, size: Vec2, control: impl FnOnce(&mut Ui)) {
+    let text = |ui: &mut Ui| {
+        ui.add(egui::Label::new(egui::RichText::new(title).color(THEME.text_primary).strong()).wrap());
+        if let Some(h) = hint_text {
+            hint(ui, h);
+        }
+    };
+    let width = ui.available_width();
+    let text_w = width - size.x - 20.0;
+    // A long line beside a wide control would be a thin column of words.
+    if text_w < 160.0 || (hint_text.is_some() && text_w < size.x) {
+        text(ui);
+        ui.add_space(4.0);
+        control(ui);
+    } else {
+        // Both stand in the middle of the row, so its height has to be known first.
+        let height = |text: &str, font| {
+            let galley = ui.painter().layout(text.to_string(), font, THEME.text_primary, text_w);
+            galley.size().y
+        };
+        let mut text_h = height(title, egui::TextStyle::Body.resolve(ui.style()));
+        if let Some(h) = hint_text {
+            text_h += ui.spacing().item_spacing.y + height(h, egui::FontId::proportional(12.0));
+        }
+        let (row, _) = ui.allocate_exact_size(Vec2::new(width, text_h.max(size.y)), Sense::hover());
+        let place = |ui: &mut Ui, center_x: f32, size: Vec2, layout| {
+            let rect = Rect::from_center_size(Pos2::new(center_x, row.center().y), size);
+            ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(layout))
+        };
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        text(&mut place(
+            ui,
+            row.left() + text_w / 2.0,
+            Vec2::new(text_w, text_h),
+            layout,
+        ));
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        control(&mut place(ui, row.right() - size.x / 2.0, size, layout));
+    }
+    ui.add_space(12.0);
+}
+
+/// A setting that is on or off: a row with a switch. Returns whether the switch was flipped.
+pub fn setting_row(ui: &mut Ui, title: &str, hint_text: Option<&str>, on: &mut bool) -> bool {
+    let mut changed = false;
+    control_row(ui, title, hint_text, SWITCH_SIZE, |ui| {
+        changed = toggle_switch(ui, on).changed()
+    });
+    changed
+}
+
+/// The list on the left of a page: raised like the cards, with a gap to the page next to it.
+pub fn side_panel(id: &'static str, width: f32, padding: i8) -> egui::Panel {
+    egui::Panel::left(id)
+        .resizable(false)
+        .default_size(width)
+        .size_range(width..=width)
+        .show_separator_line(false)
+        .frame(egui::Frame {
+            outer_margin: egui::Margin {
+                left: 0,
+                right: 12,
+                top: 0,
+                bottom: 12,
+            },
+            inner_margin: egui::Margin::same(padding),
+            ..raised_frame(10)
+        })
+}
+
+/// The page itself, right of that list.
+pub fn page_panel() -> egui::CentralPanel {
+    egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(egui::Margin {
+        left: 8,
+        right: 8,
+        top: 4,
+        bottom: 4,
+    }))
+}
+
+/// The title of a page.
+pub fn page_title(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).color(THEME.text_primary).size(20.0).strong()).wrap());
+}
+
+/// Room around the text of one option of `segmented`.
+const SEGMENT_PAD: Vec2 = Vec2::new(12.0, 5.0);
+
+fn segment_text(ui: &Ui, label: &str) -> std::sync::Arc<egui::Galley> {
+    let font = egui::FontId::proportional(13.0);
+    ui.painter().layout_no_wrap(label.to_string(), font, THEME.text_primary)
+}
+
+/// The size of `segmented` with all its options on one line.
+pub fn segmented_size<T>(ui: &Ui, options: &[(T, &str)]) -> Vec2 {
+    let sizes = options
+        .iter()
+        .map(|(_, label)| segment_text(ui, label).size() + SEGMENT_PAD * 2.0);
+    sizes.fold(Vec2::ZERO, |all, one| Vec2::new(all.x + one.x, all.y.max(one.y))) + Vec2::splat(6.0)
 }
 
 /// A segmented choice: options side by side in one rounded box, the chosen one on an
@@ -649,17 +851,9 @@ pub fn section_header(ui: &mut Ui, title: &str, subtitle: &str, badge_text: Opti
 /// the same box. Returns whether the choice changed.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let mut changed = false;
-    let font = egui::FontId::proportional(13.0);
-    let pad = Vec2::new(12.0, 5.0);
-    let galleys: Vec<_> = options
-        .iter()
-        .map(|(_, label)| {
-            ui.painter()
-                .layout_no_wrap(label.to_string(), font.clone(), THEME.text_primary)
-        })
-        .collect();
-    let height = galleys.iter().map(|g| g.size().y).fold(0.0, f32::max) + pad.y * 2.0;
-    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + pad.x * 2.0).collect();
+    let galleys: Vec<_> = options.iter().map(|(_, label)| segment_text(ui, label)).collect();
+    let height = galleys.iter().map(|g| g.size().y).fold(0.0, f32::max) + SEGMENT_PAD.y * 2.0;
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + SEGMENT_PAD.x * 2.0).collect();
     // Lines of options, each as wide as fits (at least one option per line).
     let room = (ui.available_width() - 6.0).max(0.0);
     let mut lines: Vec<std::ops::Range<usize>> = Vec::new();
@@ -734,35 +928,51 @@ pub(crate) const SIDE_NAV_ITEM_HEIGHT: f32 = 36.0;
 const SIDE_NAV_TEXT_LEFT: f32 = 40.0;
 const SIDE_NAV_TEXT_RIGHT: f32 = 8.0;
 
-/// Room the count of a `side_nav_item` takes, with the gap before it.
-fn side_nav_count_width(ui: &Ui, count: Option<(usize, bool)>) -> f32 {
-    count.map_or(0.0, |(n, _)| {
-        let w = ui
-            .painter()
-            .layout_no_wrap(n.to_string(), egui::FontId::proportional(11.0), Color32::WHITE)
-            .size()
-            .x;
-        (w + 12.0).max(22.0) + 14.0
-    })
+/// What stands at the right end of a `side_nav_item`.
+#[derive(Clone, Copy, PartialEq)]
+pub enum NavEnd {
+    Nothing,
+    Count(usize),
+    /// Room for a `nav_end_button`.
+    Button,
+}
+
+impl From<Option<usize>> for NavEnd {
+    fn from(count: Option<usize>) -> Self {
+        count.map_or(Self::Nothing, Self::Count)
+    }
+}
+
+/// The room it takes, with the gap before it.
+fn nav_end_width(ui: &Ui, end: NavEnd) -> f32 {
+    match end {
+        NavEnd::Nothing => 0.0,
+        NavEnd::Button => 30.0,
+        NavEnd::Count(n) => {
+            let font = egui::FontId::proportional(11.0);
+            let text = ui.painter().layout_no_wrap(n.to_string(), font, Color32::WHITE);
+            (text.size().x + 12.0).max(22.0) + 14.0
+        }
+    }
 }
 
 /// Width of a side list whose items (name and count) are drawn in full with the current font
 /// and text size. `around` is the panel's margins on both sides; never narrower than `least`,
 /// nor (if that leaves more than `least`) wider than `share` of the room there is.
-pub fn side_nav_width<'a>(
+pub fn side_nav_width<'a, E: Into<NavEnd>>(
     ui: &Ui,
-    items: impl IntoIterator<Item = (&'a str, Option<(usize, bool)>)>,
+    items: impl IntoIterator<Item = (&'a str, E)>,
     around: f32,
     least: f32,
     share: f32,
 ) -> f32 {
     let widest = items
         .into_iter()
-        .map(|(label, count)| {
+        .map(|(label, end)| {
             let galley =
                 ui.painter()
                     .layout_no_wrap(label.to_string(), egui::FontId::proportional(14.0), Color32::WHITE);
-            galley.size().x + side_nav_count_width(ui, count)
+            galley.size().x + nav_end_width(ui, end.into())
         })
         .fold(0.0, f32::max);
     // A pixel more than the text: widths are rounded on the way.
@@ -772,20 +982,20 @@ pub fn side_nav_width<'a>(
 
 /// An item of a side navigation list: icon and name, a count on the right, the chosen one on
 /// an accent-tinted pill with a bar at its left edge. `compact` leaves only the centered icon
-/// (name on hover, the count as a dot). A count is quiet muted text; an `alert` one sits on an
-/// amber tint.
+/// (name on hover). Every count is the same quiet muted text.
 pub fn side_nav_item(
     ui: &mut Ui,
     icon: ImageSource<'static>,
     label: &str,
     selected: bool,
     compact: bool,
-    count: Option<(usize, bool)>,
+    end: impl Into<NavEnd>,
 ) -> Response {
+    let end = end.into();
     let size = Vec2::new(ui.available_width(), SIDE_NAV_ITEM_HEIGHT);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
+        let hovered = ui.rect_contains_pointer(rect);
         crate::ui::seasons::nav_item_under(ui, rect, response.id, selected);
         if selected {
             ui.painter()
@@ -806,15 +1016,10 @@ pub fn side_nav_item(
         let icon_x = if compact { rect.center().x } else { rect.left() + 22.0 };
         let icon_rect = Rect::from_center_size(Pos2::new(icon_x, rect.center().y), Vec2::splat(18.0));
         egui::Image::new(icon).tint(color).paint_at(ui, icon_rect);
-        if compact {
-            if let Some((_, true)) = count {
-                ui.painter()
-                    .circle_filled(icon_rect.right_top() + Vec2::new(1.0, 1.0), 3.5, THEME.accent_amber);
-            }
-        } else {
+        if !compact {
             // The name is cut with "…" before the count (or the right edge), never past it.
-            let count_w = side_nav_count_width(ui, count);
-            let max_w = (rect.width() - SIDE_NAV_TEXT_RIGHT - count_w - SIDE_NAV_TEXT_LEFT).max(20.0);
+            let end_w = nav_end_width(ui, end);
+            let max_w = (rect.width() - SIDE_NAV_TEXT_RIGHT - end_w - SIDE_NAV_TEXT_LEFT).max(20.0);
             let mut job = egui::text::LayoutJob::simple_singleline(
                 label.to_string(),
                 egui::FontId::proportional(14.0),
@@ -834,8 +1039,8 @@ pub fn side_nav_item(
                 galley,
                 THEME.text_primary,
             );
-            if let Some((n, alert)) = count {
-                let fg = if alert { THEME.accent_amber } else { THEME.text_muted };
+            if let NavEnd::Count(n) = end {
+                let fg = THEME.text_muted;
                 let galley = ui
                     .painter()
                     .layout_no_wrap(n.to_string(), egui::FontId::proportional(11.0), fg);
@@ -843,10 +1048,6 @@ pub fn side_nav_item(
                     Pos2::new(rect.right() - 10.0 - (galley.size().x + 12.0) / 2.0, rect.center().y),
                     Vec2::new((galley.size().x + 12.0).max(22.0), 18.0),
                 );
-                if alert {
-                    ui.painter()
-                        .rect_filled(pill, CornerRadius::same(9), crate::ui::theme::tint(THEME.accent_amber));
-                }
                 let pos = Pos2::new(
                     snap(ui, pill.center().x - galley.size().x / 2.0),
                     snap(ui, pill.center().y - galley.size().y / 2.0),
@@ -861,6 +1062,21 @@ pub fn side_nav_item(
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(label)
+}
+
+/// The button at the end of an item drawn with `NavEnd::Button`.
+pub fn nav_end_button(ui: &Ui, item: &Response, icon: ImageSource<'static>) -> Response {
+    let rect = Rect::from_center_size(item.rect.right_center() - Vec2::new(20.0, 0.0), Vec2::splat(24.0));
+    let button = ui.interact(rect, item.id.with("end"), Sense::click());
+    let color = if button.hovered() {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), THEME.bg_card);
+        THEME.text_primary
+    } else {
+        THEME.text_muted
+    };
+    let icon = egui::Image::new(icon).tint(color);
+    icon.paint_at(ui, Rect::from_center_size(rect.center(), Vec2::splat(14.0)));
+    button.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// A small muted heading over a group of side navigation items.
@@ -900,13 +1116,6 @@ pub fn menu_chip(ui: &mut Ui, label: &str, chosen: usize) -> Response {
     let size = Vec2::new(galley.size().x + 16.0 + 14.0, 28.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
-        // A small chevron at the right edge.
-        let c = Pos2::new(rect.right() - 13.0, rect.center().y + 1.0);
-        let chevron = [
-            c + Vec2::new(-3.5, -2.0),
-            c + Vec2::new(0.0, 1.5),
-            c + Vec2::new(3.5, -2.0),
-        ];
         let fill = if selected {
             tint(THEME.accent_cyan)
         } else if response.hovered() {
@@ -931,24 +1140,22 @@ pub fn menu_chip(ui: &mut Ui, label: &str, chosen: usize) -> Response {
             snap(ui, rect.center().y - galley.size().y / 2.0),
         );
         ui.painter().galley(pos, galley, color);
-        ui.painter()
-            .add(egui::Shape::line(chevron.to_vec(), Stroke::new(1.5, color)));
+        chevron(ui, Pos2::new(rect.right() - 13.0, rect.center().y), false, color);
     }
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// The thin chevron of a drop-down (the one `menu_chip` draws), in the widget's text color.
+/// A small thin chevron: what is under it opens (down), or is open (`up`).
+pub fn chevron(ui: &Ui, center: Pos2, up: bool, color: Color32) {
+    let side = if up { -1.0 } else { 1.0 };
+    let at = |x: f32, y: f32| center + Vec2::new(x, 1.0 + y * side);
+    let line = vec![at(-3.5, -2.0), at(0.0, 1.5), at(3.5, -2.0)];
+    ui.painter().add(egui::Shape::line(line, Stroke::new(1.5, color)));
+}
+
+/// The chevron of a drop-down, in the widget's text color.
 fn paint_chevron(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
-    let c = Pos2::new(rect.center().x, rect.center().y + 1.0);
-    let chevron = [
-        c + Vec2::new(-3.5, -2.0),
-        c + Vec2::new(0.0, 1.5),
-        c + Vec2::new(3.5, -2.0),
-    ];
-    ui.painter().add(egui::Shape::line(
-        chevron.to_vec(),
-        Stroke::new(1.5, visuals.fg_stroke.color),
-    ));
+    chevron(ui, rect.center(), false, visuals.fg_stroke.color);
 }
 
 /// The chosen value of a `chip_combo`: 12 px text like the chips.
@@ -982,7 +1189,7 @@ pub fn chip_combo<R>(
 /// folder becomes `C:\Users\Player`, so a picture for a mod page doesn't show whose PC it is.
 pub fn shown_path(path: &std::path::Path) -> String {
     let text = path.display().to_string();
-    if std::env::var_os("RWMM_SCREENSHOT").is_none() {
+    if !crate::app::taking_picture() {
         return text;
     }
     match std::env::var("USERPROFILE") {
@@ -990,5 +1197,33 @@ pub fn shown_path(path: &std::path::Path) -> String {
             format!(r"C:\Users\Player{}", &text[home.len()..])
         }
         _ => text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_screen::Screen;
+
+    #[test]
+    fn a_fold_and_the_rest_of_a_list_open_on_a_click() {
+        let mut screen = Screen::new(400.0, 600.0, 1.5);
+        let page = |ui: &mut Ui| {
+            fold(ui, "test", "More about it", false, |ui| hint(ui, "The details"));
+            few_rows(ui, "test", 2, 5, |ui, i| hint(ui, &format!("Row {i}")));
+        };
+        screen.draw(page);
+        assert!(!screen.shows("The details") && screen.shows("Row 1") && !screen.shows("Row 2"));
+        let all = tr!("Показать все ({})", "Show all ({})", "显示全部（{}）", 5);
+        for button in ["More about it", &all] {
+            screen.click(screen.text(button).center(), page);
+        }
+        assert!(screen.shows("The details") && screen.shows("Row 4"));
+        assert_eq!(screen.unreadable(), [""; 0]);
+        let fewer = tr!("Свернуть", "Show fewer", "收起");
+        for button in ["More about it", fewer] {
+            screen.click(screen.text(button).center(), page);
+        }
+        assert!(!screen.shows("The details") && !screen.shows("Row 2"));
     }
 }

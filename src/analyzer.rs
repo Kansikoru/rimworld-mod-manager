@@ -524,7 +524,7 @@ static RE_INSTANTIATE: LazyLock<Regex> = LazyLock::new(|| {
 // (wanter=costList)".
 static RE_CROSS_REF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"Could not resolve cross-reference(?::\s*No|\s+to)\s+([A-Za-z0-9_\.]+)\s+named\s+(\S+?)(?:\s+found to give to\s+([A-Za-z0-9_\.]+))?(?:\s|$)",
+        r"Could not resolve cross-reference(?::\s*No|\s+to)\s+([A-Za-z0-9_\.]+)\s+named\s+(\S+?)(?:\s+found to give to\s+([A-Za-z0-9_\.]+)|\s+\(wanter=([^\s)]+)\))?(?:\s|$)",
     )
     .unwrap()
 });
@@ -941,6 +941,8 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                     let def_type = def_type.rsplit('.').next().unwrap_or(def_type);
                     let def_name = caps.get(2).map(|m| m.as_str()).unwrap_or("");
                     let wanter = caps.get(3).map(|m| m.as_str());
+                    // The game names the class that wants it, or only the field.
+                    let named = wanter.or(caps.get(4).map(|m| m.as_str()));
                     // The class that wants the def may belong to a mod; the def name rarely tells.
                     let matched_mod = wanter
                         .and_then(|w| matcher.find_mod(w))
@@ -959,7 +961,7 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
                             mod_dir: matched_mod.map(|m| m.dir_path.clone()),
                             severity: ErrorSeverity::CrossReferenceError,
                             headline: crate::i18n::fmt(t(TranslationKey::XrefHeadline), &[def_type, def_name]),
-                            explanation: crate::i18n::fmt(t(TranslationKey::XrefExplanation), &[wanter.unwrap_or("?")]),
+                            explanation: crate::i18n::fmt(t(TranslationKey::XrefExplanation), &[named.unwrap_or("?")]),
                             stack_trace_excerpt: line.to_string(),
                             occurrences: 0,
                         }
@@ -1869,6 +1871,8 @@ Runtime:   .NET 10.0.13-waylithclr.dev
 
         assert!(has_inst, "instantiation pattern matched");
         assert!(has_cross, "cross-reference pattern matched");
+        let steel = report.culprits.iter().find(|c| c.mod_name.contains("MissingSteel"));
+        assert!(steel.unwrap().explanation.contains("costList"), "who wants it");
         assert!(has_tex, "texture pattern matched");
         assert!(has_harm, "harmony conflict pattern matched");
 

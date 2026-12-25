@@ -107,10 +107,11 @@ impl App {
         self.filters_on() || !self.active_search_query.trim().is_empty()
     }
 
-    /// The available list also searches authors.
+    /// Both lists search names, IDs and the player's notes; the available one also authors.
     fn mod_shown(&self, m: Option<&ModInfo>, id: &str, query: &str, game_mm: Option<&str>, by_author: bool) -> bool {
         let text_ok = query.is_empty()
             || id.to_lowercase().contains(query)
+            || self.notes.mention(id, query)
             || m.is_some_and(|m| {
                 m.name_lower.contains(query) || (by_author && m.author.to_lowercase().contains(query))
             });
@@ -171,6 +172,39 @@ impl App {
         // A colour nobody has any more can't stay a filter.
         let used: std::collections::HashSet<_> = self.mod_colors.values().copied().collect();
         self.color_filter.retain(|c| used.contains(c));
+    }
+
+    /// Keeps the player's note on a mod.
+    pub fn set_note(&mut self, id: &str, note: &str) {
+        self.notes.set(id, note);
+        self.save_notes();
+    }
+
+    /// Calls a colour mark by a name of the player's own; an empty one brings its own back.
+    pub fn name_color(&mut self, color: crate::mod_colors::ModColor, name: &str) {
+        self.notes.name_color(color, name);
+        self.save_notes();
+    }
+
+    fn save_notes(&mut self) {
+        if let Err(e) = crate::fs_util::save_json(&crate::mod_notes::path(), &self.notes) {
+            self.status_message = tr!(
+                "Не удалось сохранить заметки: {}",
+                "Couldn't save the notes: {}",
+                "无法保存备注：{}",
+                e
+            );
+        }
+    }
+
+    /// Shows the card of a mod with the cursor in its note.
+    pub fn write_note(&mut self, id: &str) {
+        self.selected_mod_ids = [id.to_string()].into();
+        self.selected_mod_id = Some(id.to_string());
+        self.is_details_panel_visible = true;
+        // The card is under this list, where only one fits.
+        self.mods_show_active = true;
+        self.focus_note = true;
     }
 
     pub fn mod_color(&self, id: &str) -> Option<crate::mod_colors::ModColor> {

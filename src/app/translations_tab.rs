@@ -1,13 +1,58 @@
-//! Translations tab: the manual Workshop search for translations and the modpack-wide search.
+//! Translations tab: the mods that need a translation, looked for on the Workshop for all of
+//! them at once or for one, a Workshop search by text, and the installed translations.
 
 use super::*;
 
+/// The tab's sections, listed on the left like the Settings sections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TranslationsSection {
+    #[default]
+    Mods,
+    /// A Workshop search by text.
+    Search,
+    /// Translation mods on disk for the chosen language.
+    Installed,
+}
+
+/// Which mods the section "For my mods" lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ListedMods {
+    /// The enabled ones that don't have the chosen language.
+    #[default]
+    Untranslated,
+    /// The ones translations were found for.
+    Found,
+    All,
+}
+
+/// Where a mod has the chosen language from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Translated {
+    /// The mod brings it itself.
+    BuiltIn,
+    /// By another mod on disk.
+    Installed,
+}
+
 /// State of the Translations tab.
+#[derive(Default)]
 pub struct TranslationsState {
+    pub section: TranslationsSection,
     pub target_lang: TranslationTargetLang,
+    /// The Workshop search by text.
     pub search_query: String,
     pub search_results: Vec<WorkshopItemResult>,
     pub search_rx: Option<Receiver<WorkshopSearchOutcome>>,
+    pub listed: ListedMods,
+    /// The text the lists of mods and of installed translations are searched for.
+    pub mod_query: String,
+    pub installed_query: String,
+    /// Mods whose translations the user showed or hid (lowercase package IDs, like the next two).
+    pub folded: HashMap<String, bool>,
+    /// Mods asked about one at a time, until Steam answers.
+    pub asked: HashMap<String, Option<Receiver<Result<ModTranslations, String>>>>,
+    /// Mods Steam was asked about: it answered, or why not.
+    pub answers: HashMap<String, Result<(), String>>,
     /// Modpack-wide translation search: messages, stop flag, progress (done, total).
     pub batch_rx: Option<Receiver<BatchSearchMsg>>,
     pub batch_stop: Arc<AtomicBool>,
@@ -15,22 +60,137 @@ pub struct TranslationsState {
     /// Mods with translations found, by name; the language they were searched for.
     pub batch_results: Vec<ModTranslations>,
     pub batch_lang: TranslationTargetLang,
+    /// The modpack was searched for the chosen language: before that nothing is known about
+    /// its translations.
+    pub batch_searched: bool,
     /// Active mods not searched: the language is already in the mod or a translation is installed.
     pub batch_skipped: usize,
+    /// Mods Steam gave no answer about.
+    pub batch_errors: usize,
     /// Workshop IDs ticked for "Subscribe", and the ones already sent to Steam.
     pub batch_checked: std::collections::HashSet<String>,
     pub batch_subscribed: std::collections::HashSet<String>,
     /// The ones the user unticked: nothing ticks them again by itself.
     pub batch_rejected: std::collections::HashSet<String>,
-    /// The right column shows the modpack results (true) or the manual search (false).
-    pub show_batch_results: bool,
     /// RWMM_TAB=translations-batch: start the modpack search once the mods are scanned (screenshots).
     pub(super) batch_search_after_scan: bool,
 }
 
+/// Why the modpack search has no translations to show.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoTranslations {
+    /// Not searched for the chosen language yet.
+    NotSearched,
+    Searching,
+    /// No active mod needs this language.
+    NothingToSearch,
+    /// Steam answered nothing at all.
+    NoAnswer,
+    /// None for the mods that were checked.
+    NotFound,
+}
+
+impl TranslationsState {
+    pub fn why_empty(&self) -> NoTranslations {
+        let (done, total) = self.batch_progress;
+        if self.batch_rx.is_some() {
+            NoTranslations::Searching
+        } else if !self.batch_searched {
+            NoTranslations::NotSearched
+        } else if total == 0 {
+            NoTranslations::NothingToSearch
+        } else if done > 0 && self.batch_errors == done {
+            NoTranslations::NoAnswer
+        } else {
+            NoTranslations::NotFound
+        }
+    }
+
+    /// Another language is chosen: what was found for the previous one says nothing about it.
+    pub fn forget_found(&mut self) {
+        self.batch_results.clear();
+        self.batch_checked.clear();
+        self.batch_searched = false;
+        self.folded.clear();
+        self.asked.clear();
+        self.answers.clear();
+        self.listed = ListedMods::default();
+    }
+
+    /// What Steam answered about a mod. The found ones stay sorted by the mods' names.
+    fn keep(&mut self, found: ModTranslations) {
+        self.answers.insert(found.package_id.clone(), Ok(()));
+        self.batch_results.retain(|r| r.package_id != found.package_id);
+        if !found.items.is_empty() {
+            let key = found.mod_name.to_lowercase();
+            let pos = self.batch_results.partition_point(|r| r.mod_name.to_lowercase() < key);
+            self.batch_results.insert(pos, found);
+        }
+    }
+}
+
+/// A mod to look for translations of.
+struct SearchedMod {
+    /// Lowercase package ID.
+    id: String,
+    name: String,
+    item: Option<String>,
+}
+
+impl SearchedMod {
+    fn new(m: &ModInfo) -> Self {
+        Self {
+            id: m.package_id.to_lowercase(),
+            name: m.name.clone(),
+            item: workshop_id_of(m),
+        }
+    }
+
+    /// Asks the Workshop; the installed translations are left out. `strict`: only what has the
+    /// mod's name in its title, for a search whose finds get ticked by themselves.
+    fn search(
+        &self,
+        lang: TranslationTargetLang,
+        installed: &HashSet<String>,
+        route: &crate::workshop_browse::Route,
+        strict: bool,
+    ) -> Result<ModTranslations, String> {
+        let raw = search_steam_workshop(&format!("{} {}", self.name, lang.search_suffix()), route)?;
+        let item = self.item.as_deref();
+        let has_installed = crate::matcher::translation_installed(&raw, &self.name, item, lang, installed);
+        let mut items = if strict {
+            crate::matcher::translations_for_mod(raw, &self.name, item, lang, installed)
+        } else {
+            filter_and_rank_workshop_translations(raw, &self.name, item, lang)
+        };
+        items.retain(|i| !installed.contains(&i.id));
+        Ok(ModTranslations {
+            package_id: self.id.clone(),
+            mod_name: self.name.clone(),
+            items,
+            has_installed,
+        })
+    }
+}
+
 impl App {
-    /// The manual Workshop search for translations finished.
+    /// The Workshop search by text finished, or Steam answered about a mod.
     pub(super) fn poll_translation_search(&mut self) {
+        let mut answers = Vec::new();
+        self.translations.asked.retain(|id, rx| {
+            let answer = take_finished(rx);
+            let waiting = answer.is_none();
+            answers.extend(answer.map(|a| (id.clone(), a.unwrap_or_else(|TaskLost| Err(task_lost())))));
+            waiting
+        });
+        for (id, answer) in answers {
+            match answer {
+                Ok(found) => self.translations.keep(found),
+                Err(e) => {
+                    self.translations.answers.insert(id, Err(e));
+                }
+            }
+        }
         if let Some(res) = take_finished(&mut self.translations.search_rx) {
             match res.unwrap_or_else(|TaskLost| Err(task_lost())) {
                 Ok((items, status)) => {
@@ -78,50 +238,59 @@ impl App {
         self.pending_delete = Some(pending);
     }
 
-    /// Searches the Workshop for translations of the selected mod — in the background (S5).
-    pub fn search_workshop_translations_for_selected(&mut self) {
-        if self.translations.search_rx.is_some() {
+    /// The mods a translation may be looked for, and where each has the chosen language from
+    /// if it does. In the load order; `off_too`: all installed ones.
+    pub fn mods_to_translate(&self, off_too: bool) -> Vec<(&ModInfo, Option<Translated>)> {
+        let lang = self.translations.target_lang;
+        // Not only `translations_for_target_lang`: a translation may bring patches along.
+        let translated: HashSet<String> = self
+            .all_mods
+            .iter()
+            .filter(|m| m.translation_of.is_some() && lang.matches_mod_info(m))
+            .filter_map(|m| m.translation_of.as_deref().map(str::to_lowercase))
+            .collect();
+        let mods: Vec<&ModInfo> = if off_too {
+            self.all_mods.iter().collect()
+        } else {
+            self.active_mods.iter().filter_map(|id| self.find_mod(id)).collect()
+        };
+        let mut seen = HashSet::new();
+        mods.into_iter()
+            .filter(|m| !m.is_translation_mod && m.translation_of.is_none() && !self.is_official_mod(m))
+            .filter_map(|m| {
+                let id = m.package_id.to_lowercase();
+                let has = if lang.is_built_into(m) {
+                    Some(Translated::BuiltIn)
+                } else {
+                    translated.contains(&id).then_some(Translated::Installed)
+                };
+                seen.insert(id).then_some((m, has))
+            })
+            .collect()
+    }
+
+    /// Looks for translations of one mod, in the background.
+    pub fn find_translations_of(&mut self, id: &str) {
+        let Some(m) = self.find_mod(id) else { return };
+        let searched = SearchedMod::new(m);
+        if self.translations.asked.contains_key(&searched.id) {
             return;
         }
-        let Some(m) = self.selected_mod_id.as_deref().and_then(|id| self.find_mod(id)) else {
-            self.status_message = tr!(
-                "Выберите мод в списке, чтобы найти для него перевод",
-                "Select a mod in the list to find a translation for it",
-                "请在列表中选择一个模组以查找它的翻译"
-            )
-            .to_string();
-            return;
-        };
-        let name = m.name.clone();
-        let steam_id = workshop_id_of(m);
         let lang = self.translations.target_lang;
-        self.translations.show_batch_results = false;
-        let query = format!("{} {}", name, lang.search_suffix());
-        self.translations.search_query = query.clone();
-        self.status_message = tr!(
-            "Поиск в Workshop: {}...",
-            "Searching the Workshop: {}...",
-            "正在搜索创意工坊：{}...",
-            query
-        );
-
+        let installed = workshop_ids_of(&self.all_mods);
         let route = self.workshop_route();
-        self.translations.search_rx = Some(self.spawn_task(move || {
-            let raw = search_steam_workshop(&query, &route)?;
-            let found = raw.len();
-            // Keep only translations of this mod in the selected language,
-            // drop the mod itself and unrelated items, best matches first.
-            let filtered = filter_and_rank_workshop_translations(raw, &name, steam_id.as_deref(), lang);
-            let status = tr!(
-                "Workshop: найдено {}, подходящих переводов «{}»: {}",
-                "Workshop: found {}, matching translations of \"{}\": {}",
-                "创意工坊：找到 {} 个，「{}」的匹配翻译：{}",
-                found,
-                name,
-                filtered.len()
-            );
-            Ok((filtered, status))
-        }));
+        let key = searched.id.clone();
+        self.translations.answers.remove(&key);
+        let rx = self.spawn_task(move || searched.search(lang, &installed, &route, false));
+        self.translations.asked.insert(key, Some(rx));
+    }
+
+    /// The same words in the Workshop search by text, for the user to change.
+    pub fn find_translations_by_hand(&mut self, name: &str) {
+        let tr = &mut self.translations;
+        tr.search_query = format!("{name} {}", tr.target_lang.search_suffix());
+        tr.section = TranslationsSection::Search;
+        self.search_workshop_custom();
     }
 
     pub fn is_batch_searching(&self) -> bool {
@@ -138,40 +307,29 @@ impl App {
         }
         let lang = self.translations.target_lang;
         let installed_steam = workshop_ids_of(&self.all_mods);
-        let translated: std::collections::HashSet<String> = self
-            .all_mods
-            .iter()
-            .filter(|m| m.is_translation_mod && lang.matches_mod_info(m))
-            .filter_map(|m| m.parent_package_id.as_deref().map(str::to_lowercase))
-            .collect();
-
-        let mut skipped = 0;
-        let mut seen = std::collections::HashSet::new();
-        let mut candidates: Vec<(String, String, Option<String>)> = Vec::new();
-        for id in &self.active_mods {
-            let Some(m) = self.find_mod(id) else { continue };
-            if self.is_official_mod(m) || m.is_translation_mod || !seen.insert(m.package_id.to_lowercase()) {
-                continue;
-            }
-            if lang.is_built_into(m) || translated.contains(&m.package_id.to_lowercase()) {
-                skipped += 1;
-                continue;
-            }
-            candidates.push((m.package_id.to_lowercase(), m.name.clone(), workshop_id_of(m)));
-        }
+        let (needed, translated): (Vec<_>, Vec<_>) = self
+            .mods_to_translate(false)
+            .into_iter()
+            .partition(|(_, has)| has.is_none());
+        let skipped = translated.len();
+        let candidates: Vec<SearchedMod> = needed.iter().map(|(m, _)| SearchedMod::new(m)).collect();
 
         self.translations.batch_results.clear();
         self.translations.batch_checked.clear();
         self.translations.batch_rejected.clear();
+        self.translations.answers.clear();
+        self.translations.folded.clear();
         self.translations.batch_lang = lang;
+        self.translations.batch_searched = true;
         self.translations.batch_skipped = skipped;
+        self.translations.batch_errors = 0;
         self.translations.batch_progress = (0, candidates.len());
-        self.translations.show_batch_results = true;
+        self.translations.listed = ListedMods::Found;
         if candidates.is_empty() {
             self.status_message = tr!(
-                "Все активные моды уже переведены на {} — искать нечего",
-                "Every active mod already has {} — nothing to search",
-                "所有已启用的模组都已有 {} — 无需搜索",
+                "Искать нечего: нет активных модов, которым нужен перевод на {}",
+                "Nothing to search: no active mod needs a {} translation",
+                "无需搜索：没有需要 {} 翻译的已启用模组",
                 lang.label()
             );
             return;
@@ -206,34 +364,12 @@ impl App {
                             break;
                         }
                         let i = next.fetch_add(1, Ordering::Relaxed);
-                        let Some((package_id, name, steam_id)) = candidates.get(i) else {
+                        let Some(searched) = candidates.get(i) else {
                             break;
                         };
-                        let query = format!("{} {}", name, lang.search_suffix());
-                        match search_steam_workshop(&query, &route) {
-                            Ok(raw) => {
-                                let has_installed = crate::matcher::translation_installed(
-                                    &raw,
-                                    name,
-                                    steam_id.as_deref(),
-                                    lang,
-                                    &installed_steam,
-                                );
-                                let items = crate::matcher::translations_for_mod(
-                                    raw,
-                                    name,
-                                    steam_id.as_deref(),
-                                    lang,
-                                    &installed_steam,
-                                );
-                                if !items.is_empty() {
-                                    let _ = tx.send(BatchSearchMsg::Found(ModTranslations {
-                                        package_id: package_id.clone(),
-                                        mod_name: name.clone(),
-                                        items,
-                                        has_installed,
-                                    }));
-                                }
+                        match searched.search(lang, &installed_steam, &route, true) {
+                            Ok(found) => {
+                                let _ = tx.send(BatchSearchMsg::Answer(found));
                             }
                             Err(_) => {
                                 errors.fetch_add(1, Ordering::Relaxed);
@@ -318,7 +454,8 @@ impl App {
 
     /// Opens the Translations tab on the modpack search results.
     pub fn open_batch_translations(&mut self) {
-        self.translations.show_batch_results = true;
+        self.translations.section = TranslationsSection::Mods;
+        self.translations.listed = ListedMods::Found;
         self.current_tab = AppTab::Translations;
     }
 
@@ -334,17 +471,12 @@ impl App {
         for msg in messages {
             match msg {
                 BatchSearchMsg::Progress { done, total } => self.translations.batch_progress = (done, total),
-                BatchSearchMsg::Found(found) => {
-                    // The best match of each mod is ticked; results stay sorted by mod name.
+                BatchSearchMsg::Answer(found) => {
+                    // The best match of each mod is ticked.
                     if let Some(best) = self.translation_to_tick(&found) {
                         self.translations.batch_checked.insert(best);
                     }
-                    let key = found.mod_name.to_lowercase();
-                    let pos = self
-                        .translations
-                        .batch_results
-                        .partition_point(|r| r.mod_name.to_lowercase() < key);
-                    self.translations.batch_results.insert(pos, found);
+                    self.translations.keep(found);
                 }
                 BatchSearchMsg::Done {
                     searched,
@@ -355,6 +487,7 @@ impl App {
         }
         if let Some((searched, errors, cancelled)) = finished {
             self.translations.batch_rx = None;
+            self.translations.batch_errors = errors;
             let mut msg = tr!(
                 "Проверено модов: {} | с переводом на {}: {}",
                 "Mods checked: {} | with a {} translation: {}",
@@ -379,6 +512,16 @@ impl App {
             self.translations.batch_rx = None;
             self.status_message = task_lost();
         }
+    }
+
+    /// Subscribes to one of the found translations.
+    pub fn subscribe_translation(&mut self, id: &str) {
+        if self.steam_busy() {
+            return;
+        }
+        self.translations.batch_checked.remove(id);
+        self.translations.batch_subscribed.insert(id.to_string());
+        self.subscribe_steam_mod(id);
     }
 
     /// Subscribes to the ticked translations in one Steam session (background).
@@ -417,7 +560,6 @@ impl App {
         if self.translations.search_rx.is_some() || self.translations.search_query.trim().is_empty() {
             return;
         }
-        self.translations.show_batch_results = false;
         let query = self.translations.search_query.clone();
         self.status_message = tr!(
             "Поиск в Workshop: {}...",
@@ -443,6 +585,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::test_screen::Screen;
+    use crate::ui::view_translations::render_translations_view;
 
     fn found(name: &str, items: &[&str], has_installed: bool) -> ModTranslations {
         ModTranslations {
@@ -456,6 +600,144 @@ mod tests {
                 })
                 .collect(),
             has_installed,
+        }
+    }
+
+    /// Three enabled mods (Alpha has Russian of its own, Beta by a translation, Gamma none), a
+    /// disabled one and the translation, which is disabled too.
+    fn app_with_mods() -> App {
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        let on_disk = |id: &str, name: &str| ModInfo {
+            package_id: id.into(),
+            name: name.into(),
+            supported_versions: vec!["1.7".into()],
+            ..Default::default()
+        };
+        app.all_mods = vec![
+            on_disk("x.gamma", "Gamma"),
+            on_disk("x.alpha", "Alpha"),
+            on_disk("X.Beta", "Beta"),
+            on_disk("x.off", "Off"),
+            on_disk("ru.beta", "Beta Russian Language Pack"),
+        ];
+        app.all_mods[1].languages = vec!["Russian".into()];
+        app.all_mods[4].languages = vec!["Russian".into()];
+        app.all_mods[4].is_translation_mod = true;
+        app.all_mods[4].parent_package_id = Some("x.beta".into());
+        app.all_mods[4].translation_of = Some("x.beta".into());
+        app.rebuild_mod_index();
+        app.active_mods = ["x.gamma", "x.alpha", "x.beta"].map(String::from).to_vec();
+        app
+    }
+
+    /// 23.12.2026: "for the selected mod" sent to another section, for a mod chosen on another tab.
+    #[test]
+    fn a_mod_is_chosen_in_the_list_and_its_translations_open_under_it() {
+        let mut app = app_with_mods();
+        let mut screen = Screen::new(1100.0, 700.0, 1.0);
+        screen.draw(|ui| render_translations_view(&mut app, ui));
+        assert!(screen.shows("Gamma") && !screen.shows("Alpha") && !screen.shows("Beta"));
+        // With patches it isn't a translation to delete, but one it is.
+        let mods = std::mem::take(&mut app.all_mods);
+        app.all_mods = mods.clone();
+        app.all_mods[4].is_translation_mod = false;
+        app.all_mods[4].parent_package_id = None;
+        app.active_mods.push("ru.beta".into());
+        screen.draw(|ui| render_translations_view(&mut app, ui));
+        assert!(screen.shows("Gamma") && !screen.shows("Beta"));
+        app.all_mods = mods;
+
+        // Steam has answered already, so that the click doesn't ask it.
+        let title = "Gamma RUS";
+        let mut answer = found("x.gamma", &["7"], false);
+        answer.mod_name = "Gamma".into();
+        answer.items[0].title = title.into();
+        app.translations.keep(answer);
+        let at = screen.text("Gamma").center();
+        screen.click(at, |ui| render_translations_view(&mut app, ui));
+        assert_eq!(app.translations.section, TranslationsSection::Mods);
+        assert!(screen.text(title).top() > screen.text("Gamma").top());
+        screen.click(at, |ui| render_translations_view(&mut app, ui));
+        assert!(!screen.shows(title));
+
+        // A search by name goes through all the mods, disabled ones too.
+        for (query, shown) in [("alp", "Alpha"), ("X.BETA", "Beta"), ("off", "Off")] {
+            app.translations.mod_query = query.into();
+            screen.draw(|ui| render_translations_view(&mut app, ui));
+            assert!(screen.shows(shown) && !screen.shows("Gamma"), "{query}");
+        }
+    }
+
+    #[test]
+    fn steams_answer_about_one_mod_comes_into_the_list() {
+        let mut app = app_with_mods();
+        let mut answer = |id: &str, answer: Option<Result<ModTranslations, String>>| {
+            let (tx, rx) = channel();
+            app.translations.asked.insert(id.into(), Some(rx));
+            answer.into_iter().for_each(|answer| tx.send(answer).unwrap());
+            drop(tx);
+            app.poll_translation_search();
+            assert!(app.translations.asked.is_empty(), "{id}");
+            let names = app.translations.batch_results.iter().map(|r| r.mod_name.clone());
+            (names.collect::<Vec<_>>(), app.translations.answers[id].is_ok())
+        };
+        assert_eq!(
+            answer("m", Some(Ok(found("m", &["1"], false)))),
+            (vec!["m".into()], true)
+        );
+        assert_eq!(
+            answer("b", Some(Ok(found("b", &["2"], false)))),
+            (vec!["b".into(), "m".into()], true)
+        );
+        assert_eq!(
+            answer("a", Some(Ok(found("a", &[], false)))),
+            (vec!["b".into(), "m".into()], true)
+        );
+        assert_eq!(
+            answer("m", Some(Ok(found("m", &[], false)))),
+            (vec!["b".into()], true),
+            "gone since"
+        );
+        assert_eq!(answer("c", Some(Err("no net".into()))), (vec!["b".into()], false));
+        assert_eq!(answer("d", None), (vec!["b".into()], false), "the search broke down");
+    }
+
+    /// 23.12.2026: the list named the package ID of the mod.
+    #[test]
+    fn an_installed_translation_names_its_mod() {
+        let mut app = app_with_mods();
+        app.translations.section = TranslationsSection::Installed;
+        let mut screen = Screen::new(1100.0, 700.0, 1.0);
+        screen.draw(|ui| render_translations_view(&mut app, ui));
+        let (name, title) = (screen.text("Beta"), screen.text("Beta Russian Language Pack"));
+        assert!(name.right() < title.left() && !screen.shows("x.beta") && !screen.shows("X.Beta"));
+        screen.text(tr!("выключен", "disabled", "已停用"));
+        app.translations.installed_query = "gamma".into();
+        screen.draw(|ui| render_translations_view(&mut app, ui));
+        assert!(!screen.shows("Beta"));
+    }
+
+    #[test]
+    fn the_translations_page_fits_small_windows() {
+        let mut app = app_with_mods();
+        app.all_mods[0].name = "A long name of a mod ".repeat(5);
+        app.translations.keep(found("x.gamma", &["7", "8"], true));
+        app.translations.folded.insert("x.gamma".into(), true);
+        app.translations.batch_searched = true;
+        let sections = [TranslationsSection::Mods, TranslationsSection::Installed];
+        for (width, text_scale) in [(576.0, 1.0), (576.0, 1.5), (800.0, 1.5), (1100.0, 1.0)] {
+            for section in sections {
+                app.translations.section = section;
+                let mut screen = Screen::new(width, 440.0, text_scale);
+                screen.draw(|ui| render_translations_view(&mut app, ui));
+                assert_eq!(
+                    screen.unreadable(),
+                    Vec::<String>::new(),
+                    "{width} {text_scale} {section:?}"
+                );
+            }
         }
     }
 
@@ -489,5 +771,45 @@ mod tests {
         app.tick_translation("5", true);
         assert_eq!(app.translations.batch_checked.len(), 3);
         assert!(!app.translations.batch_rejected.contains("5"));
+    }
+
+    /// 22.12.2026: before the first search the tab said that every active mod had the language,
+    /// and after a change of language it showed the previous search's "none found".
+    #[test]
+    fn nothing_is_said_about_mods_that_were_not_searched() {
+        let mut app = App::build(None);
+        app.active_mods.clear();
+        assert_eq!(app.translations.why_empty(), NoTranslations::NotSearched);
+
+        // No active mods: known without asking Steam, but only once asked for.
+        app.start_batch_translation_search();
+        assert!(!app.is_batch_searching());
+        assert_eq!(app.translations.why_empty(), NoTranslations::NothingToSearch);
+
+        app.translations.forget_found();
+        assert_eq!(app.translations.why_empty(), NoTranslations::NotSearched);
+    }
+
+    #[test]
+    fn a_silent_steam_is_not_a_missing_translation() {
+        let mut app = App::build(None);
+        app.translations.batch_searched = true;
+        let mut search = |errors: usize| {
+            let (tx, rx) = channel();
+            app.translations.batch_rx = Some(rx);
+            assert_eq!(app.translations.why_empty(), NoTranslations::Searching);
+            tx.send(BatchSearchMsg::Progress { done: 2, total: 5 }).unwrap();
+            tx.send(BatchSearchMsg::Done {
+                searched: 2,
+                errors,
+                cancelled: true,
+            })
+            .unwrap();
+            app.poll_batch_search();
+            app.translations.why_empty()
+        };
+        assert_eq!(search(2), NoTranslations::NoAnswer);
+        assert_eq!(search(1), NoTranslations::NotFound, "one mod was checked");
+        assert_eq!(search(0), NoTranslations::NotFound);
     }
 }

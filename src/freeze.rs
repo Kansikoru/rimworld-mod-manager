@@ -22,7 +22,8 @@ pub const MARKER: &str = "rmm_frozen.json";
 pub struct Frozen {
     #[serde(default)]
     pub workshop_id: Option<String>,
-    /// Unix time of the freeze.
+    /// How new the copy is (unix seconds): the time of the freeze, or since when a version that was
+    /// brought back had been here.
     #[serde(default)]
     pub frozen_at: u64,
     /// The folder is a copy made by freezing (unfreezing removes it); `false`: the mod's
@@ -72,12 +73,8 @@ fn folder_name(name: &str) -> String {
     }
 }
 
-/// Marks `dir` frozen now (a restored previous version, `mod_versions.rs`).
-pub(crate) fn mark_frozen(dir: &Path, workshop_id: Option<String>, copy: bool) -> Result<(), String> {
-    let frozen_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+/// Marks an older version of a mod that was brought back (`mod_versions.rs`).
+pub(crate) fn mark_frozen(dir: &Path, workshop_id: Option<String>, frozen_at: u64, copy: bool) -> Result<(), String> {
     write_marker(
         dir,
         &Frozen {

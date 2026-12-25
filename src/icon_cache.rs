@@ -102,7 +102,7 @@ impl IconDiskCache {
     }
 }
 
-fn to_color_image(rgba: &image::RgbaImage) -> egui::ColorImage {
+pub fn to_color_image(rgba: &image::RgbaImage) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
 }
 

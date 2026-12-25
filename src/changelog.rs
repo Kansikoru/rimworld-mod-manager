@@ -19,14 +19,21 @@ pub fn page_url(workshop_id: &str) -> String {
 }
 
 static NOTE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?s)<p id="(\d+)">(.*?)</p>"#).unwrap());
-static BREAK_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<br\s*/?>").unwrap());
+/// A new line: a break, or the end of a heading or a list's item (a break in it is the same one).
+static BREAK_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:<br\s*/?>\s*)?</(?:div|li|h\d|tr)>|<br\s*/?>").unwrap());
+static ITEM_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<li\b[^>]*>").unwrap());
 static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
 static ENTITY_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);").unwrap());
 static BLANK_LINES_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n{3,}").unwrap());
 
-/// A note's HTML as plain text: `<br>` is a new line, other tags go, entities are decoded.
+/// What the game's own uploader writes when the author leaves the note empty.
+const NOT_WRITTEN: &str = "[Auto-generated text]: Update on ";
+
+/// A note's HTML as plain text: lines and list marks stay, other tags go, entities are decoded.
 fn html_to_text(html: &str) -> String {
     let text = BREAK_RE.replace_all(html, "\n");
+    let text = ITEM_RE.replace_all(&text, "• ");
     let text = TAG_RE.replace_all(&text, "");
     let text = ENTITY_RE.replace_all(&text, |caps: &regex::Captures| {
         let name = &caps[1];
@@ -58,9 +65,11 @@ pub fn parse(html: &str) -> Vec<ChangeNote> {
     NOTE_RE
         .captures_iter(html)
         .filter_map(|caps| {
+            let text = html_to_text(&caps[2]);
+            let written = !text.starts_with(NOT_WRITTEN) || text.contains('\n');
             Some(ChangeNote {
                 time: caps[1].parse().ok()?,
-                text: html_to_text(&caps[2]),
+                text: if written { text } else { String::new() },
             })
         })
         .collect()
@@ -101,6 +110,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn headings_and_lists_keep_their_lines() {
+        let html = r#"<div class="bb_h1">Overhaul</div><br><div class="bb_h2">Rifle</div><ul class="bb_ul"><li>Five variants<br></li><li>Takes <b>120</b> ticks</li></ul><br><div class="bb_h2">Launcher</div>Now one."#;
+        assert_eq!(
+            html_to_text(html),
+            "Overhaul\n\nRifle\n• Five variants\n• Takes 120 ticks\n\nLauncher\nNow one."
+        );
+    }
+
+    #[test]
     fn notes_of_a_page() {
         let html = r#"<div class="detailBox workshopAnnouncement noFooter changeLogCtn">
             <div class="changelog headline">Update: 15 Oct @ 5:04am</div>
@@ -108,9 +126,10 @@ mod tests {
             </div>
             <div class="detailBox workshopAnnouncement noFooter changeLogCtn">
             <p id="1791825433"></p>
+            <p id="1791825432">[Auto-generated text]: Update on 12/15/2026 5:32:46 PM.</p>
             <p class="other">not a note</p>"#;
         let notes = parse(html);
-        assert_eq!(notes.len(), 2);
+        assert_eq!(notes.len(), 3);
         assert_eq!(notes[0].time, 1792065891);
         assert_eq!(
             notes[0].text,
@@ -118,6 +137,7 @@ mod tests {
         );
         // The author wrote nothing about this update.
         assert_eq!((notes[1].time, notes[1].text.as_str()), (1791825433, ""));
+        assert_eq!((notes[2].time, notes[2].text.as_str()), (1791825432, ""));
         assert!(parse("<html>Sign in</html>").is_empty());
         assert_eq!(
             page_url("2009463077"),

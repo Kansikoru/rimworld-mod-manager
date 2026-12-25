@@ -23,6 +23,9 @@ pub const ICON_CLOSE: ImageSource<'static> = egui::include_image!("../../assets/
 pub const ICON_PLUS: ImageSource<'static> = egui::include_image!("../../assets/icons/plus.svg");
 pub const ICON_FOLDER: ImageSource<'static> = egui::include_image!("../../assets/icons/folder.svg");
 pub const ICON_STEAM: ImageSource<'static> = egui::include_image!("../../assets/icons/steam.svg");
+pub const ICON_EXTERNAL: ImageSource<'static> = egui::include_image!("../../assets/icons/external.svg");
+pub const ICON_PANEL_RIGHT: ImageSource<'static> = egui::include_image!("../../assets/icons/panel_right.svg");
+pub const ICON_NOTE: ImageSource<'static> = egui::include_image!("../../assets/icons/note.svg");
 pub const ICON_INFO: ImageSource<'static> = egui::include_image!("../../assets/icons/info.svg");
 pub const ICON_SHIELD: ImageSource<'static> = egui::include_image!("../../assets/icons/shield.svg");
 pub const ICON_ROCKET: ImageSource<'static> = egui::include_image!("../../assets/icons/rocket.svg");
@@ -47,8 +50,8 @@ pub const ICON_STATUS_WORKSHOP: ImageSource<'static> = egui::include_image!("../
 pub const ICON_DOT: ImageSource<'static> = egui::include_image!("../../assets/icons/dot.svg");
 
 // Brand
-/// The in-app logo in two white layers: the planet (painted in the theme's text color) and the
-/// gear (painted in the accent), so it fits every theme. The app icon itself is `assets/icon.svg`.
+/// The in-app logo in two white layers, the planet and the gear, painted in the colors of the
+/// program's icon (`app_icon::paint_logo`). The icon itself is `assets/icon.svg`.
 pub const ICON_LOGO_BODY: ImageSource<'static> = egui::include_image!("../../assets/icons/logo_body.svg");
 pub const ICON_LOGO_ACCENT: ImageSource<'static> = egui::include_image!("../../assets/icons/logo_accent.svg");
 

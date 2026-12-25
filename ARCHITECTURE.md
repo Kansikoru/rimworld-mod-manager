@@ -37,6 +37,7 @@ RimWorld Mod Manager: a Rust program (window on egui/eframe) that manages mods f
 - **All state** lives in one struct, `App` (`src/app.rs`). Big areas have their own part of the state and their own file in `src/app/`.
 - **Long work** runs on background threads: `App::spawn_task` starts it, `App::poll_background_tasks` collects the result every frame. The window never freezes.
 - **Steam** is talked to through a separate invisible process: the same exe started with `--steam-helper`. For why, see [Steam and the Workshop](#steam-and-the-workshop).
+- **Other windows** are drawn by `ui::windows`: `dialog` for a question or a list, `ask` for a question with a field, `pane` for a detached part of the program. They are windows of the system, but for tests and Steam Deck's Game Mode, where they stay inside the program's.
 - **Texts** come in three languages: Russian, English, Chinese.
 
 ## Where to look to change…
@@ -51,6 +52,7 @@ RimWorld Mod Manager: a Rust program (window on egui/eframe) that manages mods f
 | Deleting mods | [cleaner.rs](src/cleaner.rs), started from `App::confirm_pending_delete` |
 | Deleting a modpack with its mods | [app/pack_delete.rs](src/app/pack_delete.rs) |
 | Counters that update by themselves | [mod_watch.rs](src/mod_watch.rs) |
+| "Updated since the last save" | [mod_updates.rs](src/mod_updates.rs), [app/updated_mods.rs](src/app/updated_mods.rs), [ui/view_updated.rs](src/ui/view_updated.rs) |
 | The Workshop tab and "Downloaded" | [workshop_browse.rs](src/workshop_browse.rs), [app/workshop_tab.rs](src/app/workshop_tab.rs), [ui/view_workshop.rs](src/ui/view_workshop.rs) |
 | Finding translations | [matcher.rs](src/matcher.rs), [app/translations_tab.rs](src/app/translations_tab.rs) |
 | Reading logs and crashes | [analyzer.rs](src/analyzer.rs) |
@@ -58,6 +60,7 @@ RimWorld Mod Manager: a Rust program (window on egui/eframe) that manages mods f
 | Colours and themes | [ui/theme.rs](src/ui/theme.rs) |
 | Seasonal look (snow, leaves, garland) | [ui/seasons.rs](src/ui/seasons.rs) |
 | Buttons, tags, cards | [ui/components.rs](src/ui/components.rs) |
+| Windows with questions and lists | [ui/windows.rs](src/ui/windows.rs) |
 | Paths and quirks of Windows, Linux, macOS | [platform/](src/platform) |
 | Version number | [Cargo.toml](Cargo.toml) |
 
@@ -81,26 +84,30 @@ Areas of the application, `src/app/`:
 | [modpacks_tab.rs](src/app/modpacks_tab.rs) | Modpacks: create, enable, rename, compare, merge, import and export |
 | [pack_delete.rs](src/app/pack_delete.rs) | "Delete with its mods": what goes, what stays and who keeps it |
 | [saves_tab.rs](src/app/saves_tab.rs) | Saves: a save's mods, comparing, renaming, deleting |
-| [translations_tab.rs](src/app/translations_tab.rs) | Finding translations for one mod and for a whole modpack, ticks, subscribing |
+| [translations_tab.rs](src/app/translations_tab.rs) | Which mods need a translation, finding one for a mod or for the whole modpack, ticks, subscribing |
 | [optimizer_tab.rs](src/app/optimizer_tab.rs) | Running and rolling back texture optimization, the video memory check before playing |
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Log analysis, the companion, the last working order |
 | [backups_tab.rs](src/app/backups_tab.rs) | Copies of the load order, saves and settings: listing them and putting them back |
+| [updated_mods.rs](src/app/updated_mods.rs) | Which mods Steam has updated since the last save, going back to an older version |
 | [content_check.rs](src/app/content_check.rs) | Checking a list by the mods' files: code that is missing, overrides, what a save would lose, reasons for a place, replacements |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Finding the broken mod step by step |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Installing SteamCMD and downloading through it |
+| [tab_windows.rs](src/app/tab_windows.rs) | Tabs taken out of the program into windows of their own |
+| [picture.rs](src/app/picture.rs) | The large picture of what is open: a save's map, a mod's preview |
 
 ## Mods on disk
 
 | File | What it does |
 |---|---|
 | [scanner.rs](src/scanner.rs) | Reads mod folders and `About.xml`, works out content and languages, drops duplicates with the same packageId |
-| [mod_watch.rs](src/mod_watch.rs) | Watches the mod folders: a look every 2 seconds moves the counters, a full scan starts by itself now and then |
+| [mod_watch.rs](src/mod_watch.rs) | Watches the mod folders and Steam's record of the versions in them: a look every 2 seconds moves the counters, a full scan starts by itself now and then |
 | [categories.rs](src/categories.rs) | A mod's category from what is inside it. The user's own categories win |
 | [matcher.rs](src/matcher.rs) | What is a translation and of which mod, matching translations by name |
 | [game_install.rs](src/game_install.rs) | Which game is installed (1.6 Unity or 1.7 Waylith), where its files are, whether it runs, clearing its cache |
 | [cleaner.rs](src/cleaner.rs) | Unsubscribing and moving folders to the Recycle Bin. Never deletes Core or DLCs |
 | [freeze.rs](src/freeze.rs) | "Freeze": keep the current version of a mod |
 | [mod_colors.rs](src/mod_colors.rs) | Colour marks of mods |
+| [mod_notes.rs](src/mod_notes.rs) | The player's notes on mods and names for the colours |
 | [relations.rs](src/relations.rs) | Highlighting related mods: translations, add-ons, dependencies |
 | [icon_cache.rs](src/icon_cache.rs) | Cache of mod pictures |
 | [mod_content.rs](src/mod_content.rs) | What the game loads from each mod with this list: DLLs, defs, replacing patches. What was read is cached |
@@ -146,7 +153,7 @@ Among mods whose order doesn't matter, the group decides (frameworks, races, ite
 | [workshop_search.rs](src/workshop_search.rs) | Searching the Workshop by name |
 | [workshop_db.rs](src/workshop_db.rs) | The "packageId ↔ Workshop number" database |
 | [name_search.rs](src/name_search.rs) | Finding missing mods by name |
-| [mod_updates.rs](src/mod_updates.rs) | Which mods are out of date, loading what collections contain |
+| [mod_updates.rs](src/mod_updates.rs) | Which mods are out of date, which ones Steam has already updated, loading what collections contain |
 | [changelog.rs](src/changelog.rs) | A mod's change notes from its Workshop page |
 | [steamcmd.rs](src/steamcmd.rs) | Downloading mods without the Steam client |
 
@@ -167,9 +174,9 @@ Among mods whose order doesn't matter, the group decides (frameworks, races, ite
 | [modlist_settings.rs](src/modlist_settings.rs) | Mod settings kept with a modpack |
 | [modlist_images.rs](src/modlist_images.rs) | Modpack pictures |
 | [modlist_tags.rs](src/modlist_tags.rs) | Modpack tags |
-| [saves.rs](src/saves.rs) | A save's mod list, save backups |
+| [saves.rs](src/saves.rs) | A save's mod list, save backups. Reads saves packed by mods (gzip, zstd), and the folders, map pictures and notes of the RimSaves mod |
 | [save_content.rs](src/save_content.rs) | What of the mods is in a save: creatures, items, the rest |
-| [mod_versions.rs](src/mod_versions.rs) | A mod's previous version before an update, and bringing it back |
+| [mod_versions.rs](src/mod_versions.rs) | Which versions of a mod were here before (by Steam's log and record), and bringing one back. [steamcmd.rs](src/steamcmd.rs) downloads it by its number |
 | [last_good.rs](src/last_good.rs) | The last working set of mods: what has changed since |
 
 ## Diagnostics
@@ -196,7 +203,7 @@ Among mods whose order doesn't matter, the group decides (frameworks, races, ite
 | File | What it does |
 |---|---|
 | [settings.rs](src/settings.rs) | The program's settings: paths, language, launch options, SteamCMD |
-| [ui_prefs.rs](src/ui_prefs.rs) | Appearance: theme, font, text size, visible tabs |
+| [ui_prefs.rs](src/ui_prefs.rs) | Appearance: theme, accent, icon colours, font, text size, visible tabs, where the mod's card is |
 | [settings_backup.rs](src/settings_backup.rs) | Moving the settings as one file |
 | [fonts.rs](src/fonts.rs) | Loading fonts |
 | [update_check.rs](src/update_check.rs) | Checks GitHub for a new version at the start (at most once an hour) and on a button. Downloads nothing by itself |
@@ -207,10 +214,12 @@ All in `src/ui/`. Screens only draw and call `App`'s methods.
 
 | File | What it shows |
 |---|---|
-| [view_mods.rs](src/ui/view_mods.rs) | Mods: available, active, details on the right |
+| [view_mods.rs](src/ui/view_mods.rs) | Mods: the available and the active list |
+| [mod_card.rs](src/ui/mod_card.rs) | The card of the chosen mod: under the active list, on the right, or in a window of its own with the mod's picture |
 | [view_workshop.rs](src/ui/view_workshop.rs) | Workshop: mods, collections, downloaded |
 | [view_sets.rs](src/ui/view_sets.rs) | Modpacks |
 | [view_saves.rs](src/ui/view_saves.rs) | Saves |
+| [pack_view.rs](src/ui/pack_view.rs) | What Modpacks and Saves share: the list on the left, the mods of the open one, the card with the missing ones |
 | [view_translations.rs](src/ui/view_translations.rs) | Translations |
 | [view_optimizer.rs](src/ui/view_optimizer.rs) | Optimization |
 | [view_analyzer.rs](src/ui/view_analyzer.rs) | The Log Analyzer and all its sections |
@@ -219,11 +228,15 @@ All in `src/ui/`. Screens only draw and call `App`'s methods.
 | [view_bisect.rs](src/ui/view_bisect.rs) | The "Find the broken mod" window |
 | [view_name_search.rs](src/ui/view_name_search.rs) | The "Find mods by name" window |
 | [view_changelog.rs](src/ui/view_changelog.rs) | The "What changed" window |
+| [view_updated.rs](src/ui/view_updated.rs) | The line on the Mods tab and the "Updated since the last save" window |
 | [view_content.rs](src/ui/view_content.rs) | All that `content_check` tells: lines of the dependency alert, notes in a mod's card, the analyzer's "What overrides what", what a save would lose |
 | [view_steamcmd.rs](src/ui/view_steamcmd.rs) | The SteamCMD window |
 | [view_search.rs](src/ui/view_search.rs) | App-wide search (Ctrl+K) |
-| [components.rs](src/ui/components.rs) | Shared elements: buttons, tags, cards, menu items |
-| [theme.rs](src/ui/theme.rs) | Themes and colours, the window's title bar |
+| [components.rs](src/ui/components.rs) | Shared elements: buttons, tags, cards, rows of settings, menu items |
+| [windows.rs](src/ui/windows.rs) | Every window besides the program's own: questions, lists, detached tabs. Real windows of the system, their size and place, their title bars |
+| [theme.rs](src/ui/theme.rs) | Themes and colours |
+| [app_icon.rs](src/ui/app_icon.rs) | The icon of the window and the taskbar and the logo in the side bar: in the theme's colours, the usual ones, or custom ones |
+| [color_picker.rs](src/ui/color_picker.rs) | The choice of any RGB colour |
 | [seasons.rs](src/ui/seasons.rs) | The seasonal look by the date: snow and a garland, petals, fireflies, leaves. Snow on tabs left unopened, a small scene in the Workshop's empty column |
 | [icons.rs](src/ui/icons.rs) | Icons |
 
@@ -264,6 +277,7 @@ On Windows everything is in `%LOCALAPPDATA%\RimWorldModManager`, on Linux in `~/
 | `steam_queue.json` | What is still to download and remove. Exists only while there is work |
 | `downloaded_collections.json` | The "Downloaded" section |
 | `category_overrides.json`, `mod_colors.json` | Categories and colours chosen by hand |
+| `mod_notes.json` | Notes on mods and names of the colours |
 | `user_order_rules.json` | The user's own order rules |
 | `ignored_order_warnings.json` | Pairs of mods whose order isn't warned about |
 | `community_rules.json` | Downloaded community rules |
@@ -271,7 +285,7 @@ On Windows everything is in `%LOCALAPPDATA%\RimWorldModManager`, on Linux in `~/
 | `modlist_tags.json`, `modlist_images\`, `modlist_settings\` | Modpack tags, pictures and settings |
 | `mod_settings_backup\` | Mod settings before a modpack's settings replaced them |
 | `backups\` | Copies of `ModsConfig.xml` |
-| `mod_versions\` | Previous versions of mods |
+| `mod_versions.json` | The numbers of the versions the mods had |
 | `texture_backup\`, `dds_manifest.tsv` | For rolling back texture optimization |
 | `last_good.json`, `load_times.json`, `bisect.json` | The last working order, load history, an unfinished broken-mod search |
 | `load_probe.csv`, `verbose_log_for_load_profile.txt` | Load measurements |
@@ -290,7 +304,7 @@ The game itself keeps the mod order and modpacks: `ModsConfig.xml` and the `ModL
 |---|---|
 | `assets/` | Icons, the app icon, Montserrat fonts |
 | `data/` | Built-in load order rules |
-| `tests/` | [steam_helper.rs](tests/steam_helper.rs): checks the helper process. `data/`: sample logs and reports. The other tests live inside the modules themselves. They don't touch the manager's or the game's real data: they have their own folder next to the test program (the manual `live_*` tests need the variable `RWMM_REAL_DATA=1`) |
+| `tests/` | [steam_helper.rs](tests/steam_helper.rs): checks the helper process. `data/`: sample logs and reports. The other tests live inside the modules themselves; [test_screen.rs](src/ui/test_screen.rs) draws a page for them without a window. They don't touch the manager's or the game's real data: they have their own folder next to the test program (the manual `live_*` tests need the variable `RWMM_REAL_DATA=1`) |
 | `packaging/` | Packaging for Linux and macOS |
 | `docs/` | Screenshots for the README, the roadmap |
 | `.github/workflows/` | Checks and releases |

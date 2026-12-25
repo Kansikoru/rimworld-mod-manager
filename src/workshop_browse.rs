@@ -720,7 +720,7 @@ fn follow_preview(url: &str, get: &mut dyn FnMut(&str) -> Option<Hop>) -> Option
     None
 }
 
-fn preview_limits() -> image::Limits {
+pub fn preview_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(PREVIEW_SIDE);
     limits.max_image_height = Some(PREVIEW_SIDE);
@@ -746,7 +746,8 @@ fn preview_hop(url: &str, limit: u64) -> Option<Hop> {
         .map(Hop::Body)
 }
 
-fn decode_preview(bytes: &[u8], max_width: u32, limits: image::Limits) -> Option<image::RgbaImage> {
+/// An RGBA image no wider than `max_width` from the bytes of a picture.
+pub fn decode_preview(bytes: &[u8], max_width: u32, limits: image::Limits) -> Option<image::RgbaImage> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;

@@ -4,6 +4,7 @@
 use eframe::egui::{self, Color32, Ui, Vec2};
 
 use super::components::*;
+use super::pack_view::{fold_row, row_end, row_name};
 use super::theme::THEME;
 use crate::app::content_check::{NeedGroup, OverlapRow, SaveLoss};
 use crate::app::App;
@@ -356,141 +357,139 @@ fn reason_text(other: &str, below: bool, why: OrderWhy) -> String {
 fn place_note(app: &mut App, ui: &mut Ui, id: &str) {
     const SHOWN: usize = 6;
     let title = tr!("Почему мод стоит здесь", "Why the mod is here", "模组为何在此位置");
-    egui::CollapsingHeader::new(egui::RichText::new(title).color(THEME.text_secondary).size(12.0))
-        .id_salt("why_this_place")
-        .show(ui, |ui| {
-            // Worked out only while the list is open.
-            let reasons = app.place_reasons(id);
-            let place = |id: &str| app.active_mods.iter().position(|a| a.eq_ignore_ascii_case(id));
-            let here = place(id);
-            let below: Vec<_> = reasons.below.iter().rev().collect();
-            let above: Vec<_> = reasons.above.iter().collect();
-            for (rules, is_below) in [(below, true), (above, false)] {
-                let text =
-                    |(other, why): &&(String, OrderWhy)| reason_text(&app.mod_display_name(other), is_below, *why);
-                for rule in rules.iter().take(SHOWN) {
-                    let broken = if is_below {
-                        place(&rule.0) > here
-                    } else {
-                        place(&rule.0) < here
-                    };
-                    if broken {
-                        let now = tr!("сейчас не так", "not so now", "目前并非如此");
-                        line(ui, format!("{} ({now})", text(rule)), THEME.accent_amber);
-                    } else {
-                        line(ui, text(rule), THEME.text_secondary);
-                    }
-                }
-                if rules.len() > SHOWN {
-                    let rest: Vec<String> = rules[SHOWN..].iter().take(40).map(text).collect();
-                    let more = tr!("и ещё {}", "and {} more", "以及另外 {} 个", rules.len() - SHOWN);
-                    line(ui, more, THEME.text_muted).on_hover_text(rest.join("\n"));
+    fold(ui, "why_this_place", title, false, |ui| {
+        // Worked out only while the list is open.
+        let reasons = app.place_reasons(id);
+        let place = |id: &str| app.active_mods.iter().position(|a| a.eq_ignore_ascii_case(id));
+        let here = place(id);
+        let below: Vec<_> = reasons.below.iter().rev().collect();
+        let above: Vec<_> = reasons.above.iter().collect();
+        for (rules, is_below) in [(below, true), (above, false)] {
+            let text = |(other, why): &&(String, OrderWhy)| reason_text(&app.mod_display_name(other), is_below, *why);
+            for rule in rules.iter().take(SHOWN) {
+                let broken = if is_below {
+                    place(&rule.0) > here
+                } else {
+                    place(&rule.0) < here
+                };
+                if broken {
+                    let now = tr!("сейчас не так", "not so now", "目前并非如此");
+                    line(ui, format!("{} ({now})", text(rule)), THEME.accent_amber);
+                } else {
+                    line(ui, text(rule), THEME.text_secondary);
                 }
             }
-            if let Some(tier) = reasons.tier {
-                let text = tr!(
-                    "Остальное решает группа: {}. Внутри группы сохраняется ваш порядок",
-                    "The group decides the rest: {}. Within a group your own order stays",
-                    "其余由分组决定：{}。组内保持你自己的顺序",
-                    tier_name(tier)
-                );
-                line(ui, text, THEME.text_muted);
+            if rules.len() > SHOWN {
+                let rest: Vec<String> = rules[SHOWN..].iter().take(40).map(text).collect();
+                let more = tr!("и ещё {}", "and {} more", "以及另外 {} 个", rules.len() - SHOWN);
+                line(ui, more, THEME.text_muted).on_hover_text(rest.join("\n"));
             }
-        });
+        }
+        if let Some(tier) = reasons.tier {
+            let text = tr!(
+                "Остальное решает группа: {}. Внутри группы сохраняется ваш порядок",
+                "The group decides the rest: {}. Within a group your own order stays",
+                "其余由分组决定：{}。组内保持你自己的顺序",
+                tier_name(tier)
+            );
+            line(ui, text, THEME.text_muted);
+        }
+    });
 }
 
 /// The page "Overrides" of the Log Analyzer: which active mods change the same things.
 pub fn overlaps_page(app: &App, ui: &mut Ui) {
     let page = &app.content;
-    card_container(ui, |ui| {
-        ui.set_width(ui.available_width());
-        line(
+    full_card(ui, |ui| {
+        hint(
             ui,
             tr!(
                 "Если два мода по-разному задают одно и то же (предмет, рецепт, значение), игра берёт то, что ниже в списке. Здесь показано, кто кого перекрывает в текущем списке. Это видно по файлам модов, запускать игру не нужно. То, что моды меняют кодом, сюда не входит.",
                 "When two mods define the same thing (an item, a recipe, a value) differently, the game takes the one lower in the list. Here is who overrides whom in the current list. It is read from the mods' files, without starting the game. What mods change by code isn't included.",
                 "当两个模组对同一内容（物品、配方、数值）有不同定义时，游戏采用列表中靠下的那个。这里显示当前列表中谁覆盖了谁。数据来自模组文件，无需启动游戏。不包括模组通过代码所做的修改。"
             ),
-            THEME.text_muted,
         );
         ui.add_space(6.0);
         if !page.checked_once() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                line(
+                hint(
                     ui,
                     tr!(
                         "Читаю файлы модов. В первый раз это может занять минуту",
                         "Reading the mods' files. The first time may take a minute",
                         "正在读取模组文件。首次可能需要一分钟"
                     ),
-                    THEME.text_muted,
                 );
             });
             return;
         }
         let (intended, others): (Vec<&OverlapRow>, Vec<&OverlapRow>) = page.overlaps.iter().partition(|o| o.intended);
         if others.is_empty() {
-            line(
-                ui,
-                tr!(
-                    "Моды не перекрывают друг друга",
-                    "No mod overrides another",
-                    "没有模组互相覆盖"
-                ),
-                THEME.accent_emerald,
+            let none = tr!(
+                "Моды не перекрывают друг друга",
+                "No mod overrides another",
+                "没有模组互相覆盖"
             );
+            wrapped(ui, none, THEME.accent_emerald);
         }
+        ui.spacing_mut().item_spacing.y = 2.0;
         for row in &others {
             overlap_row(ui, row);
         }
-        if !intended.is_empty() {
-            ui.add_space(6.0);
-            let title = tr!(
-                "Сделано нарочно: {}",
-                "Made on purpose: {}",
-                "有意为之：{}",
-                intended.len()
-            );
-            egui::CollapsingHeader::new(egui::RichText::new(title).color(THEME.text_secondary).size(12.0))
-                .id_salt("overlaps_intended")
-                .show(ui, |ui| {
-                    line(
-                        ui,
-                        tr!(
-                            "Один из модов сам называет другой в About.xml: скорее всего, он и создан, чтобы его менять.",
-                            "One of the mods names the other in its About.xml: most likely it is made to change it.",
-                            "其中一个模组在 About.xml 中提到了另一个：很可能就是为修改它而制作的。"
-                        ),
-                        THEME.text_muted,
-                    );
-                    for row in &intended {
-                        overlap_row(ui, row);
-                    }
-                });
+        if intended.is_empty() {
+            return;
         }
+        ui.add_space(8.0);
+        let title = tr!(
+            "Сделано нарочно: {}",
+            "Made on purpose: {}",
+            "有意为之：{}",
+            intended.len()
+        );
+        fold(ui, "overlaps_intended", &title, false, |ui| {
+            hint(
+                ui,
+                tr!(
+                    "Один из модов сам называет другой в About.xml: скорее всего, он и создан, чтобы его менять.",
+                    "One of the mods names the other in its About.xml: most likely it is made to change it.",
+                    "其中一个模组在 About.xml 中提到了另一个：很可能就是为修改它而制作的。"
+                ),
+            );
+            for row in &intended {
+                overlap_row(ui, row);
+            }
+        });
     });
 }
 
 fn overlap_row(ui: &mut Ui, row: &OverlapRow) {
     let title = tr!(
-        "«{}» перекрывает «{}»: {}",
-        "\"{}\" overrides \"{}\": {}",
-        "「{}」覆盖「{}」：{}",
+        "«{}» перекрывает «{}»",
+        "\"{}\" overrides \"{}\"",
+        "「{}」覆盖「{}」",
         row.winner.1,
-        row.loser.1,
-        row.lines.len()
+        row.loser.1
     );
-    egui::CollapsingHeader::new(egui::RichText::new(title).color(THEME.text_primary).size(12.0))
-        .id_salt((&row.winner.0, &row.loser.0))
-        .show(ui, |ui| {
-            for text in row.lines.iter().take(100) {
-                line(ui, text.as_str(), THEME.text_muted);
-            }
-            if row.lines.len() > 100 {
-                line(ui, format!("… {}", row.lines.len() - 100), THEME.text_muted);
-            }
-        });
+    let count = row.lines.len().to_string();
+    fold_row(
+        ui,
+        (&row.winner.0, &row.loser.0),
+        |ui| row_end(ui, &count, THEME.text_muted),
+        |ui| row_name(ui, &title, THEME.text_primary),
+        |ui| lines(ui, row.lines.iter().map(String::as_str)),
+    );
+}
+
+/// What an open row has to tell, at most a hundred lines of it.
+pub(super) fn lines<'a>(ui: &mut Ui, all: impl ExactSizeIterator<Item = &'a str>) {
+    let more = all.len().saturating_sub(100);
+    for text in all.take(100) {
+        hint(ui, text);
+    }
+    if more > 0 {
+        hint(ui, &tr!("и ещё {}", "and {} more", "以及另外 {} 个", more));
+    }
 }
 
 /// In the question about mods of the newest save that were just turned off.

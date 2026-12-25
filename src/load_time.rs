@@ -111,14 +111,7 @@ impl LoadTimeHistory {
 
     /// Saves history to the default path.
     pub fn save(&self) -> std::io::Result<()> {
-        let path = Self::path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, path)
+        crate::fs_util::save_json(&Self::path(), self)
     }
 
     /// Records a new launch and what changed since the previous one. Saved by the caller

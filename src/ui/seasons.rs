@@ -148,7 +148,7 @@ pub fn set(pref: SeasonPref) {
         Some("summer") => Some(Season::Summer),
         Some("autumn") => Some(Season::Autumn),
         Some(_) => None,
-        None if std::env::var_os("RWMM_SCREENSHOT").is_some_and(|p| !p.is_empty()) => None,
+        None if crate::app::taking_picture() => None,
         None => pref.season_today(),
     };
     let index = season.and_then(|s| Season::ALL.iter().position(|x| *x == s));

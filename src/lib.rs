@@ -23,6 +23,7 @@ pub mod load_time;
 pub mod matcher;
 pub mod mod_colors;
 pub mod mod_content;
+pub mod mod_notes;
 pub mod mod_updates;
 pub mod mod_versions;
 pub mod mod_watch;

@@ -5,10 +5,15 @@
 //! Steam's own record `appworkshop_294100.acf` (`WorkshopItemsInstalled/<id>/timeupdated`);
 //! a game without Steam has no record, so the newest file date of the mod folder is used
 //! instead (marked as an estimate).
+//!
+//! And the other way round: which mods Steam has already updated since a moment (`updated_since`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::mod_versions::Version;
+use crate::models::ModInfo;
 use crate::steam_web;
 use crate::workshop_browse::{attempt, with_retries, Attempt};
 
@@ -310,6 +315,12 @@ pub fn acf_path(workshop_content_dir: &Path) -> Option<PathBuf> {
 
 /// `WorkshopItemsInstalled` of Steam's record: Workshop ID -> `timeupdated` of the copy on disk.
 pub fn parse_acf_installed(text: &str) -> HashMap<String, u64> {
+    let versions = installed_versions(text).into_iter();
+    versions.map(|(id, version)| (id, version.since)).collect()
+}
+
+/// The same with Steam's number for that version (empty if the record has none).
+fn installed_versions(text: &str) -> HashMap<String, Version> {
     use crate::vdf::Value;
     let file = crate::vdf::parse(text);
     let installed = file
@@ -319,10 +330,113 @@ pub fn parse_acf_installed(text: &str) -> HashMap<String, u64> {
     items
         .iter()
         .filter_map(|(id, item)| match item {
-            Value::Block(item) => Some((id.clone(), item.text("timeupdated")?.parse().ok()?)),
+            Value::Block(item) => {
+                let version = Version {
+                    since: item.text("timeupdated")?.parse().ok()?,
+                    manifest: item.text("manifest").unwrap_or_default().to_string(),
+                };
+                Some((id.clone(), version))
+            }
             Value::Text(_) => None,
         })
         .collect()
+}
+
+/// The versions on disk, as Steam's own records say.
+#[derive(Debug, Default)]
+pub struct Records {
+    steam: HashMap<String, Version>,
+    steamcmd: HashMap<String, Version>,
+}
+
+impl Records {
+    /// `workshop_dir`: the Steam client's folder of the game's mods; `steamcmd_dir`: SteamCMD's own.
+    pub fn read(workshop_dir: Option<&Path>, steamcmd_dir: &Path) -> Self {
+        let read = |mods: &Path| {
+            let text = acf_path(mods).and_then(|record| std::fs::read_to_string(record).ok());
+            text.map(|text| installed_versions(&text)).unwrap_or_default()
+        };
+        let steamcmd_mods = steamcmd_dir.join("steamapps/workshop/content/294100");
+        Self {
+            steam: workshop_dir.map(read).unwrap_or_default(),
+            steamcmd: read(&steamcmd_mods),
+        }
+    }
+
+    /// The installed version of a mod, and when it was published. A copy in the Mods folder is
+    /// SteamCMD's: the Steam client's record of the same item is about another folder.
+    pub fn version(&self, m: &ModInfo) -> Option<&Version> {
+        let item = m.workshop_id()?;
+        let by_steam = m.steam_item_id.as_ref().and_then(|_| self.steam.get(&item));
+        by_steam.or_else(|| self.steamcmd.get(&item))
+    }
+
+    /// Every item with its version.
+    pub fn versions(&self) -> impl Iterator<Item = (&String, &Version)> {
+        let all = self.steam.iter().chain(&self.steamcmd);
+        all.filter(|(_, version)| !version.manifest.is_empty())
+    }
+}
+
+/// A mod that has become another version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdatedMod {
+    pub package_id: String,
+    pub workshop_id: String,
+    /// When its author published the version that is on disk now.
+    pub published: u64,
+}
+
+/// An update may come this long after it was published: Steam asks the Workshop every 45 minutes,
+/// but not while it is closed.
+const COMES_WITHIN: u64 = 30 * 24 * 60 * 60;
+
+/// The mods that were updated on this computer after `save` was made (unix seconds), the newest
+/// first. `in_save`: whether the save has the mod.
+pub fn updated_since(
+    save: u64,
+    in_save: impl Fn(&ModInfo) -> bool,
+    mods: &[ModInfo],
+    records: &Records,
+) -> Vec<UpdatedMod> {
+    let updated = mods.iter().filter_map(|m| {
+        let published = records.version(m)?.since;
+        // The folder is as old as the first download: an update only changes files in it.
+        let downloaded = || unix_secs(std::fs::metadata(&m.dir_path).and_then(|m| m.created()));
+        let is_updated = if in_save(m) {
+            // A folder made after the save is the mod downloaded again, maybe the same version.
+            let late = || downloaded().is_none_or(|at| at <= save) && came_after(&m.dir_path, save);
+            published > save || (published + COMES_WITHIN > save && late())
+        } else {
+            // Added to the list since: its first version is no update.
+            published > save && downloaded().is_some_and(|at| published > at)
+        };
+        is_updated.then_some(UpdatedMod {
+            package_id: m.package_id.clone(),
+            workshop_id: m.workshop_id()?,
+            published,
+        })
+    });
+    let mut updated: Vec<UpdatedMod> = updated.collect();
+    updated.sort_by(|a, b| (b.published, &a.package_id).cmp(&(a.published, &b.package_id)));
+    updated
+}
+
+fn unix_secs(time: std::io::Result<SystemTime>) -> Option<u64> {
+    Some(time.ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs())
+}
+
+/// Whether an update came into this folder after `save`. Steam writes only the files an update
+/// changes, so any new one tells. Only code and XML count: the optimizer makes pictures, and some
+/// mods keep small files of their own here.
+fn came_after(dir: &Path, save: u64) -> bool {
+    let files = walkdir::WalkDir::new(dir).into_iter().flatten();
+    files
+        .filter(|e| {
+            let ext = e.path().extension().and_then(|e| e.to_str()).unwrap_or_default();
+            ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("xml")
+        })
+        .any(|e| e.metadata().is_ok_and(|m| unix_secs(m.modified()) > Some(save)))
 }
 
 /// The newest modification time of the files in a mod folder (unix seconds).
@@ -533,6 +647,97 @@ mod tests {
         // A few hours apart: copying shifts dates, so not counted.
         let close = compare(&items, &remote, &empty, None, |_| Some(1786739756 - 3600));
         assert!(close.mods.is_empty());
+    }
+
+    #[test]
+    fn mods_updated_since_the_last_save() {
+        let root = std::env::temp_dir().join(format!("rwmm_updated_since_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let version = |since: u64| Version {
+            since,
+            manifest: String::new(),
+        };
+        let mut records = Records::default();
+        let mut mods = Vec::new();
+        // Its files and when they were written.
+        let mut add = |id: &str, published: u64, files: &[(&str, u64)]| {
+            for (file, at) in files {
+                let path = root.join(id).join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let file = std::fs::File::create(path).unwrap();
+                file.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(*at))
+                    .unwrap();
+            }
+            records.steam.insert(id.into(), version(published));
+            mods.push(ModInfo {
+                package_id: format!("mod.{id}"),
+                steam_item_id: Some(id.into()),
+                dir_path: root.join(id),
+                ..Default::default()
+            });
+        };
+        // The save is younger than the folders of this test.
+        let save = now + 1000;
+        add("after", save + 5, &[("About/About.xml", save - 50)]);
+        add("later", save + 9, &[("About/About.xml", save - 50)]);
+        let late = ("1.7/Assemblies/Code.DLL", save + 60);
+        add("came_after", save - 600, &[("About/About.xml", save - 500), late]);
+        // Made here: by the optimizer and by the mod itself.
+        let own = [
+            ("Textures/a.dds", save + 60),
+            ("Version.txt", save + 60),
+            ("a.xml", save - 1),
+        ];
+        add("same", save - 600, &own);
+        add("long_ago", save - 2 * COMES_WITHIN, &[late]);
+        let since = |save: u64, in_save: bool, records: &Records| {
+            let updated = updated_since(save, |_| in_save, &mods, records);
+            updated.into_iter().map(|m| m.workshop_id).collect::<Vec<_>>()
+        };
+        assert_eq!(since(save, true, &records), ["later", "after", "came_after"]);
+        assert_eq!(since(save + 100, true, &records), [""; 0]);
+
+        // Downloaded after the save (a disk that doesn't tell when is no help here).
+        if std::fs::metadata(&root).unwrap().created().is_ok() {
+            let save = now - 1000;
+            let same = |published: u64| Records {
+                steam: [("same".to_string(), version(published))].into(),
+                ..Default::default()
+            };
+            // Again, and nobody knows whether it was another version before.
+            assert_eq!(since(save, true, &same(save - 10)), [""; 0]);
+            assert_eq!(since(save, true, &same(save + 10)), ["same"]);
+            // For the first time; then an update.
+            assert_eq!(since(save, false, &same(save + 10)), [""; 0]);
+            assert_eq!(since(save, false, &same(now + 10)), ["same"]);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn each_copy_of_a_mod_has_its_own_record() {
+        let version = |id: &str, since: u64, manifest: &str| {
+            let manifest = manifest.to_string();
+            (id.to_string(), Version { since, manifest })
+        };
+        let records = Records {
+            steam: [version("7", 100, "11")].into(),
+            steamcmd: [version("7", 200, "22"), version("8", 300, "")].into(),
+        };
+        let copy = |subscription: Option<&str>, folder: &str| ModInfo {
+            steam_item_id: subscription.map(str::to_string),
+            dir_path: PathBuf::from("mods").join(folder),
+            ..Default::default()
+        };
+        let since = |m: ModInfo| records.version(&m).map(|v| v.since);
+        assert_eq!(since(copy(Some("7"), "7")), Some(100));
+        assert_eq!(since(copy(None, "7")), Some(200));
+        assert_eq!(since(copy(Some("8"), "8")), Some(300));
+        assert_eq!(since(copy(None, "Local")), None);
+        let mut numbers: Vec<&str> = records.versions().map(|(_, v)| v.manifest.as_str()).collect();
+        numbers.sort();
+        assert_eq!(numbers, ["11", "22"]);
     }
 
     #[test]

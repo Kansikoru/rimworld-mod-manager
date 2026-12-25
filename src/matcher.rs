@@ -19,27 +19,22 @@ pub fn classify_and_link_translations(mods: &mut [ModInfo]) {
     for m in mods.iter_mut() {
         if is_protected_package_id(&m.package_id) {
             m.is_translation_mod = false;
-            m.translation_like = false;
+            m.translation_of = None;
             m.parent_package_id = None;
             continue;
         }
 
-        let is_trans = detect_is_translation(m);
-        if is_trans {
-            m.is_translation_mod = true;
-            m.parent_package_id = find_parent_package_id(m, &id_to_index, &name_to_id);
-        } else {
-            m.is_translation_mod = false;
-            m.parent_package_id = None;
-        }
-        m.translation_like =
-            is_trans || (reads_like_translation(m) && find_parent_package_id(m, &id_to_index, &name_to_id).is_some());
+        m.is_translation_mod = detect_is_translation(m);
+        m.translation_of = (m.is_translation_mod || reads_like_translation(m))
+            .then(|| find_parent_package_id(m, &id_to_index, &name_to_id))
+            .flatten();
+        m.parent_package_id = m.translation_of.clone().filter(|_| m.is_translation_mod);
     }
 }
 
 /// A translation by its name that the strict rule doesn't take for one, because it brings a
 /// compatibility patch, translated textures or whole Defs along. Good enough for the category
-/// only: nothing is deleted by it. It also needs a mod on disk it belongs to.
+/// and for knowing that a mod is translated: nothing is deleted by it. It also needs a mod on disk it belongs to.
 fn reads_like_translation(m: &ModInfo) -> bool {
     let name = m.name.to_lowercase();
     let marked = crate::models::has_translation_keyword(&name) || crate::models::is_mod_name_translation_tagged(&name);
@@ -518,7 +513,7 @@ mod tests {
         {
             let mut mods = vec![parent.clone(), make(case)];
             classify_and_link_translations(&mut mods);
-            assert_eq!(mods[1].translation_like, expected, "{}", case.0);
+            assert_eq!(mods[1].translation_of.is_some(), expected, "{}", case.0);
             let translation = vec![crate::categories::ModCategory::Translation];
             assert_eq!(
                 crate::categories::compute_categories(&mods[1], 0) == translation,
@@ -531,7 +526,7 @@ mod tests {
             // Without the mod it belongs to, it's a mod of its own.
             let mut alone = vec![make(case)];
             classify_and_link_translations(&mut alone);
-            assert!(!alone[0].translation_like, "{}", case.0);
+            assert!(alone[0].translation_of.is_none(), "{}", case.0);
         }
     }
 
@@ -553,7 +548,7 @@ mod tests {
             if marked {
                 println!(
                     "{} {} | {} | langs {} defs {} ({}) dll {} patches {} textures {} other {} | deps {} after {} cat {:?}",
-                    if m.translation_like { "+" } else { "-" },
+                    if m.translation_of.is_some() { "+" } else { "-" },
                     m.name,
                     m.package_id,
                     m.languages.len(),

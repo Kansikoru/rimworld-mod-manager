@@ -138,7 +138,6 @@ impl App {
 
     /// Opens the window.
     pub fn request_pack_delete(&mut self, pack: Pack) {
-        self.load_downloaded_collections();
         let by_item = self.packages_by_item();
         let collection_mods = |item: &crate::workshop_browse::WorkshopItem| -> HashSet<String> {
             let ids: Vec<String> = item.children.iter().filter_map(|c| by_item.get(c).cloned()).collect();
@@ -247,10 +246,9 @@ impl App {
         let Some(mut window) = self.pack_delete.take() else {
             return;
         };
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut close = false;
         let mut confirm = false;
         let mut replan = false;
-        let (width, max_height) = crate::ui::components::dialog_size(ctx, 520.0);
         let title = match window.pack {
             Pack::Modpack(_) => tr!(
                 "Удалить сборку вместе с модами?",
@@ -263,141 +261,129 @@ impl App {
                 "删除合集及其模组？"
             ),
         };
-        egui::Window::new(title)
-            .id(egui::Id::unique("pack_delete_window"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                let text = |ui: &mut egui::Ui, text: String, color| {
-                    ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
-                };
-                text(ui, window.name.clone(), THEME.text_primary);
-                ui.add_space(4.0);
-                let n = window.plan.delete.len();
+        let open = crate::ui::windows::dialog(ctx, "pack_delete", title, 520.0, |ui, room| {
+            let text = |ui: &mut egui::Ui, text: String, color| {
+                ui.add(egui::Label::new(egui::RichText::new(text).color(color)).wrap());
+            };
+            text(ui, window.name.clone(), THEME.text_primary);
+            ui.add_space(4.0);
+            let n = window.plan.delete.len();
+            text(
+                ui,
+                tr!("Будет удалено модов: {}", "Mods to delete: {}", "将删除的模组：{}", n),
+                if n > 0 { THEME.accent_rose } else { THEME.text_muted },
+            );
+            for (count, line) in [
+                (
+                    window.plan.shared,
+                    tr!(
+                        "Останутся, они есть не только здесь: {}",
+                        "Stay, being in others too: {}",
+                        "保留（其他列表也有）：{}",
+                        window.plan.shared
+                    ),
+                ),
+                (
+                    window.plan.needed,
+                    tr!(
+                        "Останутся, от них зависят другие моды: {}",
+                        "Stay, other mods depend on them: {}",
+                        "保留（其他模组依赖它们）：{}",
+                        window.plan.needed
+                    ),
+                ),
+                (
+                    window.local,
+                    tr!(
+                        "Останутся, это ваши локальные папки: {}",
+                        "Stay, being your own local folders: {}",
+                        "保留（您自己的本地文件夹）：{}",
+                        window.local
+                    ),
+                ),
+            ] {
+                if count > 0 {
+                    text(ui, line, THEME.text_secondary);
+                }
+            }
+
+            if !window.keepers.is_empty() {
+                ui.add_space(8.0);
                 text(
                     ui,
-                    tr!("Будет удалено модов: {}", "Mods to delete: {}", "将删除的模组：{}", n),
-                    if n > 0 { THEME.accent_rose } else { THEME.text_muted },
-                );
-                for (count, line) in [
-                    (
-                        window.plan.shared,
-                        tr!(
-                            "Останутся, они есть не только здесь: {}",
-                            "Stay, being in others too: {}",
-                            "保留（其他列表也有）：{}",
-                            window.plan.shared
-                        ),
-                    ),
-                    (
-                        window.plan.needed,
-                        tr!(
-                            "Останутся, от них зависят другие моды: {}",
-                            "Stay, other mods depend on them: {}",
-                            "保留（其他模组依赖它们）：{}",
-                            window.plan.needed
-                        ),
-                    ),
-                    (
-                        window.local,
-                        tr!(
-                            "Останутся, это ваши локальные папки: {}",
-                            "Stay, being your own local folders: {}",
-                            "保留（您自己的本地文件夹）：{}",
-                            window.local
-                        ),
-                    ),
-                ] {
-                    if count > 0 {
-                        text(ui, line, THEME.text_secondary);
-                    }
-                }
-
-                if !window.keepers.is_empty() {
-                    ui.add_space(8.0);
-                    text(
-                        ui,
-                        tr!(
-                            "Не трогать моды, которые есть в:",
-                            "Keep the mods that are in:",
-                            "保留以下列表中的模组："
-                        )
-                        .to_string(),
-                        THEME.text_primary,
-                    );
-                    // Only the two lists scroll: the buttons are always in sight.
-                    egui::ScrollArea::vertical()
-                        .id_salt("pack_delete_keepers")
-                        .auto_shrink([false, true])
-                        .max_height(max_height * 0.25)
-                        .show(ui, |ui| {
-                            for k in &mut window.keepers {
-                                let label = tr!(
-                                    "{} — общих модов: {}",
-                                    "{} — mods in common: {}",
-                                    "{} — 共有模组：{}",
-                                    k.name,
-                                    k.shared
-                                );
-                                replan |= ui.checkbox(&mut k.keep, label).changed();
-                            }
-                        });
-                }
-
-                if n > 0 {
-                    ui.add_space(8.0);
-                    let mut names: Vec<&str> = self
-                        .all_mods
-                        .iter()
-                        .filter(|m| window.plan.delete.contains(&m.package_id.to_lowercase()))
-                        .map(|m| m.name.as_str())
-                        .collect();
-                    names.sort_unstable_by_key(|n| n.to_lowercase());
-                    let row = ui.text_style_height(&egui::TextStyle::Body);
-                    egui::ScrollArea::vertical()
-                        .id_salt("pack_delete_list")
-                        .auto_shrink([false, true])
-                        .max_height(max_height * 0.25)
-                        .show_rows(ui, row, names.len(), |ui, rows| {
-                            for name in &names[rows] {
-                                ui.add(egui::Label::new(format!("• {name}")).truncate());
-                            }
-                        });
-                }
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    let button = if n > 0 {
-                        tr!(
-                            "Удалить вместе с модами ({})",
-                            "Delete with mods ({})",
-                            "连同模组一起删除（{}）",
-                            n
-                        )
-                    } else {
-                        tr!("Убрать только из списка", "Remove from the list only", "仅从列表中移除").to_string()
-                    };
-                    let idle = self.delete_rx.is_none();
-                    if crate::ui::components::button_if(
-                        ui,
-                        idle,
-                        None,
-                        &button,
-                        crate::ui::components::ButtonStyle::Danger,
+                    tr!(
+                        "Не трогать моды, которые есть в:",
+                        "Keep the mods that are in:",
+                        "保留以下列表中的模组："
                     )
+                    .to_string(),
+                    THEME.text_primary,
+                );
+                // Only the two lists scroll: the buttons are always in sight.
+                egui::ScrollArea::vertical()
+                    .id_salt("pack_delete_keepers")
+                    .auto_shrink([false, true])
+                    .max_height(room * 0.25)
+                    .show(ui, |ui| {
+                        for k in &mut window.keepers {
+                            let label = tr!(
+                                "{} — общих модов: {}",
+                                "{} — mods in common: {}",
+                                "{} — 共有模组：{}",
+                                k.name,
+                                k.shared
+                            );
+                            replan |= ui.checkbox(&mut k.keep, label).changed();
+                        }
+                    });
+            }
+
+            if n > 0 {
+                ui.add_space(8.0);
+                let mut names: Vec<&str> = self
+                    .all_mods
+                    .iter()
+                    .filter(|m| window.plan.delete.contains(&m.package_id.to_lowercase()))
+                    .map(|m| m.name.as_str())
+                    .collect();
+                names.sort_unstable_by_key(|n| n.to_lowercase());
+                let row = ui.text_style_height(&egui::TextStyle::Body);
+                egui::ScrollArea::vertical()
+                    .id_salt("pack_delete_list")
+                    .auto_shrink([false, true])
+                    .max_height(room * 0.25)
+                    .show_rows(ui, row, names.len(), |ui, rows| {
+                        for name in &names[rows] {
+                            ui.add(egui::Label::new(*name).truncate());
+                        }
+                    });
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let button = if n > 0 {
+                    tr!(
+                        "Удалить вместе с модами ({})",
+                        "Delete with mods ({})",
+                        "连同模组一起删除（{}）",
+                        n
+                    )
+                } else {
+                    tr!("Убрать только из списка", "Remove from the list only", "仅从列表中移除").to_string()
+                };
+                let idle = self.delete_rx.is_none();
+                if crate::ui::components::button_if(ui, idle, None, &button, crate::ui::components::ButtonStyle::Danger)
                     .clicked()
-                    {
-                        confirm = true;
-                    }
-                    if crate::ui::components::secondary_button(ui, self.i18n.get(TranslationKey::BtnCancel)).clicked() {
-                        close = true;
-                    }
-                });
+                {
+                    confirm = true;
+                }
+                if crate::ui::components::secondary_button(ui, self.i18n.get(TranslationKey::BtnCancel)).clicked() {
+                    close = true;
+                }
             });
+        });
         if confirm {
             self.delete_pack(window);
-        } else if !close {
+        } else if open && !close {
             if replan {
                 self.replan_pack_delete(&mut window);
             }

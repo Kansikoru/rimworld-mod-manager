@@ -49,9 +49,9 @@ pub struct AppSettings {
     /// Workshop tab: when the Steam website refuses, ask the Steam client (off unless turned on).
     #[serde(default)]
     pub workshop_via_steam_client: bool,
-    /// Save a mod's installed copy when the update check finds a newer one (F9 of the plan).
+    /// Look for updates of the mods at the start, and tell what was updated since the last save.
     #[serde(default = "default_true")]
-    pub keep_mod_versions: bool,
+    pub watch_mod_updates: bool,
 }
 
 fn default_true() -> bool {
@@ -79,7 +79,7 @@ impl Default for AppSettings {
             backup_save_before_launch: true,
             save_backups_to_keep: 5,
             workshop_via_steam_client: false,
-            keep_mod_versions: true,
+            watch_mod_updates: true,
         }
     }
 }
@@ -96,10 +96,7 @@ impl AppSettings {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, path)
+        crate::fs_util::save_json(path, self)
     }
 }
 
@@ -133,7 +130,7 @@ mod tests {
         assert!(old.backup_save_before_launch);
         assert_eq!(old.save_backups_to_keep, 5);
         assert!(!old.workshop_via_steam_client);
-        assert!(old.keep_mod_versions, "previous versions are kept unless turned off");
+        assert!(old.watch_mod_updates);
         // 2.1.0 wrote a plain true/false.
         std::fs::write(&path, r#"{"language":"English","use_steamcmd":false}"#).unwrap();
         assert_eq!(AppSettings::load_from(&path).unwrap().use_steamcmd, Some(false));

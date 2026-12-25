@@ -151,11 +151,30 @@ pub struct UiPrefs {
     /// under the active list (false, after the strip's close button).
     #[serde(default = "default_true")]
     pub details_side: bool,
+    /// The mod's card is in a window of its own (it comes back here when that is closed), and
+    /// where that window was.
+    #[serde(default)]
+    pub card_window: bool,
+    #[serde(default)]
+    pub card_place: Option<crate::ui::windows::Place>,
     /// Theme and accent palette (F9 of the plan).
     #[serde(default)]
     pub theme: crate::ui::theme::ThemeKind,
     #[serde(default)]
     pub accent: crate::ui::theme::Accent,
+    /// Any color as the accent, kept while a palette is chosen. Two fields and not one more
+    /// `Accent`: an older version could not read such a file and would lose every setting in it.
+    #[serde(default)]
+    pub own_accent: Option<[u8; 3]>,
+    /// The accent is `own_accent`; the palette waits.
+    #[serde(default)]
+    pub use_own_accent: bool,
+    /// The icon of the window and its taskbar button: the theme's colors, the exe's, or own ones.
+    #[serde(default)]
+    pub icon: crate::ui::app_icon::IconLook,
+    /// The own colors, once the user asked for them.
+    #[serde(default)]
+    pub own_icon: Option<crate::ui::app_icon::OwnIcon>,
     /// Seasonal look: by the date (the default), one season all year, or off.
     #[serde(default)]
     pub season: crate::ui::seasons::SeasonPref,
@@ -168,6 +187,15 @@ pub struct UiPrefs {
 }
 
 impl UiPrefs {
+    /// The colors of the interface: the theme with the accent the user chose.
+    pub fn colors(&self) -> crate::ui::theme::ThemeColors {
+        use crate::ui::theme::{build, with_own_accent};
+        match self.own_accent {
+            Some(rgb) if self.use_own_accent => with_own_accent(self.theme, rgb),
+            _ => build(self.theme, self.accent),
+        }
+    }
+
     /// The seasonal look to show: the saved choice once the logo's gear opened the choice of a
     /// season; before that only on (by the date) or off, whatever an older version saved.
     pub fn season_shown(&self) -> crate::ui::seasons::SeasonPref {
@@ -209,10 +237,16 @@ impl Default for UiPrefs {
             text_scale: default_text_scale(),
             tabs: TabPrefs::first_start(),
             details_side: true,
+            card_window: false,
+            card_place: None,
             // The game's own look for a first start; a file saved before the themes keeps the
             // Lavender it had (`ThemeKind::default`).
             theme: crate::ui::theme::ThemeKind::RimWorld,
             accent: Default::default(),
+            own_accent: None,
+            use_own_accent: false,
+            icon: Default::default(),
+            own_icon: None,
             season: Default::default(),
             season_asked: false,
             seasons_unlocked: false,
@@ -239,8 +273,7 @@ impl UiPrefs {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
-        std::fs::write(Self::path(), text)
+        crate::fs_util::save_json(&Self::path(), self)
     }
 }
 
@@ -258,6 +291,13 @@ mod tests {
         // Saved before themes: the first theme with its own accent.
         assert_eq!(prefs.theme, crate::ui::theme::ThemeKind::Lavender);
         assert_eq!(prefs.accent, crate::ui::theme::Accent::Theme);
+        // Saved before the choice of an icon: in the theme's colors.
+        assert_eq!(
+            (prefs.icon, prefs.own_icon),
+            (crate::ui::app_icon::IconLook::Theme, None)
+        );
+        // Saved before the card could leave the tab: it is on the tab.
+        assert_eq!((prefs.card_window, prefs.card_place), (false, None));
         // Saved before the seasons: on, by the date, and the question still to be asked.
         assert_eq!(prefs.season, crate::ui::seasons::SeasonPref::Auto);
         assert!(!prefs.season_asked && !prefs.seasons_unlocked);
@@ -305,14 +345,40 @@ mod tests {
     }
 
     #[test]
+    fn an_own_accent_is_kept_while_a_palette_is_chosen() {
+        use crate::ui::theme::{build, with_own_accent, Accent, ThemeKind};
+        let mut prefs = UiPrefs {
+            theme: ThemeKind::Dark,
+            accent: Accent::Rose,
+            own_accent: Some([255, 200, 0]),
+            ..Default::default()
+        };
+        assert_eq!(prefs.colors(), build(ThemeKind::Dark, Accent::Rose));
+        prefs.use_own_accent = true;
+        assert_eq!(prefs.colors(), with_own_accent(ThemeKind::Dark, [255, 200, 0]));
+        // Not picked yet (a file edited by hand): the palette.
+        prefs.own_accent = None;
+        assert_eq!(prefs.colors(), build(ThemeKind::Dark, Accent::Rose));
+    }
+
+    #[test]
     fn theme_choice_survives_saving() {
         let prefs = UiPrefs {
             theme: crate::ui::theme::ThemeKind::Mint,
             accent: crate::ui::theme::Accent::Amber,
+            own_accent: Some([200, 0, 90]),
+            use_own_accent: true,
+            icon: crate::ui::app_icon::IconLook::Own,
+            own_icon: Some(crate::ui::app_icon::OwnIcon {
+                planet: [1, 20, 255],
+                gear: [0, 128, 7],
+                background: [9, 9, 9],
+                with_background: true,
+            }),
             ..Default::default()
         };
         let back: UiPrefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
-        assert_eq!((back.theme, back.accent), (prefs.theme, prefs.accent));
+        assert_eq!(back, prefs);
         // The theme was called "Miku" at first: such a file keeps the theme and the font.
         let old: UiPrefs = serde_json::from_str(r#"{ "font": "Montserrat", "theme": "Miku" }"#).unwrap();
         assert_eq!(

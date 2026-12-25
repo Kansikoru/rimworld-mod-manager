@@ -78,7 +78,8 @@ pub fn render_workshop_view(app: &mut App, ui: &mut Ui) {
     let content_width = ui.available_width();
     app.ensure_workshop_loaded();
     app.ensure_collection_mods();
-    section_header(ui, t.get(TranslationKey::WsTitle), t.get(TranslationKey::WsHint), None);
+    page_title(ui, t.get(TranslationKey::WsTitle));
+    hint(ui, t.get(TranslationKey::WsHint));
     ui.add_space(8.0);
 
     let mut actions = Vec::new();
@@ -588,7 +589,10 @@ fn card(
 ) -> egui::Response {
     let pad = 8.0;
     let preview_h = ((width - pad * 2.0) * 9.0 / 16.0).round();
-    let height = pad + preview_h + 8.0 + 18.0 + 4.0 + 20.0 + pad;
+    // Both lines under the picture as tall as the text of the settings makes them.
+    let title_h = ui.fonts_mut(|f| f.row_height(&egui::FontId::proportional(13.0)));
+    let tags_h = badge_height(ui);
+    let height = pad + preview_h + 8.0 + title_h + 4.0 + tags_h + pad;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
     if !ui.is_rect_visible(rect) {
         return response;
@@ -616,6 +620,8 @@ fn card(
             ))
             .layout(egui::Layout::top_down(egui::Align::Min)),
     );
+    child.spacing_mut().item_spacing.y = 0.0;
+    child.spacing_mut().interact_size.y = tags_h;
     child.add(
         egui::Label::new(
             egui::RichText::new(&item.title)
@@ -1057,4 +1063,34 @@ fn render_collection_details(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_screen::Screen;
+
+    #[test]
+    fn a_card_is_as_tall_as_its_text() {
+        for scale in [0.9, 1.1, 1.5] {
+            let item = WorkshopItem {
+                title: "A mod".into(),
+                subscriptions: 928,
+                versions: vec!["1.6".into(), "1.7".into()],
+                ..Default::default()
+            };
+            let mut screen = Screen::new(300.0, 400.0, scale);
+            let mut bottom = 0.0;
+            screen.draw(|ui| {
+                let state = CardState::Mod(Have::Installed);
+                bottom = card(ui, App::default().i18n, &item, None, 260.0, false, state)
+                    .rect
+                    .bottom();
+            });
+            for text in ["A mod", "928", "1.7"] {
+                assert!(screen.text(text).bottom() <= bottom - 8.0, "{text} at {scale}");
+            }
+            assert_eq!(screen.unreadable(), [""; 0]);
+        }
+    }
 }

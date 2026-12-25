@@ -1,293 +1,283 @@
-use eframe::egui::{self, ProgressBar, Ui};
+//! "Optimization" tab: what to compress and how, the progress, and the game's own cache on 1.7.
+
+use eframe::egui::{self, ProgressBar, Ui, Vec2};
 
 use super::components::*;
 use super::icons::*;
-use super::theme::THEME;
+use super::theme::{tint, THEME};
 use crate::app::App;
 use crate::game_install::GameEngine;
 use crate::i18n::{fmt, tr, TranslationKey};
-use crate::optimizer::OptimizeScope;
+use crate::optimizer::{MaxTextureSize, OptimizeScope};
+
+/// The page stops growing here, so a control isn't far from its name on a wide screen.
+const PAGE_MAX_W: f32 = 820.0;
 
 pub fn render_optimizer_view(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
-
-    section_header(
-        ui,
-        t.get(TranslationKey::OptTitle),
-        t.get(TranslationKey::OptSubtitle),
-        None,
-    );
-
-    ui.add_space(8.0);
-
-    // RimWorld 1.7 compresses and caches mod textures itself: conversion is optional there,
-    // and resetting the game's own cache is often the useful action.
-    // Long lines wrap inside the card instead of being cut off in a narrow window.
-    if app.steam_paths.engine == GameEngine::Waylith {
-        card_container(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.add(svg_icon(
-                        ICON_STATUS_WARNING,
-                        egui::Vec2::splat(18.0),
-                        THEME.accent_amber,
-                    ));
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(t.get(TranslationKey::OptWaylithWarning))
-                                .color(THEME.accent_amber)
-                                .strong(),
-                        )
-                        .wrap(),
-                    );
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if secondary_button_icon(ui, ICON_TRASH, t.get(TranslationKey::OptClearGameCache)).clicked() {
-                        app.clear_game_caches();
-                    }
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(t.get(TranslationKey::OptClearGameCacheHint))
-                                .color(THEME.text_muted)
-                                .size(12.0),
-                        )
-                        .wrap(),
-                    );
-                });
+    page_panel().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("optimizer_page_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                cap_width(ui, PAGE_MAX_W);
+                page_title(ui, t.get(TranslationKey::OptTitle));
+                hint(ui, t.get(TranslationKey::OptSubtitle));
+                ui.add_space(8.0);
+                if app.optimizer.wrong_orientation > 0 {
+                    orientation_card(app, ui);
+                }
+                // RimWorld 1.7 compresses and caches mod textures itself: conversion is optional
+                // there, and resetting the game's own cache is often the useful action.
+                if app.steam_paths.engine == GameEngine::Waylith {
+                    game_cache_card(app, ui);
+                }
+                options_card(app, ui);
+                if app.optimizer.is_running || app.optimizer.total > 0 {
+                    progress_card(app, ui);
+                }
+                about_card(app, ui);
             });
+    });
+}
+
+/// Optimizer DDS stored the wrong way up for this game version (1.6 and 1.7 read DDS
+/// differently): flip them or roll them back.
+fn orientation_card(app: &mut App, ui: &mut Ui) {
+    let t = app.i18n;
+    let version = app.steam_paths.game_major_minor().unwrap_or_else(|| "?".into());
+    let count = app.optimizer.wrong_orientation.to_string();
+    full_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.add(svg_icon(ICON_STATUS_ERROR, Vec2::splat(18.0), THEME.accent_rose));
+            let text = fmt(t.get(TranslationKey::OptLeftoverDds), &[&version, &count]);
+            let text = egui::RichText::new(text).color(THEME.accent_rose).strong();
+            ui.add(egui::Label::new(text).wrap());
         });
-        ui.add_space(8.0);
-    }
-
-    // Optimizer DDS stored the wrong way up for this game version (1.6 and 1.7 read DDS
-    // differently): flip them or roll them back.
-    if app.optimizer.wrong_orientation > 0 {
-        let version = app.steam_paths.game_major_minor().unwrap_or_else(|| "?".into());
-        card_container(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    ui.add(svg_icon(ICON_STATUS_ERROR, egui::Vec2::splat(18.0), THEME.accent_rose));
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(fmt(
-                                t.get(TranslationKey::OptLeftoverDds),
-                                &[&version, &app.optimizer.wrong_orientation.to_string()],
-                            ))
-                            .color(THEME.accent_rose)
-                            .strong(),
-                        )
-                        .wrap(),
-                    );
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(!app.optimizer_busy(), |ui| {
-                        if secondary_button_icon(ui, ICON_REFRESH, t.get(TranslationKey::OptBtnFixOrientation))
-                            .clicked()
-                        {
-                            app.fix_texture_orientation();
-                        }
-                        if secondary_button_icon(ui, ICON_UNDO, t.get(TranslationKey::OptBtnRollback)).clicked() {
-                            app.rollback_textures();
-                        }
-                    });
-                });
-                ui.label(
-                    egui::RichText::new(t.get(TranslationKey::OptLeftoverHint))
-                        .color(THEME.text_muted)
-                        .size(12.0),
-                );
-            });
+        hint(ui, t.get(TranslationKey::OptLeftoverHint));
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            let idle = !app.optimizer_busy();
+            let style = ButtonStyle::Secondary;
+            let flip = t.get(TranslationKey::OptBtnFixOrientation);
+            if button_if(ui, idle, Some(ICON_REFRESH), flip, style).clicked() {
+                app.fix_texture_orientation();
+            }
+            let rollback = t.get(TranslationKey::OptBtnRollback);
+            if button_if(ui, idle, Some(ICON_UNDO), rollback, style).clicked() {
+                app.rollback_textures();
+            }
         });
+    });
+}
+
+/// RimWorld 1.7: why the conversion is optional, and a reset of the game's own cache.
+fn game_cache_card(app: &mut App, ui: &mut Ui) {
+    let t = app.i18n;
+    full_card(ui, |ui| {
+        group_title(
+            ui,
+            tr!(
+                "RimWorld 1.7 сжимает текстуры сам",
+                "RimWorld 1.7 compresses textures itself",
+                "RimWorld 1.7 会自行压缩纹理"
+            ),
+        );
+        hint(ui, t.get(TranslationKey::OptWaylithWarning));
         ui.add_space(8.0);
-    }
+        let label = t.get(TranslationKey::OptClearGameCache);
+        if secondary_button_icon(ui, ICON_TRASH, label).clicked() {
+            app.clear_game_caches();
+        }
+        ui.add_space(2.0);
+        hint(ui, t.get(TranslationKey::OptClearGameCacheHint));
+    });
+}
 
-    // Main Control Card
-    card_container(ui, |ui| {
-        ui.vertical(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{}:", t.get(TranslationKey::OptScope)))
-                        .color(THEME.text_secondary)
-                        .strong(),
-                );
+/// What to compress and how, and the buttons that do it.
+fn options_card(app: &mut App, ui: &mut Ui) {
+    let t = app.i18n;
+    full_card(ui, |ui| {
+        let scopes = [
+            (OptimizeScope::AllInstalled, t.get(TranslationKey::OptScopeAll)),
+            (OptimizeScope::ActiveOnly, t.get(TranslationKey::OptScopeActive)),
+            (OptimizeScope::SelectedOnly, t.get(TranslationKey::OptScopeSelected)),
+        ];
+        let size = segmented_size(ui, &scopes);
+        control_row(ui, t.get(TranslationKey::OptScope), None, size, |ui| {
+            segmented(ui, &mut app.optimizer.scope, &scopes);
+        });
 
-                let scopes = [
-                    (OptimizeScope::AllInstalled, t.get(TranslationKey::OptScopeAll)),
-                    (OptimizeScope::ActiveOnly, t.get(TranslationKey::OptScopeActive)),
-                    (OptimizeScope::SelectedOnly, t.get(TranslationKey::OptScopeSelected)),
-                ];
+        let sizes = [
+            (MaxTextureSize::NoLimit, t.get(TranslationKey::OptMaxSizeNoLimit)),
+            (MaxTextureSize::S2048, "2048"),
+            (MaxTextureSize::S1024, "1024"),
+            (MaxTextureSize::S512, "512"),
+        ];
+        let size = segmented_size(ui, &sizes);
+        let text = t.get(TranslationKey::OptMaxSizeHint);
+        control_row(ui, t.get(TranslationKey::OptMaxSize), Some(text), size, |ui| {
+            segmented(ui, &mut app.optimizer.max_size, &sizes);
+        });
 
-                segmented(ui, &mut app.optimizer.scope, &scopes);
-            });
+        let cores = app.optimizer.max_system_threads;
+        let threads = tr!(
+            "Потоков: {} из {}",
+            "Threads: {} of {}",
+            "线程：{} / {}",
+            app.optimizer.threads,
+            cores
+        );
+        let size = Vec2::new(200.0, 20.0);
+        control_row(ui, t.get(TranslationKey::OptThreads), Some(&threads), size, |ui| {
+            ui.spacing_mut().slider_width = size.x;
+            ui.add(egui::Slider::new(&mut app.optimizer.threads, 1..=cores).show_value(false));
+        });
 
-            ui.add_space(6.0);
+        setting_row(
+            ui,
+            t.get(TranslationKey::OptForceReencode),
+            Some(t.get(TranslationKey::OptForceReencodeHint)),
+            &mut app.optimizer.force,
+        );
+        let backup = shown_path(&crate::optimizer::texture_backup_root());
+        let text = fmt(t.get(TranslationKey::OptDeleteSourceHint), &[&backup]);
+        setting_row(
+            ui,
+            t.get(TranslationKey::OptDeleteSource),
+            Some(&text),
+            &mut app.optimizer.delete_source,
+        );
+        ui.add_space(4.0);
+        buttons(app, ui);
+    });
+}
 
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{}:", t.get(TranslationKey::OptMaxSize)))
-                        .color(THEME.text_secondary)
-                        .strong(),
-                )
-                .on_hover_text(t.get(TranslationKey::OptMaxSizeHint));
+fn buttons(app: &mut App, ui: &mut Ui) {
+    let t = app.i18n;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        if app.optimizer.is_running {
+            if danger_button_icon(ui, ICON_STOP, t.get(TranslationKey::OptBtnCancel)).clicked() {
+                app.cancel_texture_optimization();
+            }
+            return;
+        }
+        // Buttons are disabled while a scan/rollback runs in the background.
+        let idle = !app.optimizer_busy();
+        let start = t.get(TranslationKey::OptBtnStart);
+        if button_if(ui, idle, Some(ICON_ROCKET), start, ButtonStyle::Primary).clicked() {
+            app.start_texture_optimization();
+        }
+        let style = ButtonStyle::Secondary;
+        let scan = t.get(TranslationKey::OptBtnScan);
+        if button_if(ui, idle, Some(ICON_SEARCH), scan, style).clicked() {
+            app.scan_texture_counts();
+        }
+        // With "Selected mod" chosen, rollback undoes only that mod (O1).
+        if app.optimizer.scope == OptimizeScope::SelectedOnly {
+            let rollback = t.get(TranslationKey::OptBtnRollbackSelected);
+            if button_if(ui, idle, Some(ICON_UNDO), rollback, style)
+                .on_hover_text(t.get(TranslationKey::OptBtnRollbackSelectedHint))
+                .clicked()
+            {
+                app.rollback_selected_mod_textures();
+            }
+        } else {
+            let rollback = t.get(TranslationKey::OptBtnRollback);
+            if button_if(ui, idle, Some(ICON_UNDO), rollback, style).clicked() {
+                app.rollback_textures();
+            }
+        }
+        if !idle {
+            ui.spinner();
+        }
+    });
+}
 
-                let sizes = [
-                    (crate::optimizer::MaxTextureSize::NoLimit, t.get(TranslationKey::OptMaxSizeNoLimit)),
-                    (crate::optimizer::MaxTextureSize::S2048, "2048"),
-                    (crate::optimizer::MaxTextureSize::S1024, "1024"),
-                    (crate::optimizer::MaxTextureSize::S512, "512"),
-                ];
+/// How far the run is (or how the last one ended).
+fn progress_card(app: &App, ui: &mut Ui) {
+    let run = &app.optimizer;
+    let progress = if run.total > 0 {
+        run.done as f32 / run.total as f32
+    } else {
+        0.0
+    };
+    full_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            let text = tr!(
+                "Обработано: {} / {} ({}%)",
+                "Processed: {} / {} ({}%)",
+                "已处理：{} / {}（{}%）",
+                run.done,
+                run.total,
+                (progress * 100.0) as usize
+            );
+            ui.label(egui::RichText::new(text).color(THEME.text_primary).strong());
+            if run.errors > 0 {
+                let text = tr!("Ошибок: {}", "Errors: {}", "错误：{}", run.errors);
+                badge(ui, &text, tint(THEME.accent_rose), THEME.accent_rose);
+            }
+        });
+        ui.add_space(4.0);
+        ui.add(
+            ProgressBar::new(progress)
+                .desired_height(8.0)
+                .fill(THEME.accent_cyan)
+                .animate(run.is_running),
+        );
+        if !run.current_file.is_empty() {
+            ui.add_space(4.0);
+            let text = tr!("Файл: {}", "File: {}", "文件：{}", run.current_file);
+            let text = egui::RichText::new(text).color(THEME.text_muted).size(12.0);
+            ui.add(egui::Label::new(text).truncate());
+        }
+    });
+}
 
-                segmented(ui, &mut app.optimizer.max_size, &sizes);
-            });
+fn about_card(app: &App, ui: &mut Ui) {
+    let t = app.i18n;
+    full_card(ui, |ui| {
+        group_title(ui, t.get(TranslationKey::OptDdsTitle));
+        wrapped(ui, t.get(TranslationKey::OptDdsDesc), THEME.text_secondary);
+    });
+}
 
-            ui.add_space(6.0);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::test_screen::Screen;
 
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut app.optimizer.force, t.get(TranslationKey::OptForceReencode));
-                ui.add_space(12.0);
-                ui.checkbox(&mut app.optimizer.delete_source, t.get(TranslationKey::OptDeleteSource));
-            });
-            if app.optimizer.delete_source {
-                ui.add(egui::Label::new(
-                    egui::RichText::new(tr!(
-                        "Исходники переносятся в %LOCALAPPDATA%\\RimWorldModManager\\texture_backup и возвращаются кнопкой «Откатить».\nОставьте выключенным, если у вас достаточно места на диске: некоторые моды читают PNG напрямую.",
-                        "Sources are moved to %LOCALAPPDATA%\\RimWorldModManager\\texture_backup and come back with \"Rollback\".\nLeave it off if you have enough disk space: some mods read PNG files directly.", "源文件会移到 %LOCALAPPDATA%\\RimWorldModManager\\texture_backup，可用「回滚」恢复。\n如果磁盘空间足够，请保持关闭：有些模组会直接读取 PNG 文件。"
-                    ))
-                        .color(THEME.accent_rose)
-                        .size(12.0)
-                ).wrap());
+    #[test]
+    fn the_page_fits_small_windows_and_its_controls_answer() {
+        let mut app = App::default();
+        app.steam_paths.engine = GameEngine::Waylith;
+        let run = &mut app.optimizer;
+        (run.is_running, run.done, run.total, run.errors) = (true, 4, 10, 1);
+        run.current_file = "Textures/Things/Long/Path/".repeat(8);
+        run.wrong_orientation = 3;
+        run.threads = 1;
+        for (width, text_scale) in [(576.0, 1.0), (576.0, 1.5), (800.0, 1.5), (1600.0, 1.0)] {
+            let mut screen = Screen::new(width, 1700.0, text_scale);
+            screen.draw(|ui| render_optimizer_view(&mut app, ui));
+            assert_eq!(screen.unreadable(), Vec::<String>::new(), "{width} {text_scale}");
+            screen.text(app.i18n.get(TranslationKey::OptBtnCancel));
+            // Next to a wide control the text would be a thin column: it stands under it then.
+            for text in [TranslationKey::OptScope, TranslationKey::OptMaxSizeHint] {
+                let size = screen.text(app.i18n.get(text)).size();
+                assert!(size.x > size.y * 3.0, "{width} {text_scale} {size:?}");
             }
 
-            ui.add_space(6.0);
-
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("{}:", t.get(TranslationKey::OptThreads)))
-                        .color(THEME.text_secondary),
-                );
-                ui.add(egui::Slider::new(&mut app.optimizer.threads, 1..=app.optimizer.max_system_threads));
-                ui.label(
-                    egui::RichText::new(t.get(TranslationKey::OptThreadsCount).replace("{}", &app.optimizer.max_system_threads.to_string()))
-                        .color(THEME.text_muted)
-                        .size(12.0),
-                );
-            });
-
-            ui.add_space(10.0);
-
-            ui.horizontal_wrapped(|ui| {
-                if !app.optimizer.is_running {
-                    // Buttons are disabled while a scan/rollback runs in the background.
-                    let idle = !app.optimizer_busy();
-                    let secondary = ButtonStyle::Secondary;
-                    if button_if(ui, idle, Some(ICON_ROCKET), t.get(TranslationKey::OptBtnStart), ButtonStyle::Primary)
-                        .clicked()
-                    {
-                        app.start_texture_optimization();
-                    }
-                    if button_if(ui, idle, Some(ICON_SEARCH), t.get(TranslationKey::OptBtnScan), secondary).clicked() {
-                        app.scan_texture_counts();
-                    }
-                    // With "Selected mod" chosen, rollback undoes only that mod (O1).
-                    if app.optimizer.scope == OptimizeScope::SelectedOnly {
-                        if button_if(ui, idle, Some(ICON_UNDO), t.get(TranslationKey::OptBtnRollbackSelected), secondary)
-                            .on_hover_text(t.get(TranslationKey::OptBtnRollbackSelectedHint))
-                            .clicked()
-                        {
-                            app.rollback_selected_mod_textures();
-                        }
-                    } else if button_if(ui, idle, Some(ICON_UNDO), t.get(TranslationKey::OptBtnRollback), secondary)
-                        .clicked()
-                    {
-                        app.rollback_textures();
-                    }
-                    if !idle {
-                        ui.spinner();
-                    }
-                } else {
-                    if danger_button_icon(ui, ICON_STOP, t.get(TranslationKey::OptBtnCancel)).clicked() {
-                        app.cancel_texture_optimization();
-                    }
-                }
-            });
-        });
-    });
-
-    ui.add_space(12.0);
-
-    // Progress Card
-    if app.optimizer.is_running || app.optimizer.total > 0 {
-        card_container(ui, |ui| {
-            ui.vertical(|ui| {
-                let progress = if app.optimizer.total > 0 {
-                    (app.optimizer.done as f32) / (app.optimizer.total as f32)
-                } else {
-                    0.0
-                };
-
-                let progress_pct = (progress * 100.0) as usize;
-
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(tr!(
-                            "Обработано: {} / {} ({}%)",
-                            "Processed: {} / {} ({}%)",
-                            "已处理：{} / {}（{}%）",
-                            app.optimizer.done,
-                            app.optimizer.total,
-                            progress_pct
-                        ))
-                        .color(THEME.text_primary)
-                        .strong(),
-                    );
-                    if app.optimizer.errors > 0 {
-                        badge(
-                            ui,
-                            &tr!("Ошибок: {}", "Errors: {}", "错误：{}", app.optimizer.errors),
-                            THEME.accent_rose.linear_multiply(0.2),
-                            THEME.accent_rose,
-                        );
-                    }
-                });
-
-                ui.add_space(4.0);
-
-                ui.add(
-                    ProgressBar::new(progress)
-                        .fill(THEME.accent_purple)
-                        .show_percentage()
-                        .animate(app.optimizer.is_running),
-                );
-
-                if !app.optimizer.current_file.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(tr!("Файл: {}", "File: {}", "文件：{}", app.optimizer.current_file))
-                            .color(THEME.text_muted)
-                            .size(12.0),
-                    );
-                }
-            });
-        });
+            let scope = screen.text(app.i18n.get(TranslationKey::OptScopeActive)).center();
+            screen.click(scope, |ui| render_optimizer_view(&mut app, ui));
+            assert_eq!(app.optimizer.scope, OptimizeScope::ActiveOnly);
+            let size = screen.text("1024").center();
+            screen.click(size, |ui| render_optimizer_view(&mut app, ui));
+            assert_eq!(app.optimizer.max_size, MaxTextureSize::S1024);
+            app.optimizer.scope = OptimizeScope::AllInstalled;
+            app.optimizer.max_size = MaxTextureSize::NoLimit;
+        }
+        assert!(app.optimizer.is_running && app.optimizer.wrong_orientation == 3);
     }
-
-    ui.add_space(8.0);
-
-    // Informational card about RimWorld BC7 benefits
-    card_container(ui, |ui| {
-        ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new(t.get(TranslationKey::OptDdsTitle))
-                    .color(THEME.accent_cyan)
-                    .strong(),
-            );
-            ui.label(
-                egui::RichText::new(t.get(TranslationKey::OptDdsDesc))
-                    .color(THEME.text_secondary)
-                    .size(12.0),
-            );
-        });
-    });
 }

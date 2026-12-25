@@ -59,19 +59,32 @@ impl App {
             self.status_message = t.get(TranslationKey::SteamCmdNoMods).to_string();
             return;
         }
-        let dir = self.steamcmd_dir();
-        self.steamcmd.fresh_install = !crate::steamcmd::is_installed(&dir);
-        self.steamcmd.job = Some(crate::steamcmd::Job::new(&ids));
-        self.steamcmd.window = true;
+        self.steamcmd.fresh_install = !crate::steamcmd::is_installed(&self.steamcmd_dir());
         self.steamcmd.console = false;
         self.status_message = if ids.is_empty() {
             t.get(TranslationKey::SteamCmdInstalling).to_string()
         } else {
             fmt(t.get(TranslationKey::SteamCmdDownloading), &[&ids.len().to_string()])
         };
+        self.run_steamcmd(crate::steamcmd::Job::new(&ids), move |dir, kill, tx, repaint| {
+            crate::steamcmd::run_job(dir, &ids, mods_dir.as_deref(), kill, tx, repaint)
+        });
+    }
+
+    /// Runs `work` on a thread of its own; `job` in the window shows what it sends.
+    pub(super) fn run_steamcmd(
+        &mut self,
+        job: crate::steamcmd::Job,
+        work: impl FnOnce(&Path, &crate::steamcmd::KillSwitch, &Sender<crate::steamcmd::Msg>, &dyn Fn()) + Send + 'static,
+    ) {
+        self.steamcmd.job = Some(job);
+        self.steamcmd.window = true;
+        let dir = self.steamcmd_dir();
         let (tx, rx) = channel();
         self.steamcmd.rx = Some(rx);
-        let kill = self.new_steamcmd_kill();
+        // Each job has its own: a late stop of the last one doesn't reach the next.
+        self.steamcmd.kill = Default::default();
+        let kill = self.steamcmd.kill.clone();
         let ctx = self.repaint_ctx.clone();
         std::thread::spawn(move || {
             let _repaint = repaint_on_drop(ctx.clone());
@@ -81,14 +94,8 @@ impl App {
                     ctx.request_repaint();
                 }
             };
-            crate::steamcmd::run_job(&dir, &ids, mods_dir.as_deref(), &kill, &tx, &repaint);
+            work(&dir, &kill, &tx, &repaint);
         });
-    }
-
-    /// Each job has its own: a late stop of the last one doesn't reach the next.
-    fn new_steamcmd_kill(&mut self) -> crate::steamcmd::KillSwitch {
-        self.steamcmd.kill = Default::default();
-        self.steamcmd.kill.clone()
     }
 
     pub fn stop_steamcmd(&mut self) {
@@ -113,23 +120,9 @@ impl App {
                 self.i18n.get(TranslationKey::SteamCmdConsoleLogin).to_string(),
             ));
         }
-        self.steamcmd.job = Some(job);
         self.steamcmd.console = true;
-        self.steamcmd.window = true;
-        let dir = self.steamcmd_dir();
-        let (tx, rx) = channel();
-        self.steamcmd.rx = Some(rx);
-        let kill = self.new_steamcmd_kill();
-        let ctx = self.repaint_ctx.clone();
-        std::thread::spawn(move || {
-            let _repaint = repaint_on_drop(ctx.clone());
-            let tx = tx;
-            let repaint = || {
-                if let Some(ctx) = &ctx {
-                    ctx.request_repaint();
-                }
-            };
-            crate::steamcmd::run_console(&dir, &args, &kill, &tx, &repaint);
+        self.run_steamcmd(job, move |dir, kill, tx, repaint| {
+            crate::steamcmd::run_console(dir, &args, kill, tx, repaint)
         });
     }
 
@@ -155,10 +148,12 @@ impl App {
             crate::steamcmd::Phase::Failed(e) => fmt(t.get(TranslationKey::SteamCmdFailed), &[e]),
             crate::steamcmd::Phase::Stopped => t.get(TranslationKey::SteamCmdStopped).to_string(),
             _ if job.items.is_empty() => t.get(TranslationKey::SteamCmdReady).to_string(),
-            _ => fmt(
-                t.get(TranslationKey::SteamCmdDone),
-                &[&done.to_string(), &failed.to_string()],
-            ),
+            _ => job.done_text.clone().unwrap_or_else(|| {
+                fmt(
+                    t.get(TranslationKey::SteamCmdDone),
+                    &[&done.to_string(), &failed.to_string()],
+                )
+            }),
         };
         // The game goes on loading the user's own copy of a mod: that one is as old as before.
         let done_ids: std::collections::HashSet<String> = job

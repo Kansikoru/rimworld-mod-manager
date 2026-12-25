@@ -25,11 +25,7 @@ pub fn load(path: &Path) -> Tags {
 }
 
 pub fn save(path: &Path, tags: &Tags) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let text = serde_json::to_string_pretty(tags).map_err(std::io::Error::other)?;
-    std::fs::write(path, text)
+    crate::fs_util::save_json(path, tags)
 }
 
 /// An own tag as typed: trimmed, inner spaces collapsed, cut to `MAX_LEN`; `None` when empty.

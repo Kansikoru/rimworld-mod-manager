@@ -292,26 +292,22 @@ impl App {
         self.bisect.note = None;
     }
 
-    /// Launches a bisect search over the mods updated or added since the last good run (F9);
-    /// the rest stay on as the base.
-    /// A search under way is never replaced: its original order would be lost with it.
+    /// Launches a bisect search over the mods updated or added since the last good run (F9).
     pub fn start_bisect_on_updated(&mut self) {
-        if self.bisect.session.is_some() {
-            return;
-        }
         let Some(diff) = &self.analyzer.last_good_diff else {
             return;
         };
-        if diff.updated.is_empty() && diff.added.is_empty() {
-            return;
-        };
-        let suspects: std::collections::HashSet<String> = diff
-            .updated
-            .iter()
-            .chain(&diff.added)
-            .map(|id| id.to_lowercase())
-            .collect();
+        let suspects = diff.updated.iter().chain(&diff.added).cloned().collect();
+        self.start_bisect_among(suspects);
+    }
 
+    /// Searches among these mods only; the rest stay on as the base.
+    /// A search under way is never replaced: its original order would be lost with it.
+    pub fn start_bisect_among(&mut self, suspects: Vec<String>) {
+        if self.bisect.session.is_some() || suspects.is_empty() {
+            return;
+        }
+        let suspects = suspects.iter().map(|id| id.to_lowercase()).collect();
         self.bisect.keep = Some(keep_all_but(&self.active_mods, &suspects));
         self.start_bisect();
         self.bisect.open = true;

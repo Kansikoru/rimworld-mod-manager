@@ -30,7 +30,6 @@ impl App {
     pub fn ensure_workshop_loaded(&mut self) {
         if !self.workshop.loaded {
             self.workshop.loaded = true;
-            self.load_downloaded_collections();
             self.browse_workshop();
         }
     }
@@ -243,12 +242,7 @@ impl App {
                 let Some((key, url, width)) = next else { break };
                 let load = || {
                     crate::workshop_browse::load_preview(&crate::workshop_browse::sized_preview(&url, width), width)
-                        .map(|rgba| {
-                            egui::ColorImage::from_rgba_unmultiplied(
-                                [rgba.width() as usize, rgba.height() as usize],
-                                rgba.as_raw(),
-                            )
-                        })
+                        .map(|rgba| crate::icon_cache::to_color_image(&rgba))
                 };
                 // A broken picture fails by itself instead of taking the thread with it.
                 let image = std::panic::catch_unwind(load).ok().flatten();
@@ -296,13 +290,6 @@ impl App {
         self.subscribe_steam_mod(id);
     }
 
-    pub fn load_downloaded_collections(&mut self) {
-        if self.workshop.downloaded.is_empty() {
-            self.workshop.downloaded =
-                crate::workshop_browse::load_downloaded(&crate::workshop_browse::downloaded_path());
-        }
-    }
-
     /// The "Downloaded" section: the remembered collections whose name has the search text.
     fn show_downloaded_collections(&mut self) {
         let text = self.workshop.query.text.to_lowercase();
@@ -315,7 +302,6 @@ impl App {
 
     /// Puts the collection shown into the "Downloaded" section, whatever of it is on disk.
     pub fn remember_collection(&mut self, id: &str) {
-        self.load_downloaded_collections();
         if let Some(item) = self.workshop.items.iter().find(|i| i.id == id).cloned() {
             crate::workshop_browse::remember_downloaded(&mut self.workshop.downloaded, &item);
             self.save_downloaded_collections();

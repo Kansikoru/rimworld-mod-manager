@@ -30,6 +30,10 @@ fn application_support() -> Option<PathBuf> {
     home_dir().map(|h| h.join("Library").join("Application Support"))
 }
 
+pub fn shows_one_window() -> bool {
+    false
+}
+
 /// A started program (the game, Steam) is waited for in a thread of its own, so it leaves
 /// no zombie process when it ends (see the Linux file).
 pub fn reap_when_done(mut child: std::process::Child) {

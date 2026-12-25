@@ -5,7 +5,6 @@ use eframe::egui::{self, CornerRadius, Ui, Vec2};
 use super::components::*;
 use super::icons::*;
 use super::theme::THEME;
-use super::view_settings::{full_card, group_title, hint};
 use crate::app::App;
 use crate::i18n::tr;
 use crate::workshop_browse::human_size;
@@ -36,6 +35,23 @@ pub fn render_backups_section(app: &mut App, ui: &mut Ui) {
         ui.add_space(8.0);
         textures_card(ui);
     }
+    run(app, action);
+}
+
+/// The load orders again, from the button over the active list.
+pub fn render_history_window(app: &mut App, ctx: &egui::Context) {
+    if !app.history {
+        return;
+    }
+    app.ensure_backups_listed(ctx.cumulative_frame_nr());
+    let mut action = None;
+    let title = tr!("История порядка модов", "Load order history", "加载顺序历史");
+    let open = super::windows::dialog(ctx, "history", title, 560.0, |ui, _| orders(app, ui, true, &mut action));
+    app.history = open && action.is_none();
+    run(app, action);
+}
+
+fn run(app: &mut App, action: Option<Action>) {
     match action {
         Some(Action::Order(i)) => {
             let backup = app.backups.list.orders[i].clone();
@@ -123,75 +139,54 @@ fn detail(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).color(THEME.text_secondary).size(12.0));
 }
 
-fn all_id(card: &str) -> egui::Id {
-    egui::Id::unique(("backups_all", card))
-}
-
-/// How many of `total` rows of a card are shown.
-fn shown(ui: &Ui, card: &str, total: usize) -> usize {
-    if ui.data(|d| d.get_temp(all_id(card)).unwrap_or(false)) {
-        total
-    } else {
-        total.min(FEW)
-    }
-}
-
-/// "Show all" / "Show fewer" under a card's rows; what to say when there are none.
-fn rows_end(ui: &mut Ui, card: &str, total: usize) {
+/// The rows of a card; what to say when there are none.
+fn rows(ui: &mut Ui, card: &str, few: usize, total: usize, row: impl FnMut(&mut Ui, usize)) {
     if total == 0 {
         hint(ui, tr!("Бэкапов пока нет.", "No backups yet.", "还没有备份。"));
     }
-    if total <= FEW {
-        return;
-    }
-    let all = shown(ui, card, total) == total;
-    let text = if all {
-        tr!("Свернуть", "Show fewer", "收起").to_string()
-    } else {
-        tr!("Показать все ({})", "Show all ({})", "显示全部（{}）", total)
-    };
-    ui.add_space(4.0);
-    if small_button(ui, &text, ButtonStyle::Secondary).clicked() {
-        ui.data_mut(|d| d.insert_temp(all_id(card), !all));
-    }
+    few_rows(ui, card, few, total, row);
 }
 
 fn orders_card(app: &App, ui: &mut Ui, action: &mut Option<Action>) {
+    full_card(ui, |ui| orders(app, ui, false, action));
+}
+
+/// `all`: every copy at once.
+fn orders(app: &App, ui: &mut Ui, all: bool, action: &mut Option<Action>) {
     let list = &app.backups.list.orders;
-    full_card(ui, |ui| {
-        title_row(
-            ui,
-            tr!("Порядок модов", "Load order", "加载顺序"),
-            Some(crate::mods_config::backups_dir()),
-        );
-        hint(
-            ui,
+    title_row(
+        ui,
+        tr!("Порядок модов", "Load order", "加载顺序"),
+        Some(crate::mods_config::backups_dir()),
+    );
+    hint(
+        ui,
+        tr!(
+            "Копия списка делается перед каждым сохранением порядка, хранятся последние 30. Восстановленный список откроется на вкладке «Моды»: игра увидит его после «Сохранить порядок».",
+            "The list is copied before every save of the order; the last 30 are kept. A restored list opens on the Mods tab: the game sees it after \"Save Order\".",
+            "每次保存排序前都会复制列表，保留最近 30 份。恢复的列表会在“模组”页打开：点击「保存排序」后游戏才会使用它。"
+        ),
+    );
+    ui.add_space(4.0);
+    let few = if all { list.len() } else { FEW };
+    rows(ui, "orders", few, list.len(), |ui, i| {
+        let b = &list[i];
+        let diff = crate::mods_config::diff_lists(&app.active_mods, &b.mods);
+        let hover = if diff.is_same() {
+            tr!("Сейчас список такой же", "The list is the same now", "当前列表与此相同")
+        } else {
             tr!(
-                "Копия списка делается перед каждым сохранением порядка, хранятся последние 30. Восстановленный список откроется на вкладке «Моды»: игра увидит его после «Сохранить порядок».",
-                "The list is copied before every save of the order; the last 30 are kept. A restored list opens on the Mods tab: the game sees it after \"Save Order\".",
-                "每次保存排序前都会复制列表，保留最近 30 份。恢复的列表会在“模组”页打开：点击「保存排序」后游戏才会使用它。"
-            ),
-        );
-        ui.add_space(4.0);
-        for (i, b) in list.iter().enumerate().take(shown(ui, "orders", list.len())) {
-            let diff = crate::mods_config::diff_lists(&app.active_mods, &b.mods);
-            let hover = if diff.is_same() {
-                tr!("Сейчас список такой же", "The list is the same now", "当前列表与此相同")
-            } else {
-                tr!(
-                    "Загрузить этот список на вкладку «Моды»",
-                    "Load this list on the Mods tab",
-                    "在“模组”页载入此列表"
-                )
-            };
-            if backup_row(ui, &local_date_time(b.saved_at), !diff.is_same(), hover, |ui| {
-                detail(ui, &tr!("модов: {}", "mods: {}", "模组：{}", b.mods.len()));
-                crate::app::history_diff_label(ui, diff);
-            }) {
-                *action = Some(Action::Order(i));
-            }
+                "Загрузить этот список на вкладку «Моды»",
+                "Load this list on the Mods tab",
+                "在“模组”页载入此列表"
+            )
+        };
+        if backup_row(ui, &local_date_time(b.saved_at), !diff.is_same(), hover, |ui| {
+            detail(ui, &tr!("модов: {}", "mods: {}", "模组：{}", b.mods.len()));
+            crate::app::history_diff_label(ui, diff);
+        }) {
+            *action = Some(Action::Order(i));
         }
-        rows_end(ui, "orders", list.len());
     });
 }
 
@@ -225,15 +220,16 @@ fn saves_card(app: &App, ui: &mut Ui, action: &mut Option<Action>) {
             "Bring it back as a separate save; the current one stays",
             "恢复为独立存档，当前存档保留"
         );
-        for (i, b) in list.iter().enumerate().take(shown(ui, "saves", list.len())) {
-            if backup_row(ui, &b.save, !app.restoring_save(), hover, |ui| {
+        rows(ui, "saves", FEW, list.len(), |ui, i| {
+            let b = &list[i];
+            let name = crate::saves::shown_name(&b.save);
+            if backup_row(ui, &name, !app.restoring_save(), hover, |ui| {
                 detail(ui, &local_date_time(b.saved_at));
                 detail(ui, &human_size(b.size));
             }) {
                 *action = Some(Action::Save(i));
             }
-        }
-        rows_end(ui, "saves", list.len());
+        });
     });
 }
 
@@ -259,14 +255,14 @@ fn mod_settings_card(app: &App, ui: &mut Ui, action: &mut Option<Action>) {
             "Put these settings back; the current ones are kept as a new backup",
             "恢复这些设置；当前设置会另存为新备份"
         );
-        for (i, b) in list.iter().enumerate().take(shown(ui, "mod_settings", list.len())) {
+        rows(ui, "mod_settings", FEW, list.len(), |ui, i| {
+            let b = &list[i];
             if backup_row(ui, &local_date_time(b.saved_at), true, hover, |ui| {
                 detail(ui, &tr!("файлов: {}", "files: {}", "文件：{}", b.files));
             }) {
                 *action = Some(Action::ModSettings(i));
             }
-        }
-        rows_end(ui, "mod_settings", list.len());
+        });
     });
 }
 

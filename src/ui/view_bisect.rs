@@ -5,73 +5,36 @@ use eframe::egui::{self, Ui, Vec2};
 
 use super::components::*;
 use super::icons::*;
+use super::pack_view::{mod_icon, row_name, wide_row, wide_row_height, Icons, ModsAction};
 use super::theme::THEME;
 use crate::app::App;
 use crate::bisect::{Bisect, Outcome, TestKind};
 use crate::i18n::{fmt, TranslationKey};
-
-const WIDTH: f32 = 580.0;
 
 pub fn render_bisect_window(app: &mut App, ctx: &egui::Context) {
     if !app.bisect.open {
         return;
     }
     let t = app.i18n;
-    let mut open = true;
-    let (width, max_height) = dialog_size(ctx, WIDTH);
-    egui::Window::new(t.get(TranslationKey::BisectTitle))
-        .open(&mut open)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .max_height(max_height)
-        .show(ctx, |ui| {
-            // Solid scroll bars take their own room: the window's bar and the bar of a list
-            // inside it no longer lie on top of each other at the right edge.
-            ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-            egui::ScrollArea::vertical()
-                .id_salt("bisect_window_scroll")
-                .max_height(max_height)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.set_width(width);
-                    if app.bisect.session.is_some() {
-                        render_search(app, ui);
-                    } else {
-                        render_setup(app, ui);
-                    }
-                    if let Some(note) = app.bisect.note.clone() {
-                        ui.add_space(6.0);
-                        ui.add(egui::Label::new(egui::RichText::new(note).color(THEME.accent_rose)).wrap());
-                    }
-                });
-        });
+    let title = t.get(TranslationKey::BisectTitle);
+    let open = super::windows::dialog(ctx, "bisect", title, 580.0, |ui, room| {
+        if app.bisect.session.is_some() {
+            render_search(app, ui);
+        } else {
+            render_setup(app, ui, room);
+        }
+        if let Some(note) = app.bisect.note.clone() {
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(egui::RichText::new(note).color(THEME.accent_rose)).wrap());
+        }
+    });
     if !open {
         // The search itself is kept: it can be continued from the header or the analyzer.
         app.close_bisect_window();
     }
 }
 
-/// A dark box with a border for a scrolling list inside the window.
-fn list_box(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
-    egui::Frame {
-        inner_margin: egui::Margin::symmetric(8, 6),
-        corner_radius: egui::CornerRadius::same(6),
-        fill: THEME.bg_dark,
-        stroke: egui::Stroke::new(1.0_f32, THEME.border_subtle),
-        ..Default::default()
-    }
-    .show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        add_contents(ui);
-    });
-}
-
-fn muted(ui: &mut Ui, text: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(text).color(THEME.text_muted).size(12.0)).wrap());
-}
-
-fn render_setup(app: &mut App, ui: &mut Ui) {
+fn render_setup(app: &mut App, ui: &mut Ui, room: f32) {
     let t = app.i18n;
     ui.add(
         egui::Label::new(egui::RichText::new(t.get(TranslationKey::BisectIntro)).color(THEME.text_secondary)).wrap(),
@@ -85,36 +48,47 @@ fn render_setup(app: &mut App, ui: &mut Ui) {
             .color(THEME.accent_cyan)
             .strong(),
     );
-    muted(ui, t.get(TranslationKey::BisectKeepHint));
+    hint(ui, t.get(TranslationKey::BisectKeepHint));
     ui.add_space(4.0);
     let field_w = ui.available_width();
     search_input_width(ui, &mut app.bisect.filter, t.get(TranslationKey::BisectFilter), field_w);
     ui.add_space(4.0);
     let query = app.bisect.filter.trim().to_lowercase();
-    // The list in a box of its own: its scroll bar stays inside the box.
-    list_box(ui, |ui| {
+    let found = |id: &&String| {
+        let name = || app.mod_display_name(id).to_lowercase();
+        query.is_empty() || id.contains(&query) || name().contains(&query)
+    };
+    let listed: Vec<&String> = order.iter().filter(found).collect();
+    let mut icons = Icons::new();
+    sunken(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
         egui::ScrollArea::vertical()
             .id_salt("bisect_keep_scroll")
-            // Shorter in a short window, so "Start" stays within reach.
-            .max_height((ui.ctx().content_rect().height() * 0.3).clamp(100.0, 240.0))
+            .max_height((room * 0.45).max(100.0))
             .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for id in &order {
-                    let name = app.mod_display_name(id);
-                    if !query.is_empty() && !name.to_lowercase().contains(&query) && !id.contains(&query) {
-                        continue;
-                    }
-                    let mut on = keep.contains(id);
-                    if ui.checkbox(&mut on, egui::RichText::new(&name).size(13.0)).changed() {
-                        if on {
-                            keep.insert(id.clone());
-                        } else {
-                            keep.remove(id);
-                        }
+            .show_rows(ui, wide_row_height(ui), listed.len(), |ui, rows| {
+                for id in &listed[rows] {
+                    let on = keep.contains(*id);
+                    let row = wide_row(
+                        ui,
+                        on,
+                        egui::Sense::click(),
+                        |_| {},
+                        |ui| {
+                            ui.checkbox(&mut on.clone(), "");
+                            if let Some(m) = app.find_mod(id) {
+                                mod_icon(app, ui, m, &mut icons);
+                            }
+                            row_name(ui, &app.mod_display_name(id), THEME.text_primary);
+                        },
+                    );
+                    if row.clicked() && !keep.remove(*id) {
+                        keep.insert(id.to_string());
                     }
                 }
             });
     });
+    ModsAction::LoadIcons(icons).run(app);
 
     // What the search will look like with these ticks.
     let keep_list: Vec<String> = keep.iter().cloned().collect();
@@ -206,25 +180,25 @@ fn render_search(app: &mut App, ui: &mut Ui) {
     };
     ui.add(egui::Label::new(egui::RichText::new(what).color(THEME.text_primary)).wrap());
     if !test.part.is_empty() {
-        egui::CollapsingHeader::new(egui::RichText::new(t.get(TranslationKey::BisectShowMods)).size(12.0))
-            .id_salt(("bisect_tested", search.stage.answers))
-            .show(ui, |ui| {
-                list_box(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("bisect_tested_scroll")
-                        .max_height(160.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for id in &test.part {
-                                ui.label(
-                                    egui::RichText::new(app.mod_display_name(id))
-                                        .size(12.0)
-                                        .color(THEME.text_secondary),
-                                );
-                            }
-                        });
-                });
+        ui.add_space(4.0);
+        let title = t.get(TranslationKey::BisectShowMods);
+        fold(ui, ("bisect_tested", search.stage.answers), title, false, |ui| {
+            sunken(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("bisect_tested_scroll")
+                    .max_height(160.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for id in &test.part {
+                            ui.label(
+                                egui::RichText::new(app.mod_display_name(id))
+                                    .size(12.0)
+                                    .color(THEME.text_secondary),
+                            );
+                        }
+                    });
             });
+        });
     }
     ui.add_space(8.0);
 
@@ -270,7 +244,7 @@ fn render_search(app: &mut App, ui: &mut Ui) {
             .color(THEME.text_primary)
             .strong(),
     );
-    muted(ui, t.get(TranslationKey::BisectHintCrash));
+    hint(ui, t.get(TranslationKey::BisectHintCrash));
     ui.add_space(4.0);
     ui.add_enabled_ui(applied, |ui| {
         ui.horizontal(|ui| {
@@ -284,7 +258,7 @@ fn render_search(app: &mut App, ui: &mut Ui) {
         });
     });
     if !applied {
-        muted(ui, t.get(TranslationKey::BisectApplyFirst));
+        hint(ui, t.get(TranslationKey::BisectApplyFirst));
     }
     ui.add_space(10.0);
     ui.separator();
@@ -372,7 +346,7 @@ fn render_result(app: &mut App, ui: &mut Ui, search: &Bisect, outcome: &Outcome)
                 });
             }
             ui.add_space(4.0);
-            muted(
+            hint(
                 ui,
                 &fmt(
                     t.get(TranslationKey::BisectLaunches),
@@ -412,28 +386,17 @@ fn render_result(app: &mut App, ui: &mut Ui, search: &Bisect, outcome: &Outcome)
 /// The card on the Log Analyzer tab that opens the search.
 pub fn render_bisect_card(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
-    card_container(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.set_width((ui.available_width() - 220.0).max(200.0));
-                ui.label(
-                    egui::RichText::new(t.get(TranslationKey::BisectCardTitle))
-                        .color(THEME.accent_cyan)
-                        .strong(),
-                );
-                muted(ui, t.get(TranslationKey::BisectCardText));
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let label = if app.bisect.session.is_some() {
-                    t.get(TranslationKey::BisectCardContinue)
-                } else {
-                    t.get(TranslationKey::BisectCardBtn)
-                };
-                if primary_button_icon(ui, ICON_SEARCH, label).clicked() {
-                    app.open_bisect();
-                }
-            });
-        });
+    full_card(ui, |ui| {
+        group_title(ui, t.get(TranslationKey::BisectCardTitle));
+        hint(ui, t.get(TranslationKey::BisectCardText));
+        ui.add_space(8.0);
+        let label = if app.bisect.session.is_some() {
+            TranslationKey::BisectCardContinue
+        } else {
+            TranslationKey::BisectCardBtn
+        };
+        if primary_button_icon(ui, ICON_SEARCH, t.get(label)).clicked() {
+            app.open_bisect();
+        }
     });
 }

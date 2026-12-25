@@ -28,6 +28,8 @@ enum Action {
     Rescan,
     AnalyzeLog,
     CheckUpdates,
+    /// Only when there are any.
+    UpdatedMods,
 }
 
 struct Hit {
@@ -135,6 +137,7 @@ fn collect(app: &App, query: &str) -> Vec<Hit> {
             Action::CheckUpdates,
             tr!("Проверить обновления модов", "Check mod updates", "检查模组更新"),
         ),
+        (Action::UpdatedMods, super::view_updated::title()),
     ] {
         let icon = match action {
             Action::AutoSort => ICON_SORT,
@@ -143,19 +146,23 @@ fn collect(app: &App, query: &str) -> Vec<Hit> {
             Action::Rescan => ICON_REFRESH,
             Action::AnalyzeLog => ICON_ANALYZER,
             Action::CheckUpdates => ICON_STEAM,
+            Action::UpdatedMods => ICON_HISTORY,
         };
+        if action == Action::UpdatedMods && app.updated_mods().is_empty() {
+            continue;
+        }
         push(
             &mut hits,
             icon,
             name.to_string(),
             action_kind,
             Target::Action(action),
-            6,
+            7,
         );
     }
     // Modpacks and saves only for a typed query.
     if !query.is_empty() {
-        let set_kind = tr!("Сборка", "Modpack", "整合包");
+        let set_kind = tr!("Сборка", "Modpack", "模组列表");
         for l in &app.modpacks.lists {
             push(
                 &mut hits,
@@ -171,7 +178,7 @@ fn collect(app: &App, query: &str) -> Vec<Hit> {
             push(
                 &mut hits,
                 ICON_SAVE,
-                s.name.clone(),
+                crate::saves::shown_name(&s.name),
                 save_kind,
                 Target::Save(s.name.clone()),
                 5,
@@ -230,6 +237,7 @@ fn run(app: &mut App, ctx: &egui::Context, target: Target) {
                 app.current_tab = AppTab::Mods;
                 app.check_mod_updates();
             }
+            Action::UpdatedMods => app.open_updated_window(),
         },
     }
 }
@@ -281,7 +289,7 @@ pub fn render(app: &mut App, ctx: &egui::Context) {
                     .hint_text(tr!(
                         "Поиск: вкладки, настройки, сборки, сохранения, действия",
                         "Search: tabs, settings, modpacks, saves, actions",
-                        "搜索：标签页、设置、整合包、存档、操作"
+                        "搜索：标签页、设置、模组列表、存档、操作"
                     ))
                     .desired_width(f32::INFINITY)
                     .font(egui::FontId::proportional(16.0))

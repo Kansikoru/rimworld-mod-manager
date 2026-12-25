@@ -2,6 +2,7 @@ use eframe::egui::{self, CornerRadius, Ui, Vec2};
 
 use super::components::*;
 use super::icons::*;
+use super::pack_view::{row_name, wide_row};
 use super::theme::THEME;
 use crate::app::App;
 use crate::game_install::{known_launch_flags, GameEngine};
@@ -11,22 +12,20 @@ use crate::ui_prefs::{UiFont, TEXT_SCALE_RANGE};
 /// A path and its "Browse…" button on one line: a long path is cut with "…" (the whole
 /// path on hover) so the button always fits. Returns whether "Browse…" was clicked.
 fn path_row(ui: &mut Ui, path: &str, browse: &str) -> bool {
-    let mut clicked = false;
-    ui.horizontal(|ui| {
-        let button_w = styled_button_width(ui, true, browse) + 8.0;
+    let row = |ui: &mut Ui| {
+        let button_w = styled_button_width(ui, false, browse) + 8.0;
         ui.scope(|ui| {
             ui.set_max_width((ui.available_width() - button_w).max(80.0));
-            ui.add(egui::Label::new(egui::RichText::new(path).color(THEME.text_muted).monospace()).truncate())
-                .on_hover_text(path);
+            super::view_backups::folder_line(ui, path.as_ref());
         });
-        clicked = secondary_button_icon(ui, ICON_FOLDER, browse).clicked();
-    });
-    clicked
-}
-
-/// A muted hint that wraps in a narrow window.
-pub(super) fn hint(ui: &mut Ui, text: &str) {
-    ui.add(egui::Label::new(egui::RichText::new(text).color(THEME.text_muted).size(12.0)).wrap());
+        secondary_button(ui, browse).clicked()
+    };
+    // As tall as the button from the start, so the path is level with it.
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 32.0;
+        ui.horizontal(row).inner
+    })
+    .inner
 }
 
 /// SteamCMD: on/off, where it lives, install or update, the last download's window.
@@ -37,13 +36,7 @@ fn render_steamcmd_card(app: &mut App, ui: &mut Ui) {
     let busy = app.steamcmd_busy();
     full_card(ui, |ui| {
         ui.vertical(|ui| {
-            ui.heading(
-                egui::RichText::new(t.get(TranslationKey::SteamCmdCardTitle))
-                    .color(THEME.text_primary)
-                    .size(16.0)
-                    .strong(),
-            );
-            ui.add_space(4.0);
+            group_title(ui, t.get(TranslationKey::SteamCmdCardTitle));
             hint(ui, t.get(TranslationKey::SteamCmdCardHint));
             ui.add_space(6.0);
             if setting_row(ui, t.get(TranslationKey::SteamCmdUse), None, &mut app.steamcmd.enabled) {
@@ -124,13 +117,7 @@ fn render_companion_card(app: &mut App, ui: &mut Ui) {
         .any(|id| id.eq_ignore_ascii_case(crate::companion::PACKAGE_ID));
     full_card(ui, |ui| {
         ui.vertical(|ui| {
-            ui.heading(
-                egui::RichText::new(t.get(TranslationKey::CompanionTitle))
-                    .color(THEME.text_primary)
-                    .size(16.0)
-                    .strong(),
-            );
-            ui.add_space(4.0);
+            group_title(ui, t.get(TranslationKey::CompanionTitle));
             hint(ui, t.get(TranslationKey::CompanionHint));
             ui.add_space(6.0);
             let (status, color) = match (state, enabled) {
@@ -177,11 +164,6 @@ fn render_tabs_card(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
     full_card(ui, |ui| {
         ui.vertical(|ui| {
-            ui.label(
-                egui::RichText::new(format!("{}:", t.get(TranslationKey::SettingsTabsTitle)))
-                    .color(THEME.text_secondary)
-                    .strong(),
-            );
             let before = app.ui_prefs.tabs;
             let names: Vec<(crate::app::AppTab, &str)> = crate::app::AppTab::ALL
                 .into_iter()
@@ -233,66 +215,6 @@ fn render_tabs_card(app: &mut App, ui: &mut Ui) {
             }
         });
     });
-}
-
-/// A card that takes the whole content width, so every card on a page has the same edges.
-pub(super) fn full_card<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
-    card_container(ui, |ui| {
-        ui.set_width(ui.available_width());
-        add_contents(ui)
-    })
-}
-
-/// An on/off switch: a pill with a round knob, the accent color when on.
-fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
-    let size = Vec2::new(36.0, 20.0);
-    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    if ui.is_rect_visible(rect) {
-        let t = ui.ctx().animate_bool_responsive(response.id, *on);
-        let off_fill = if response.hovered() {
-            THEME.border_strong.gamma_multiply(1.3)
-        } else {
-            THEME.border_strong
-        };
-        let fill = off_fill.lerp_to_gamma(THEME.accent_cyan, t);
-        let radius = rect.height() / 2.0;
-        ui.painter().rect_filled(rect, CornerRadius::same(radius as u8), fill);
-        let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
-        ui.painter()
-            .circle_filled(egui::pos2(x, rect.center().y), radius - 3.0, THEME.text_primary);
-    }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// One setting as a row: bold title, a muted line under it, the switch on the right.
-/// Returns whether the switch was flipped.
-fn setting_row(ui: &mut Ui, title: &str, hint_text: Option<&str>, on: &mut bool) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        let text_w = (ui.available_width() - 56.0).max(120.0);
-        ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_width(text_w);
-            ui.add(egui::Label::new(egui::RichText::new(title).color(THEME.text_primary).strong()).wrap());
-            if let Some(h) = hint_text {
-                hint(ui, h);
-            }
-        });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            changed = toggle_switch(ui, on).changed();
-        });
-    });
-    ui.add_space(6.0);
-    changed
-}
-
-/// A sub-heading inside a section ("Startup", "Paths", ...).
-pub(super) fn group_title(ui: &mut Ui, text: &str) {
-    ui.label(egui::RichText::new(text).color(THEME.text_primary).size(16.0).strong());
-    ui.add_space(4.0);
 }
 
 /// The settings sections, listed on the left like a settings dialog.
@@ -474,92 +396,61 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
     let mut section: Section = ui.data(|d| d.get_temp(section_id).unwrap_or_default());
 
     let nav_w = nav_width(ui);
-    egui::Panel::left("settings_nav")
-        .resizable(false)
-        .default_size(nav_w)
-        .size_range(nav_w..=nav_w)
-        .show_separator_line(false)
-        .frame(
-            // Raised like the cards; the outer margin leaves room for its shadow (the panel
-            // clips at its own edge).
-            egui::Frame {
-                outer_margin: egui::Margin {
-                    left: 0,
-                    right: 12,
-                    top: 0,
-                    bottom: 12,
-                },
-                inner_margin: egui::Margin::same(10),
-                ..raised_frame(10)
-            },
-        )
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(app.i18n.get(TranslationKey::SettingsTitle))
-                    .color(THEME.text_primary)
-                    .size(18.0)
-                    .strong(),
-            );
-            ui.add_space(10.0);
-            egui::ScrollArea::vertical()
-                .id_salt("settings_sections")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for (name, items) in groups() {
-                        ui.label(egui::RichText::new(name).color(THEME.text_muted).size(11.0).strong());
-                        ui.add_space(2.0);
-                        for &item in items {
-                            if nav_item(ui, item, item == section).clicked() {
-                                section = item;
-                            }
+    side_panel("settings_nav", nav_w, 10).show(ui, |ui| {
+        ui.label(
+            egui::RichText::new(app.i18n.get(TranslationKey::SettingsTitle))
+                .color(THEME.text_primary)
+                .size(18.0)
+                .strong(),
+        );
+        ui.add_space(10.0);
+        egui::ScrollArea::vertical()
+            .id_salt("settings_sections")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (name, items) in groups() {
+                    ui.label(egui::RichText::new(name).color(THEME.text_muted).size(11.0).strong());
+                    ui.add_space(2.0);
+                    for &item in items {
+                        if nav_item(ui, item, item == section).clicked() {
+                            section = item;
                         }
-                        ui.add_space(10.0);
                     }
-                });
-        });
+                    ui.add_space(10.0);
+                }
+            });
+    });
     ui.data_mut(|d| d.insert_temp(section_id, section));
 
-    egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 8,
-            right: 8,
-            top: 4,
-            bottom: 4,
-        }))
-        .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(("settings_section_scroll", section as u8))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    cap_width(ui, 780.0);
-                    ui.label(
-                        egui::RichText::new(section.title())
-                            .color(THEME.text_primary)
-                            .size(20.0)
-                            .strong(),
-                    );
-                    ui.add_space(10.0);
-                    match section {
-                        Section::Appearance => appearance_section(app, ui),
-                        Section::Tabs => render_tabs_card(app, ui),
-                        Section::Paths => paths_section(app, ui),
-                        Section::Launch => launch_section(app, ui),
-                        Section::Steam => render_steamcmd_card(app, ui),
-                        Section::Companion => render_companion_card(app, ui),
-                        Section::Order => {
-                            community_db_card(app, ui);
-                            ui.add_space(8.0);
-                            own_order_rules_card(app, ui);
-                            ui.add_space(8.0);
-                            ignored_order_card(app, ui);
-                        }
-                        Section::Mods => mods_section(app, ui),
-                        Section::Backups => super::view_backups::render_backups_section(app, ui),
-                        Section::About => about_section(app, ui),
+    page_panel().show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("settings_section_scroll", section as u8))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                cap_width(ui, 780.0);
+                page_title(ui, section.title());
+                ui.add_space(10.0);
+                match section {
+                    Section::Appearance => appearance_section(app, ui),
+                    Section::Tabs => render_tabs_card(app, ui),
+                    Section::Paths => paths_section(app, ui),
+                    Section::Launch => launch_section(app, ui),
+                    Section::Steam => render_steamcmd_card(app, ui),
+                    Section::Companion => render_companion_card(app, ui),
+                    Section::Order => {
+                        community_db_card(app, ui);
+                        ui.add_space(8.0);
+                        own_order_rules_card(app, ui);
+                        ui.add_space(8.0);
+                        ignored_order_card(app, ui);
                     }
-                    ui.add_space(12.0);
-                });
-        });
+                    Section::Mods => mods_section(app, ui),
+                    Section::Backups => super::view_backups::render_backups_section(app, ui),
+                    Section::About => about_section(app, ui),
+                }
+                ui.add_space(12.0);
+            });
+    });
 }
 
 /// Language, theme cards with a preview, accent, font and text size.
@@ -585,9 +476,9 @@ fn appearance_section(app: &mut App, ui: &mut Ui) {
 
     // Theme and accent palette: apply at once and are saved with the font.
     full_card(ui, |ui| {
-        use crate::ui::theme::{Accent, ThemeKind};
+        use crate::ui::theme::ThemeKind;
         group_title(ui, t.get(TranslationKey::SettingsTheme));
-        let before = (app.ui_prefs.theme, app.ui_prefs.accent);
+        let before = app.ui_prefs;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
             for theme in ThemeKind::ALL {
@@ -597,35 +488,21 @@ fn appearance_section(app: &mut App, ui: &mut Ui) {
             }
         });
         ui.add_space(10.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(
-                egui::RichText::new(t.get(TranslationKey::SettingsAccent))
-                    .color(THEME.text_primary)
-                    .strong(),
-            );
-            for accent in Accent::ALL {
-                let selected = app.ui_prefs.accent == accent;
-                let color = accent.swatch(app.ui_prefs.theme);
-                // A round swatch in the palette's color; the chosen one gets a ring.
-                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
-                let resp = resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(t.get(accent.key()));
-                let r = if resp.hovered() { 9.0 } else { 8.0 };
-                ui.painter().circle_filled(rect.center(), r, color);
-                if selected {
-                    ui.painter()
-                        .circle_stroke(rect.center(), 11.0, egui::Stroke::new(1.5, THEME.text_primary));
-                }
-                if resp.clicked() {
-                    app.ui_prefs.accent = accent;
-                }
-            }
-        });
+        accent_choice(app, ui);
         hint(ui, t.get(TranslationKey::SettingsThemeHint));
-        if (app.ui_prefs.theme, app.ui_prefs.accent) != before {
-            crate::ui::theme::set_theme(app.ui_prefs.theme, app.ui_prefs.accent);
+        if app.ui_prefs.colors() != before.colors() {
+            crate::ui::theme::set_theme(app.ui_prefs.colors());
             crate::ui::theme::apply_theme(ui.ctx());
+        }
+        ui.add_space(12.0);
+        icon_choice(app, ui);
+        // While a color is dragged it changes with every frame: saved once the button is let go.
+        let unsaved = egui::Id::unique("look_unsaved");
+        if app.ui_prefs != before {
+            ui.data_mut(|d| d.insert_temp(unsaved, true));
+        }
+        let let_go = !ui.input(|i| i.pointer.any_down());
+        if let_go && ui.data_mut(|d| d.remove_temp::<bool>(unsaved)).is_some() {
             if let Err(e) = app.ui_prefs.save() {
                 app.status_message = fmt(t.get(TranslationKey::SettingsTabsSaveError), &[&e.to_string()]);
             }
@@ -723,6 +600,129 @@ fn appearance_section(app: &mut App, ui: &mut Ui) {
         }
     });
 }
+/// The accent: the theme's own, a palette, or any color. The own color is kept while another
+/// accent is chosen, and at first it is the one shown.
+fn accent_choice(app: &mut App, ui: &mut Ui) {
+    use crate::i18n::tr;
+    use crate::ui::color_picker::{choice_size, color_choice};
+    use crate::ui::theme::Accent;
+    let t = app.i18n;
+    let prefs = &mut app.ui_prefs;
+    let own_name = tr!("Свой", "Custom", "自定义");
+    ui.scope(|ui| {
+        // As tall as a swatch from its first word on, so everything in the row stands level.
+        ui.spacing_mut().interact_size.y = choice_size(ui, own_name).y;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(t.get(TranslationKey::SettingsAccent))
+                    .color(THEME.text_primary)
+                    .strong(),
+            );
+            for accent in Accent::ALL {
+                // A round swatch in the palette's color; the chosen one gets a ring.
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                let resp = resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(t.get(accent.key()));
+                let r = if resp.hovered() { 9.0 } else { 8.0 };
+                ui.painter().circle_filled(rect.center(), r, accent.swatch(prefs.theme));
+                if prefs.accent == accent && !prefs.use_own_accent {
+                    ui.painter()
+                        .circle_stroke(rect.center(), 11.0, egui::Stroke::new(1.5, THEME.text_primary));
+                }
+                if resp.clicked() {
+                    prefs.accent = accent;
+                    prefs.use_own_accent = false;
+                }
+            }
+            let shown = prefs.colors().accent_cyan;
+            let mut own = prefs.own_accent.unwrap_or([shown.r(), shown.g(), shown.b()]);
+            let before = own;
+            let resp = color_choice(ui, own_name, &mut own, prefs.use_own_accent);
+            if resp.clicked() || own != before {
+                prefs.own_accent = Some(own);
+                prefs.use_own_accent = true;
+            }
+        });
+    });
+}
+
+/// The icon of the window and the taskbar: the theme's colors, the exe's, or own ones.
+fn icon_choice(app: &mut App, ui: &mut Ui) {
+    use crate::i18n::tr;
+    use crate::ui::app_icon::{self, Icon, IconLook, OwnIcon};
+    use crate::ui::color_picker::{choice_size, color_choice};
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
+        app_icon::paint(ui, Icon::chosen(&app.ui_prefs), rect);
+        ui.add_space(4.0);
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(tr!("Иконка программы", "Program icon", "程序图标"))
+                    .color(THEME.text_primary)
+                    .strong(),
+            );
+            let looks = [
+                (IconLook::Theme, tr!("Как в теме", "Match the theme", "跟随主题")),
+                (IconLook::Classic, tr!("Классическая", "Classic", "经典")),
+                (IconLook::Own, tr!("Свои цвета", "Custom colors", "自定义颜色")),
+            ];
+            segmented(ui, &mut app.ui_prefs.icon, &looks);
+            if app.ui_prefs.icon != IconLook::Own {
+                return;
+            }
+            let mut own = app
+                .ui_prefs
+                .own_icon
+                .unwrap_or_else(|| OwnIcon::from_theme(&app.ui_prefs));
+            let name = tr!("Фон", "Background", "背景");
+            let size = choice_size(ui, name);
+            // A row is as tall as a swatch, so the switch stands level with it.
+            ui.spacing_mut().interact_size.y = size.y;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                color_choice(ui, tr!("Планета", "Planet", "行星"), &mut own.planet, false);
+                color_choice(ui, tr!("Шестерёнка", "Gear", "齿轮"), &mut own.gear, false);
+                // The switch and its color go to the next row together.
+                if ui.available_size_before_wrap().x < 36.0 + 8.0 + size.x {
+                    ui.end_row();
+                }
+                // A row of their own: in a new row the switch would stand at its top.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    toggle_switch(ui, &mut own.with_background);
+                    if !own.with_background {
+                        ui.disable();
+                    }
+                    color_choice(ui, name, &mut own.background, false);
+                });
+            });
+            app.ui_prefs.own_icon = Some(own);
+        });
+    });
+    hint(
+        ui,
+        if cfg!(windows) {
+            tr!(
+                "Для логотипа слева, окна и его кнопки на панели задач. У файла программы и ярлыков остаётся обычная.",
+                "For the logo on the left, the window and its taskbar button. The program file and its shortcuts keep the usual icon.",
+                "用于左侧的标志、窗口及其任务栏按钮。程序文件和快捷方式仍使用原来的图标。"
+            )
+        } else if cfg!(target_os = "macos") {
+            tr!(
+                "Для логотипа слева и для Dock, пока программа запущена. В Dock меняется после её перезапуска.",
+                "For the logo on the left and for the Dock while the program runs. The Dock changes after a restart of the program.",
+                "用于左侧的标志和程序运行时的 Dock 图标。Dock 图标在重启程序后生效。"
+            )
+        } else {
+            tr!(
+                "Для логотипа слева, окна и его кнопки на панели задач. В Wayland система берёт иконку окна из ярлыка программы, там она не меняется.",
+                "For the logo on the left, the window and its taskbar button. On Wayland the system takes the window's icon from the program's shortcut, so it doesn't change there.",
+                "用于左侧的标志、窗口及其任务栏按钮。在 Wayland 上，系统使用快捷方式的图标作为窗口图标，因此不会改变。"
+            )
+        },
+    );
+}
 
 /// A theme as a card: a small window drawn in its colors, then a radio dot and its name.
 fn theme_card(ui: &mut Ui, theme: crate::ui::theme::ThemeKind, name: &str, selected: bool) -> egui::Response {
@@ -805,17 +805,15 @@ fn paths_section(app: &mut App, ui: &mut Ui) {
                 .game_version
                 .clone()
                 .unwrap_or_else(|| t.get(TranslationKey::SettingsNotFound).to_string());
-            ui.label(
-                egui::RichText::new(format!(
-                    "✔ {}",
-                    fmt(
-                        t.get(TranslationKey::SettingsGameDetected),
-                        &[&version, app.steam_paths.engine.label()],
-                    )
-                ))
-                .color(THEME.accent_emerald)
-                .size(12.0),
+            let found = fmt(
+                t.get(TranslationKey::SettingsGameDetected),
+                &[&version, app.steam_paths.engine.label()],
             );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add(svg_icon(ICON_STATUS_OK, Vec2::splat(14.0), THEME.accent_emerald));
+                wrapped(ui, &found, THEME.accent_emerald);
+            });
         }
     });
     ui.add_space(8.0);
@@ -899,29 +897,26 @@ fn launch_section(app: &mut App, ui: &mut Ui) {
         group_title(ui, t.get(TranslationKey::SettingsLaunchTitle));
         // Flags depend on the engine: Unity (1.6) and Waylith (1.7) take different arguments.
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::splat(6.0);
             for (flag, verified) in known_launch_flags(app.steam_paths.engine) {
-                let mut checked = app.launch_flags.contains(*flag);
-                let resp = ui.checkbox(&mut checked, *flag);
-                let resp = if *verified {
-                    resp
-                } else {
-                    resp.on_hover_text(t.get(TranslationKey::SettingsLaunchUnverified))
-                };
-                if resp.changed() {
-                    if checked {
-                        app.launch_flags.insert(flag.to_string());
-                    } else {
-                        app.launch_flags.remove(*flag);
-                    }
+                let on = app.launch_flags.contains(*flag);
+                let mut resp = chip(ui, None, flag, 0, on);
+                if !*verified {
+                    resp = resp.on_hover_text(t.get(TranslationKey::SettingsLaunchUnverified));
                 }
-                ui.add_space(12.0);
+                if resp.clicked() && !app.launch_flags.remove(*flag) {
+                    app.launch_flags.insert(flag.to_string());
+                }
             }
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(t.get(TranslationKey::SettingsLaunchExtraArgs));
-            let field_w = ui.available_width().clamp(160.0, 320.0);
-            ui.add(egui::TextEdit::singleline(&mut app.launch_extra_args).desired_width(field_w));
-        });
+        ui.add_space(8.0);
+        wrapped(ui, t.get(TranslationKey::SettingsLaunchExtraArgs), THEME.text_primary);
+        ui.add(
+            egui::TextEdit::singleline(&mut app.launch_extra_args)
+                .margin(egui::Margin::symmetric(8, 6))
+                .desired_width(ui.available_width().min(480.0)),
+        );
+        ui.add_space(2.0);
         if app.steam_paths.engine == GameEngine::Waylith {
             hint(ui, t.get(TranslationKey::SettingsLaunchWaylithHint));
         }
@@ -938,19 +933,15 @@ fn launch_section(app: &mut App, ui: &mut Ui) {
             app.backup_save_before_launch = backup_on;
         }
         if backup_on {
-            ui.horizontal(|ui| {
-                ui.label(t.get(TranslationKey::SettingsBackupSaveKeepCount));
-                let mut keep = app.save_backups_to_keep;
-                if ui.add(egui::DragValue::new(&mut keep).range(1..=50)).changed() {
-                    app.save_backups_to_keep = keep;
-                }
+            let title = t.get(TranslationKey::SettingsBackupSaveKeepCount);
+            control_row(ui, title, None, Vec2::new(48.0, 24.0), |ui| {
+                ui.add_sized(
+                    [48.0, 24.0],
+                    egui::DragValue::new(&mut app.save_backups_to_keep).range(1..=50),
+                );
             });
         }
     });
-    ui.add_space(8.0);
-    if primary_button_icon(ui, ICON_PLAY, t.get(TranslationKey::SettingsBtnLaunchRimWorld)).clicked() {
-        app.launch_game();
-    }
 }
 
 /// The community load-order database: how many rules, update or import it.
@@ -1003,35 +994,23 @@ fn community_db_card(app: &mut App, ui: &mut Ui) {
     });
 }
 
-/// Previous versions of mods (saved before an update) and duplicates hidden with "Ignore".
+/// Updates of the mods and duplicates hidden with "Ignore".
 fn mods_section(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
     full_card(ui, |ui| {
         group_title(ui, t.get(TranslationKey::SettingsVersionsTitle));
-        let mut keep = app.keep_mod_versions;
+        let mut watch = app.watch_mod_updates;
         if setting_row(
             ui,
-            t.get(TranslationKey::SettingsVersionsKeep),
-            Some(t.get(TranslationKey::SettingsVersionsHint)),
-            &mut keep,
+            crate::i18n::tr!("Следить за обновлениями модов", "Watch for mod updates", "关注模组更新"),
+            Some(crate::i18n::tr!(
+                "При запуске программа сверяет моды с Workshop, а на вкладке «Моды» показывает, какие из них Steam обновил после последнего сейва.",
+                "At the start the app compares the mods with the Workshop, and the Mods tab says which ones Steam has updated since the last save.",
+                "启动时程序会将模组与创意工坊比较，“模组”页会显示上次存档之后 Steam 更新了哪些模组。"
+            )),
+            &mut watch,
         ) {
-            app.keep_mod_versions = keep;
-        }
-        let count = app.mod_versions.len();
-        if count > 0 {
-            let bytes: u64 = app.mod_versions.values().map(|v| v.size).sum();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(fmt(
-                    t.get(TranslationKey::SettingsVersionsCount),
-                    &[&count.to_string(), &crate::workshop_browse::human_size(bytes)],
-                ));
-                if secondary_button_icon(ui, ICON_FOLDER, t.get(TranslationKey::ModsBtnFolder)).clicked() {
-                    open_external(crate::mod_versions::versions_dir());
-                }
-                if danger_button_icon(ui, ICON_TRASH, t.get(TranslationKey::SettingsVersionsDelete)).clicked() {
-                    app.delete_saved_versions();
-                }
-            });
+            app.set_watch_mod_updates(watch);
         }
     });
 
@@ -1043,12 +1022,11 @@ fn mods_section(app: &mut App, ui: &mut Ui) {
         );
         let hidden = app.ignored_duplicate_count();
         if hidden > 0 {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(fmt(
-                    t.get(TranslationKey::SettingsHiddenDuplicates),
-                    &[&hidden.to_string()],
-                ));
-                if secondary_button(ui, t.get(TranslationKey::SettingsShowDuplicates)).clicked() {
+            let count = crate::i18n::tr!("Скрыто: {}", "Hidden: {}", "已隐藏：{}", hidden);
+            let show = t.get(TranslationKey::SettingsShowDuplicates);
+            let size = Vec2::new(styled_button_width(ui, false, show), 32.0);
+            control_row(ui, &count, None, size, |ui| {
+                if secondary_button(ui, show).clicked() {
                     app.show_ignored_duplicates();
                 }
             });
@@ -1068,7 +1046,7 @@ fn mods_section(app: &mut App, ui: &mut Ui) {
 /// Update check, all settings in one file, feedback, the game.
 fn about_section(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
-    // Update check: a badge next to the version, never an automatic download.
+    // Update check: a badge next to the version; the update itself only on a button.
     full_card(ui, |ui| {
         let mut on = app.check_updates;
         let hint_text = fmt(
@@ -1328,17 +1306,11 @@ fn ignored_order_card(app: &mut App, ui: &mut Ui) {
     let mut bring_back: Option<Option<usize>> = None;
     full_card(ui, |ui| {
         ui.vertical(|ui| {
-            ui.heading(
-                egui::RichText::new(crate::i18n::tr!(
+            group_title(ui, crate::i18n::tr!(
                     "Скрытые предупреждения",
                     "Hidden warnings",
                     "已隐藏的警告"
-                ))
-                .color(THEME.text_primary)
-                .size(16.0)
-                .strong(),
-            );
-            ui.add_space(6.0);
+                ));
             hint(
                 ui,
                 crate::i18n::tr!(
@@ -1370,24 +1342,24 @@ fn ignored_order_card(app: &mut App, ui: &mut Ui) {
                 )
             };
             for (i, pair) in pairs.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if icon_button(ui, ICON_TRASH, egui::Vec2::splat(14.0), THEME.text_muted)
-                        .on_hover_text(crate::i18n::tr!(
-                            "Снова проверять порядок этой пары",
-                            "Check the order of this pair again",
-                            "重新检查这一对的顺序"
-                        ))
+                let end = |ui: &mut Ui| {
+                    let again = crate::i18n::tr!(
+                        "Снова проверять порядок этой пары",
+                        "Check the order of this pair again",
+                        "重新检查这一对的顺序"
+                    );
+                    if icon_button(ui, ICON_TRASH, Vec2::splat(14.0), THEME.text_muted)
+                        .on_hover_text(again)
                         .clicked()
                     {
                         bring_back = Some(Some(i));
                     }
-                    ui.label(format!(
-                        "«{}» ⇄ «{}»",
-                        name(&pair.a, &pair.a_name),
-                        name(&pair.b, &pair.b_name)
-                    ))
-                    .on_hover_text(format!("{} ⇄ {}", pair.a, pair.b));
-                });
+                };
+                let text = format!("«{}» ⇄ «{}»", name(&pair.a, &pair.a_name), name(&pair.b, &pair.b_name));
+                wide_row(ui, false, egui::Sense::hover(), end, |ui| {
+                    row_name(ui, &text, THEME.text_primary)
+                })
+                .on_hover_text(format!("{} ⇄ {}", pair.a, pair.b));
             }
             if pairs.len() > 1 {
                 ui.add_space(8.0);
@@ -1419,13 +1391,7 @@ fn own_order_rules_card(app: &mut App, ui: &mut Ui) {
     let mut reset_all = false;
     full_card(ui, |ui| {
         ui.vertical(|ui| {
-            ui.heading(
-                egui::RichText::new(t.get(TranslationKey::SettingsOrderTitle))
-                    .color(THEME.text_primary)
-                    .size(16.0)
-                    .strong(),
-            );
-            ui.add_space(6.0);
+            group_title(ui, t.get(TranslationKey::SettingsOrderTitle));
             hint(ui, t.get(TranslationKey::SettingsOrderHint));
             ui.add_space(4.0);
             let rules = &app.community_db.user_order;
@@ -1450,22 +1416,23 @@ fn own_order_rules_card(app: &mut App, ui: &mut Ui) {
                 )
             };
             for (i, rule) in rules.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    if icon_button(ui, ICON_TRASH, egui::Vec2::splat(14.0), THEME.text_muted)
+                let end = |ui: &mut Ui| {
+                    if icon_button(ui, ICON_TRASH, Vec2::splat(14.0), THEME.text_muted)
                         .on_hover_text(t.get(TranslationKey::SettingsOrderDelete))
                         .clicked()
                     {
                         remove = Some(i);
                     }
-                    ui.label(fmt(
-                        t.get(TranslationKey::SettingsOrderRule),
-                        &[
-                            &name(&rule.after, &rule.after_name),
-                            &name(&rule.before, &rule.before_name),
-                        ],
-                    ))
-                    .on_hover_text(format!("{} → {}", rule.before, rule.after));
-                });
+                };
+                let (after, before) = (
+                    name(&rule.after, &rule.after_name),
+                    name(&rule.before, &rule.before_name),
+                );
+                let text = fmt(t.get(TranslationKey::SettingsOrderRule), &[&after, &before]);
+                wide_row(ui, false, egui::Sense::hover(), end, |ui| {
+                    row_name(ui, &text, THEME.text_primary)
+                })
+                .on_hover_text(format!("{} → {}", rule.before, rule.after));
             }
             // Reset of every rule at the bottom of the card, asked once more before it goes.
             if !rules.is_empty() {
@@ -1506,5 +1473,51 @@ fn own_order_rules_card(app: &mut App, ui: &mut Ui) {
         app.reset_order_rules();
     } else if let Some(i) = remove {
         app.remove_order_rule(i);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::tr;
+    use crate::ui::test_screen::Screen;
+    use crate::ui::theme::Accent;
+    use crate::ui_prefs::UiPrefs;
+    use eframe::egui::vec2;
+
+    #[test]
+    fn an_own_accent_is_picked_by_hand_and_waits_while_a_palette_is_chosen() {
+        let mut app = App::default();
+        app.ui_prefs = UiPrefs::default();
+        let mut screen = Screen::new(900.0, 700.0, 1.0);
+        screen.draw(|ui| accent_choice(&mut app, ui));
+        let name = screen.text(tr!("Свой", "Custom", "自定义"));
+        let theme = app.ui_prefs.colors().accent_cyan;
+
+        // The first click: the color on the screen, and the picker is open.
+        screen.click(name.center(), |ui| accent_choice(&mut app, ui));
+        let own = |app: &App| app.ui_prefs.own_accent.filter(|_| app.ui_prefs.use_own_accent);
+        assert_eq!(own(&app), Some([theme.r(), theme.g(), theme.b()]));
+
+        // A drag over the square of shades: the accent follows the mouse.
+        let field = screen.text("R ").center();
+        let square = field - vec2(0.0, 13.0 + 8.0 + 18.0 + 8.0 + 75.0);
+        screen.mouse(square, Some(true), |ui| accent_choice(&mut app, ui));
+        let first = own(&app);
+        let square = square + vec2(60.0, -40.0);
+        screen.mouse(square, None, |ui| accent_choice(&mut app, ui));
+        let picked = own(&app);
+        screen.mouse(square, Some(false), |ui| accent_choice(&mut app, ui));
+        assert!(first != Some([theme.r(), theme.g(), theme.b()]) && picked != first);
+        assert_eq!(own(&app), picked, "it stays when the button is let go");
+
+        // The last palette stands left of the own swatch.
+        let last = name.left_center() - vec2(30.0 + 8.0 + 12.0, 0.0);
+        screen.click(last, |ui| accent_choice(&mut app, ui));
+        let prefs = &app.ui_prefs;
+        assert_eq!((prefs.accent, prefs.use_own_accent), (Accent::Graphite, false));
+        assert_eq!(prefs.own_accent, picked, "kept for later");
+        screen.click(name.center(), |ui| accent_choice(&mut app, ui));
+        assert_eq!(own(&app), picked);
     }
 }

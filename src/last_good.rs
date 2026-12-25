@@ -73,12 +73,7 @@ impl LastGoodSnapshot {
     }
 
     /// Creates a new snapshot from the currently active mods and their timestamps.
-    pub fn create(
-        active_mods: &[String],
-        all_mods: &[ModInfo],
-        steam_paths: &SteamPaths,
-        steamcmd_dir: Option<&Path>,
-    ) -> Self {
+    pub fn create(active_mods: &[String], all_mods: &[ModInfo], steam_paths: &SteamPaths, steamcmd_dir: &Path) -> Self {
         let saved_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -153,38 +148,14 @@ pub fn collect_mod_timestamps(
     active_mods: &[String],
     all_mods: &[ModInfo],
     workshop_dir: Option<&Path>,
-    steamcmd_dir: Option<&Path>,
+    steamcmd_dir: &Path,
 ) -> HashMap<String, u64> {
-    let mut acf_map = HashMap::new();
-    let mut steamcmd_map = HashMap::new();
-
-    if let Some(ws) = workshop_dir {
-        if let Some(acf) = crate::mod_updates::acf_path(ws) {
-            if let Ok(text) = std::fs::read_to_string(&acf) {
-                acf_map.extend(crate::mod_updates::parse_acf_installed(&text));
-            }
-        }
-    }
-
-    if let Some(scmd) = steamcmd_dir {
-        let scmd_acf = scmd.join("steamapps").join("workshop").join("appworkshop_294100.acf");
-        if scmd_acf.is_file() {
-            if let Ok(text) = std::fs::read_to_string(&scmd_acf) {
-                steamcmd_map = crate::mod_updates::parse_acf_installed(&text);
-            }
-        }
-    }
-
+    let records = crate::mod_updates::Records::read(workshop_dir, steamcmd_dir);
     let mut out = HashMap::new();
     for id in active_mods {
         let key = id.to_lowercase();
         if let Some(m) = all_mods.iter().find(|m| m.package_id.eq_ignore_ascii_case(id)) {
-            // A copy in the Mods folder is SteamCMD's: the Steam client's record of the same item
-            // is about another folder.
-            let mut time = crate::app::workshop_id_of(m).and_then(|ws_id| {
-                let by_steam = m.steam_item_id.is_some().then(|| acf_map.get(&ws_id)).flatten();
-                steamcmd_map.get(&ws_id).or(by_steam).copied()
-            });
+            let mut time = records.version(m).map(|v| v.since);
             if time.is_none() {
                 time = crate::mod_updates::newest_file_time(&m.dir_path).or_else(|| {
                     std::fs::metadata(&m.dir_path)

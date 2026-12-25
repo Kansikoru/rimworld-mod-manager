@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 
 use eframe::egui::{self, CornerRadius};
@@ -23,8 +23,10 @@ use crate::optimizer::{
 use crate::scanner::scan_mods;
 use crate::sorter::sort_load_order_with_db;
 use crate::steam::{detect_steam_paths, launch_rimworld, SteamPaths};
+use crate::ui::components::{button_if, primary_button, secondary_button, wrapped, ButtonStyle, NavEnd};
 use crate::ui::icons::*;
 use crate::ui::theme::THEME;
+use crate::ui::windows;
 use crate::workshop_search::{search_steam_workshop, WorkshopItemResult};
 
 mod analyzer_tab;
@@ -35,19 +37,23 @@ mod modpacks_tab;
 mod mods;
 mod optimizer_tab;
 pub mod pack_delete;
+mod picture;
 mod saves_tab;
 mod steamcmd_tab;
+mod tab_windows;
 mod translations_tab;
+pub mod updated_mods;
 mod workshop_tab;
 
 pub use analyzer_tab::AnalyzerState;
 pub use bisect_tab::BisectUiState;
-pub use modpacks_tab::ModpacksState;
+pub use modpacks_tab::{MissingMods, ModpacksState};
 pub use mods::ActiveHistory;
 pub use optimizer_tab::OptimizerState;
+pub use picture::Picture;
 pub use saves_tab::SavesState;
 pub use steamcmd_tab::SteamCmdState;
-pub use translations_tab::TranslationsState;
+pub use translations_tab::{ListedMods, NoTranslations, Translated, TranslationsSection, TranslationsState};
 pub use workshop_tab::WorkshopTabState;
 
 /// The icon a tab gets in a narrow window.
@@ -333,8 +339,8 @@ pub enum PendingQuestion {
     /// Rollback found DDS files that are not in the manager's log (old optimizer, RimPy
     /// or the mod author). Each has a PNG/JPG next to it.
     LegacyDds(Vec<PathBuf>),
-    /// "Restore previous version" of a mod (lowercase package ID), confirmed first.
-    RestoreVersion(String),
+    /// An older version of a mod (package ID) is to be brought back.
+    RestoreVersion(String, crate::mod_versions::Version),
     /// An edit turned off mods the newest save is made with (F9 of the plan, item 24).
     RemovedFromSave { save: String, names: Vec<String> },
     /// Settings were loaded from a file: restart now or later (item 22).
@@ -403,6 +409,8 @@ pub struct ChangelogWindow {
     pub installed: Option<u64>,
     /// `None` while the page is downloaded.
     pub notes: Option<Result<Vec<crate::changelog::ChangeNote>, String>>,
+    /// Shown in the list of updated mods instead of a window of their own.
+    pub in_list: bool,
 }
 
 /// A downloaded change notes page: Workshop ID, the installed copy's time, the notes.
@@ -438,7 +446,8 @@ pub enum BatchSearchMsg {
         done: usize,
         total: usize,
     },
-    Found(ModTranslations),
+    /// What Steam knows about one mod; often nothing.
+    Answer(ModTranslations),
     Done {
         searched: usize,
         errors: usize,
@@ -492,7 +501,7 @@ pub enum DropTarget {
     Available,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppTab {
     Mods,
     Workshop,
@@ -520,6 +529,7 @@ impl AppTab {
 
 pub struct App {
     pub current_tab: AppTab,
+    tab_windows: HashMap<AppTab, tab_windows::TabWindow>,
     pub i18n: I18n,
     pub is_russian: bool,
 
@@ -540,7 +550,8 @@ pub struct App {
     /// "Move after it" clicks of this session: (the moved mod, the one it went after), lower
     /// case. A warning that comes back for a pair already moved means the moves go round.
     pub order_moves: Vec<(String, String)>,
-    pub is_details_panel_collapsed: bool,
+    /// The preview in the window of the mod's card.
+    pub card_picture: Picture,
     pub is_details_panel_visible: bool,
 
     // Icons State
@@ -658,6 +669,8 @@ pub struct App {
     // Mod updates (F10): the last Workshop check, and the list filters for it.
     pub mod_updates: Option<crate::mod_updates::UpdateReport>,
     mod_updates_rx: Option<Receiver<Result<crate::mod_updates::UpdateReport, String>>>,
+    /// Nobody asked for the running check: it says something only when there are updates.
+    mod_updates_quiet: bool,
 
     /// D1: package ID -> Workshop ID (RimSort's database), for mods the game saved with ID 0.
     pub workshop_index: Option<std::sync::Arc<crate::workshop_db::WorkshopIndex>>,
@@ -683,6 +696,12 @@ pub struct App {
     pub filter_workshop: bool,
     /// Colour marks of mods (`mod_colors.rs`) and the colours shown (empty: all).
     pub mod_colors: crate::mod_colors::Marks,
+    /// The player's notes on mods and names of the colours.
+    pub notes: crate::mod_notes::Notes,
+    /// The note of the selected mod gets the cursor.
+    pub focus_note: bool,
+    /// The window with the names of the colours is open.
+    pub naming_colors: bool,
     pub color_filter: std::collections::HashSet<crate::mod_colors::ModColor>,
     /// DLCs shown (lowercase IDs; empty: all): mods that require one of them.
     pub dlc_filter: std::collections::HashSet<&'static str>,
@@ -698,12 +717,10 @@ pub struct App {
     pub mod_sizes: Option<HashMap<String, u64>>,
     mod_sizes_rx: Option<Receiver<HashMap<String, u64>>>,
     pub mod_added: Option<HashMap<String, u64>>,
-    /// Previous versions saved before an update (`mod_versions.rs`), by lowercase package ID.
-    pub mod_versions: HashMap<String, crate::mod_versions::SavedVersion>,
-    mod_versions_rx: Option<Receiver<(Vec<crate::mod_versions::SavedVersion>, Vec<String>)>>,
-    mod_restore_rx: Option<Receiver<(String, Result<PathBuf, String>)>>,
-    /// Save the installed copy when the update check finds a newer one (on unless turned off).
-    pub keep_mod_versions: bool,
+    /// Look for updates at the start and tell what was updated since the last save (on unless
+    /// turned off).
+    pub watch_mod_updates: bool,
+    pub updated: updated_mods::UpdatedState,
     /// Undo / redo of the active list (F9 of the plan, item 23).
     active_history: ActiveHistory,
     /// The next change replaces the whole list on purpose (a modpack, a save, a backup):
@@ -719,8 +736,8 @@ pub struct App {
     // Broken-mod search (F8).
     pub bisect: BisectUiState,
 
-    /// "History" window: ModsConfig.xml backups, newest first (`Some` = window open).
-    pub history: Option<Vec<crate::mods_config::ConfigBackup>>,
+    /// The window with the load orders kept before each save is open.
+    pub history: bool,
     /// Look for a new version on GitHub once a day (Settings).
     pub check_updates: bool,
     /// Workshop tab may ask the Steam client when the website refuses (Settings).
@@ -831,7 +848,7 @@ impl App {
         };
         let last_check_updates = s.check_updates;
         let workshop_via_steam_client = s.workshop_via_steam_client;
-        let keep_mod_versions = s.keep_mod_versions;
+        let watch_mod_updates = s.watch_mod_updates;
         let custom_steamcmd_dir = s.steamcmd_dir.clone();
         let use_steamcmd_set = s.use_steamcmd.is_some();
         // Never set: SteamCMD installed means downloads go through it.
@@ -877,7 +894,7 @@ impl App {
         });
 
         // RWMM_TAB=settings|settings-about|settings-backups|optimizer|analyzer|analyzer-companion|analyzer-overrides|translations|
-        // history opens that tab (or the History window) first, for screenshots.
+        // history|mods-updated opens that tab (or that window) first, for screenshots.
         let start_view = std::env::var("RWMM_TAB").unwrap_or_default().to_lowercase();
         let start_tab = match start_view.as_str() {
             "sets" => AppTab::Sets,
@@ -894,6 +911,7 @@ impl App {
         let bisect_session = bisect_tab::load_bisect_session();
         let mut app = Self {
             current_tab: start_tab,
+            tab_windows: HashMap::new(),
             i18n,
             is_russian: s.language == Language::Russian,
 
@@ -908,7 +926,7 @@ impl App {
             dep_alert_ignored: Vec::new(),
             ignored_order: crate::dependency_ignore::load(&crate::dependency_ignore::path()),
             order_moves: Vec::new(),
-            is_details_panel_collapsed: false,
+            card_picture: Picture::default(),
             is_details_panel_visible: true,
 
             icon_cache,
@@ -916,23 +934,7 @@ impl App {
             icon_tx,
             icon_rx,
 
-            translations: TranslationsState {
-                target_lang: TranslationTargetLang::Ru,
-                search_query: String::new(),
-                search_results: Vec::new(),
-                search_rx: None,
-                batch_rx: None,
-                batch_stop: Arc::new(AtomicBool::new(false)),
-                batch_progress: (0, 0),
-                batch_results: Vec::new(),
-                batch_lang: TranslationTargetLang::Ru,
-                batch_skipped: 0,
-                batch_checked: std::collections::HashSet::new(),
-                batch_subscribed: std::collections::HashSet::new(),
-                batch_rejected: std::collections::HashSet::new(),
-                show_batch_results: false,
-                batch_search_after_scan: false,
-            },
+            translations: TranslationsState::default(),
             bisect: BisectUiState {
                 open_after_scan: false,
                 // An unfinished search opens again where it stopped.
@@ -1019,7 +1021,7 @@ impl App {
             status_is_count: false,
             steam_queue: match repaint_ctx.clone() {
                 // Not in the tests, nor for a screenshot.
-                Some(ctx) if std::env::var_os("RWMM_SCREENSHOT").is_none_or(|p| p.is_empty()) => {
+                Some(ctx) if !taking_picture() => {
                     crate::steam_queue::SteamQueue::start(crate::steam_queue::queue_path(), move || {
                         ctx.request_repaint()
                     })
@@ -1045,7 +1047,7 @@ impl App {
             delete_job: None,
             cache_rx: None,
             legacy_rx: None,
-            history: None,
+            history: false,
             modpacks: ModpacksState {
                 lists: Vec::new(),
                 pictures: HashMap::new(),
@@ -1072,9 +1074,12 @@ impl App {
                 selected: std::env::var("RWMM_SAVE").ok().filter(|s| !s.is_empty()),
                 search: String::new(),
                 dialog: None,
+                folders: HashMap::new(),
+                picture: Default::default(),
             },
             mod_updates: None,
             mod_updates_rx: None,
+            mod_updates_quiet: false,
             workshop_index: None,
             workshop_index_rx: None,
             ws_item_checked: HashSet::new(),
@@ -1088,6 +1093,9 @@ impl App {
             filter_local: false,
             filter_workshop: false,
             mod_colors: crate::mod_colors::load(&crate::mod_colors::marks_path()),
+            notes: crate::mod_notes::Notes::load(&crate::mod_notes::path()),
+            focus_note: false,
+            naming_colors: false,
             color_filter: std::collections::HashSet::new(),
             dlc_filter: std::collections::HashSet::new(),
             ignored_duplicates: load_ignored_duplicates(&ignored_duplicates_path()),
@@ -1097,10 +1105,8 @@ impl App {
             mod_sizes: None,
             mod_sizes_rx: None,
             mod_added: None,
-            mod_versions: crate::mod_versions::list(&crate::mod_versions::versions_dir()),
-            mod_versions_rx: None,
-            mod_restore_rx: None,
-            keep_mod_versions,
+            watch_mod_updates,
+            updated: Default::default(),
             active_history: ActiveHistory::default(),
             skip_save_check: false,
             settings_imported: false,
@@ -1140,7 +1146,7 @@ impl App {
                 collection: None,
                 collection_rx: None,
                 requested: std::collections::HashSet::new(),
-                downloaded: Vec::new(),
+                downloaded: crate::workshop_browse::load_downloaded(&crate::workshop_browse::downloaded_path()),
                 previews: std::collections::HashMap::new(),
                 preview_tx: None,
                 preview_rx: None,
@@ -1180,7 +1186,7 @@ impl App {
             app.start_update_check();
         }
         if start_view == "history" {
-            app.open_history();
+            app.history = true;
         }
         // Screenshots of the Log Analyzer: the last log read, its errors shown.
         if start_view == "analyzer" {
@@ -1199,7 +1205,22 @@ impl App {
         app.translations.batch_search_after_scan = start_view == "translations-batch";
         app.bisect.open_after_scan = start_view == "bisect";
         app.name_search_after_load = start_view == "saves-findname";
-        app.updates_after_scan = start_view == "mods-updates";
+        // Every start looks for updates of the mods. Not in the tests, nor for a screenshot
+        // that doesn't show them.
+        let screenshot = taking_picture();
+        app.updates_after_scan =
+            start_view == "mods-updates" || (app.watch_mod_updates && !screenshot && cfg!(not(test)));
+        app.updated.open_when_found = start_view == "mods-updated";
+        // The tests keep their own histories.
+        if cfg!(not(test)) {
+            app.updated.history_file = crate::mod_versions::history_path();
+            crate::fs_util::recover_stages(&crate::mod_versions::journal_dir());
+            // Up to 2.2.7 the app copied mods before an update. Steam gives their old versions.
+            let copies = crate::game_install::manager_data_dir().join("mod_versions");
+            if copies.is_dir() {
+                std::thread::spawn(move || crate::cleaner::move_mod_dir_to_trash(&copies));
+            }
+        }
         app.analyzer.scroll_to_companion_report = start_view == "analyzer-companion";
         // The Workshop ID index downloaded earlier (a few MB): read in the background.
         app.workshop_index_rx = Some(app.spawn_task(|| (false, crate::workshop_db::load().ok_or_else(String::new))));
@@ -1213,15 +1234,12 @@ impl App {
         }
         // The start tab is hidden (Mods can be): open the first one shown instead.
         if start_view.is_empty() && !app.tab_visible(app.current_tab) {
-            app.current_tab = app.visible_tabs().first().copied().unwrap_or(AppTab::Settings);
+            app.current_tab = app.first_tab();
         }
         // The first start (and the first one after the update that brought the seasonal look)
         // asks once whether to show it; it is already on behind the question. Not in the tests
         // or a screenshot.
-        if cfg!(not(test))
-            && !app.ui_prefs.season_asked
-            && std::env::var_os("RWMM_SCREENSHOT").is_none_or(|p| p.is_empty())
-        {
+        if cfg!(not(test)) && !app.ui_prefs.season_asked && !taking_picture() {
             app.pending_question = Some(PendingQuestion::Seasons);
         }
         app
@@ -1306,46 +1324,6 @@ impl App {
         if let Some(sizes) = take_finished(&mut self.mod_sizes_rx) {
             self.mod_sizes = Some(sizes.unwrap_or_default());
         }
-        // Previous versions saved before an update: one line, errors after it.
-        if let Some(result) = take_finished(&mut self.mod_versions_rx) {
-            let (saved, errors) = result.unwrap_or_else(|TaskLost| (Vec::new(), vec![task_lost()]));
-            self.mod_versions = crate::mod_versions::list(&crate::mod_versions::versions_dir());
-            let t = self.i18n;
-            if !saved.is_empty() {
-                let bytes: u64 = saved.iter().map(|v| v.size).sum();
-                self.status_message.push_str(" | ");
-                self.status_message.push_str(&fmt(
-                    t.get(TranslationKey::VersionsSaved),
-                    &[&saved.len().to_string(), &crate::workshop_browse::human_size(bytes)],
-                ));
-            }
-            if !errors.is_empty() {
-                self.status_message.push_str(" | ");
-                self.status_message
-                    .push_str(&fmt(t.get(TranslationKey::VersionsSaveFailed), &[&errors.join("; ")]));
-            }
-        }
-        match take_finished(&mut self.mod_restore_rx) {
-            Some(Ok((name, result))) => {
-                let t = self.i18n;
-                match result {
-                    Ok(dir) => {
-                        self.status_message = fmt(
-                            t.get(TranslationKey::VersionsRestored),
-                            &[&name, &dir.display().to_string()],
-                        );
-                        self.rescan_mods_keep_status();
-                    }
-                    Err(e) => self.status_message = fmt(t.get(TranslationKey::VersionsRestoreFailed), &[&name, &e]),
-                }
-            }
-            // What it got done is only known from the disk.
-            Some(Err(TaskLost)) => {
-                self.status_message = task_lost();
-                self.rescan_mods_keep_status();
-            }
-            None => {}
-        }
         match take_finished(&mut self.ws_item_rx) {
             Some(Ok((_, Ok(items)))) => {
                 for item in items {
@@ -1384,30 +1362,39 @@ impl App {
         }
         if let Some(result) = take_finished(&mut self.mod_updates_rx) {
             let t = self.i18n;
+            let quiet = std::mem::take(&mut self.mod_updates_quiet);
             match result.unwrap_or_else(|TaskLost| Err(task_lost())) {
                 Ok(report) => {
                     let n = report.outdated_count();
-                    self.status_message = if n == 0 {
-                        fmt(t.get(TranslationKey::UpdatesNone), &[&report.checked.to_string()])
-                    } else {
-                        fmt(
+                    if n > 0 {
+                        self.status_message = fmt(
                             t.get(TranslationKey::UpdatesFound),
                             &[&n.to_string(), &report.checked.to_string()],
-                        )
-                    };
-                    if n == 0 {
+                        );
+                        if report.mods.keys().any(|id| !self.can_update_with_steamcmd(id)) {
+                            self.status_message.push_str(tr!(
+                                ". Steam скачает их сам",
+                                ". Steam downloads them by itself",
+                                "。Steam 会自动下载"
+                            ));
+                        }
+                    } else {
                         self.filter_updates = false;
+                        if !quiet {
+                            self.status_message =
+                                fmt(t.get(TranslationKey::UpdatesNone), &[&report.checked.to_string()]);
+                        }
                     }
-                    if !report.gone.is_empty() {
+                    if !report.gone.is_empty() && !quiet {
                         self.status_message.push_str(" | ");
                         self.status_message.push_str(&fmt(
                             t.get(TranslationKey::UpdatesGone),
                             &[&report.gone.len().to_string()],
                         ));
                     }
-                    self.save_previous_versions(&report);
                     self.mod_updates = Some(report);
                 }
+                Err(_) if quiet => {}
                 Err(e) => self.status_message = fmt(t.get(TranslationKey::UpdatesError), &[&e]),
             }
         }
@@ -1485,6 +1472,7 @@ impl App {
         self.poll_changelog();
         self.poll_last_good_diff();
         self.poll_last_good_save();
+        self.poll_updated_mods();
         self.poll_save_backup();
         self.poll_save_restore();
         self.poll_content();
@@ -1518,7 +1506,7 @@ impl App {
         self.rescan_rx.is_some()
     }
 
-    fn rebuild_mod_index(&mut self) {
+    pub(crate) fn rebuild_mod_index(&mut self) {
         self.mod_index = self
             .all_mods
             .iter()
@@ -1547,6 +1535,11 @@ impl App {
             }
         }
     }
+}
+
+/// The program draws a picture of itself (see `promo_screenshot`), off screen.
+pub fn taking_picture() -> bool {
+    std::env::var_os("RWMM_SCREENSHOT").is_some_and(|p| !p.is_empty())
 }
 
 /// Screenshots for the README and the mod pages: with `RWMM_SCREENSHOT=<file.png>` the app
@@ -1905,7 +1898,7 @@ impl App {
             backup_save_before_launch: self.backup_save_before_launch,
             save_backups_to_keep: self.save_backups_to_keep,
             workshop_via_steam_client: self.workshop_via_steam_client,
-            keep_mod_versions: self.keep_mod_versions,
+            watch_mod_updates: self.watch_mod_updates,
         }
     }
 
@@ -2172,7 +2165,6 @@ impl App {
             self.start_batch_translation_search();
         }
         if std::mem::take(&mut self.pack_delete_after_scan) {
-            self.load_downloaded_collections();
             if let Some(id) = self.workshop.downloaded.first().map(|i| i.id.clone()) {
                 self.workshop.selected = Some(id.clone());
                 self.request_pack_delete(pack_delete::Pack::Collection(id));
@@ -2182,8 +2174,9 @@ impl App {
             self.open_bisect();
         }
         if std::mem::take(&mut self.updates_after_scan) {
-            self.check_mod_updates();
+            self.look_for_mod_updates();
         }
+        self.refresh_updated_mods();
         if !self.analyzer.initial_log_checked && self.analyzer.report.is_none() && self.analyzer.rx.is_none() {
             self.analyzer.initial_log_checked = true;
             let log_target = self
@@ -2296,6 +2289,7 @@ impl App {
             title,
             installed: None,
             notes: None,
+            in_list: false,
         });
         let id = workshop_id.to_string();
         let records = self.workshop_records();
@@ -2388,7 +2382,7 @@ impl App {
     }
 
     /// Subscribes to Workshop items in one Steam session in the background.
-    fn subscribe_workshop_ids(&mut self, ids: Vec<String>) {
+    pub fn subscribe_workshop_ids(&mut self, ids: Vec<String>) {
         self.download_workshop_ids(ids, false);
     }
 
@@ -2607,15 +2601,6 @@ impl App {
         })
     }
 
-    /// The save's missing mods that have no Workshop link (`only`: just this one).
-    pub fn save_wanted(&self, save: &crate::saves::SaveInfo, only: Option<&str>) -> Vec<crate::name_search::Wanted> {
-        save.ids
-            .iter()
-            .filter(|id| only.is_none_or(|o| o.eq_ignore_ascii_case(id)))
-            .filter_map(|id| self.wanted(id, save.steam_id(id), save.name_of(id)))
-            .collect()
-    }
-
     /// Opens the "find by name" window and searches the Workshop for each mod in the
     /// background (3 requests at a time, like the modpack translation search).
     pub fn start_name_search(&mut self, source: String, wanted: Vec<crate::name_search::Wanted>) {
@@ -2674,7 +2659,7 @@ impl App {
         let Some(save) = name.and_then(|n| self.saves.list.iter().find(|s| s.name == n)) else {
             return;
         };
-        let (source, wanted) = (save.name.clone(), self.save_wanted(save, None));
+        let (source, wanted) = (save.name.clone(), self.missing_mods(save.mods()).wanted);
         self.start_name_search(source, wanted);
     }
 
@@ -2744,18 +2729,17 @@ impl App {
         AppTab::ALL.into_iter().filter(|tab| self.tab_visible(*tab)).collect()
     }
 
-    /// Counts next to the tabs' names: active mods, modpacks, saves; mods with a newer
-    /// Workshop version light up the Workshop item.
-    fn nav_count(&self, tab: AppTab) -> Option<(usize, bool)> {
-        let outdated = || self.mod_updates.as_ref().map_or(0, |r| r.outdated_count());
-        let (n, alert) = match tab {
-            AppTab::Mods => return Some((self.active_mods.len(), false)),
-            AppTab::Sets => (self.modpacks.lists.len(), false),
-            AppTab::Saves => (self.saves.list.len(), false),
-            AppTab::Workshop => (outdated(), true),
+    /// Counts next to the tabs' names: active mods, modpacks, saves, downloaded collections.
+    fn nav_count(&self, tab: AppTab) -> Option<usize> {
+        let there = |s: &&crate::saves::SaveInfo| !crate::saves::in_trash(&s.name);
+        let n = match tab {
+            AppTab::Mods => return Some(self.active_mods.len()),
+            AppTab::Sets => self.modpacks.lists.len(),
+            AppTab::Saves => self.saves.list.iter().filter(there).count(),
+            AppTab::Workshop => self.workshop.downloaded.len(),
             _ => return None,
         };
-        (n > 0).then_some((n, alert))
+        (n > 0).then_some(n)
     }
 
     /// A tab's name.
@@ -2780,13 +2764,30 @@ impl App {
 
     // ----- Mod updates (F10) -----
 
-    /// Asks the Workshop in the background which installed mods have a newer version.
-    /// Covers Workshop mods and, on a game without Steam, local copies kept in folders
-    /// named by their Workshop ID.
+    /// "Updates": asks the Workshop which installed mods have a newer version.
     pub fn check_mod_updates(&mut self) {
+        // The check at the start may still be running: its answer will do, told in full.
+        self.mod_updates_quiet = false;
         if self.mod_updates_rx.is_some() {
             return;
         }
+        let t = self.i18n;
+        self.status_message = match self.start_mods_check() {
+            0 => t.get(TranslationKey::UpdatesNothing).to_string(),
+            n => fmt(t.get(TranslationKey::UpdatesChecking), &[&n.to_string()]),
+        };
+    }
+
+    /// The same without being asked: only updates that were found are told.
+    fn look_for_mod_updates(&mut self) {
+        if self.mod_updates_rx.is_none() {
+            self.mod_updates_quiet = self.start_mods_check() > 0;
+        }
+    }
+
+    /// The check, in the background; how many mods it is about. Covers Workshop mods and, on a
+    /// game without Steam, local copies kept in folders named by their Workshop ID.
+    fn start_mods_check(&mut self) -> usize {
         let items: Vec<crate::mod_updates::CheckItem> = self
             .all_mods
             .iter()
@@ -2801,88 +2802,18 @@ impl App {
                 })
             })
             .collect();
-        let t = self.i18n;
-        if items.is_empty() {
-            self.status_message = t.get(TranslationKey::UpdatesNothing).to_string();
-            return;
+        let count = items.len();
+        if count > 0 {
+            let acfs = self.workshop_records();
+            let game = self.steam_paths.game_major_minor();
+            self.mod_updates_rx = Some(self.spawn_task(move || crate::mod_updates::check(items, acfs, game)));
+            self.update_replacements();
         }
-        let acfs = self.workshop_records();
-        let game = self.steam_paths.game_major_minor();
-        self.status_message = fmt(t.get(TranslationKey::UpdatesChecking), &[&items.len().to_string()]);
-        self.mod_updates_rx = Some(self.spawn_task(move || crate::mod_updates::check(items, acfs, game)));
-        self.update_replacements();
+        count
     }
 
     pub fn checking_mod_updates(&self) -> bool {
         self.mod_updates_rx.is_some()
-    }
-
-    // ----- Previous versions (F9 of the plan, item 20) -----
-
-    /// After an update check: saves the installed copy of every outdated mod in the
-    /// background, before Steam or SteamCMD replaces it (frozen and Core/DLC mods are left).
-    fn save_previous_versions(&mut self, report: &crate::mod_updates::UpdateReport) {
-        if !self.keep_mod_versions || self.mod_versions_rx.is_some() {
-            return;
-        }
-        let items: Vec<crate::mod_versions::SaveItem> = report
-            .mods
-            .iter()
-            .filter(|(_, u)| u.outdated)
-            .filter_map(|(id, _)| self.find_mod(id))
-            .filter(|m| !m.frozen && !self.is_official_mod(m))
-            .map(|m| crate::mod_versions::SaveItem {
-                package_id: m.package_id.clone(),
-                name: m.name.clone(),
-                workshop_id: workshop_id_of(m),
-                dir: m.dir_path.clone(),
-            })
-            .collect();
-        if items.is_empty() {
-            return;
-        }
-        let root = crate::mod_versions::versions_dir();
-        self.mod_versions_rx = Some(self.spawn_task(move || crate::mod_versions::save(&root, &items)));
-    }
-
-    /// The saved previous version of a mod, if any.
-    pub fn saved_version(&self, id: &str) -> Option<&crate::mod_versions::SavedVersion> {
-        self.mod_versions.get(&id.to_lowercase())
-    }
-
-    /// "Restore previous version" in a mod's menu: asks first.
-    pub fn ask_restore_version(&mut self, id: &str) {
-        if self.saved_version(id).is_some() && self.mod_restore_rx.is_none() {
-            self.pending_question = Some(PendingQuestion::RestoreVersion(id.to_lowercase()));
-        }
-    }
-
-    /// Puts the saved copy back in the background, then scans the mods again.
-    fn restore_version_now(&mut self, id: &str) {
-        let (Some(version), Some(m)) = (self.saved_version(id).cloned(), self.find_mod(id)) else {
-            return;
-        };
-        let current = m.dir_path.clone();
-        let from_workshop = m.origin == crate::models::ModOrigin::Workshop;
-        let mods_dir = self.game_mods_dir();
-        let name = m.name.clone();
-        self.mod_restore_rx = Some(self.spawn_task(move || {
-            let result = crate::mod_versions::restore(&version, &current, from_workshop, mods_dir.as_deref());
-            (name, result)
-        }));
-    }
-
-    /// Deletes every saved previous version (Settings).
-    pub fn delete_saved_versions(&mut self) {
-        let root = crate::mod_versions::versions_dir();
-        self.status_message = match crate::mod_versions::delete(&root, None) {
-            Ok(()) => fmt(
-                self.i18n.get(TranslationKey::VersionsDeleted),
-                &[&self.mod_versions.len().to_string()],
-            ),
-            Err(e) => fmt(self.i18n.get(TranslationKey::VersionsDeleteFailed), &[&e.to_string()]),
-        };
-        self.mod_versions = crate::mod_versions::list(&root);
     }
 
     /// SC1: downloads the outdated mods of the game's Mods folder again (SteamCMD).
@@ -3119,17 +3050,11 @@ impl App {
         self.steam_rx.is_some() || self.steamcmd.rx.is_some() || self.steam_queue.downloading()
     }
 
-    /// Opens the "History" window with the ModsConfig.xml backups.
-    pub fn open_history(&mut self) {
-        self.history = Some(crate::mods_config::list_backups(&crate::mods_config::backups_dir()));
-    }
-
     /// Loads a backup into the list as unsaved changes: ModsConfig.xml changes only on "Save".
     pub fn restore_backup(&mut self, backup: &crate::mods_config::ConfigBackup) {
         self.skip_save_check = true;
         self.active_mods = backup.mods.clone();
         self.validate_deps();
-        self.history = None;
         self.status_message = tr!(
             "Загружен порядок от {} — нажмите «Сохранить порядок», чтобы его увидела игра",
             "Loaded the order from {} — press \"Save Order\" so the game sees it",
@@ -3700,11 +3625,22 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// The window of the mod's card was moved: it opens there the next time.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if self.ui_prefs.card_window {
+            let _ = self.ui_prefs.save();
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        windows::before_frame(ctx);
+    }
+
     /// One frame: the panels of the main window go into `root` (the whole window); windows
     /// and popups still open on the context.
     fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
-        crate::ui::theme::paint_title_bar(frame);
-        crate::ui::theme::set_window_icons(frame);
+        crate::ui::app_icon::show_on_window(root.ctx(), frame, &self.ui_prefs);
+        windows::begin_frame(root, frame);
         promo_screenshot(&root.ctx().clone());
         let ctx = root.ctx().clone();
         let ctx = &ctx;
@@ -3714,6 +3650,7 @@ impl eframe::App for App {
             self.mod_textures.insert(pkg_id, Some(handle));
         }
 
+        let shown = self.current_tab;
         self.poll_background_tasks();
         self.poll_optimizer_tasks();
         self.poll_optimizer_run();
@@ -3736,8 +3673,13 @@ impl eframe::App for App {
         let nav_w = if compact {
             64.0
         } else {
-            let items = tabs.iter().map(|&tab| (self.tab_name(tab), self.nav_count(tab)));
-            let items = items.chain([(self.tab_name(AppTab::Settings), None), (search_label, None)]);
+            // The button that takes a tab out comes in place of its count.
+            let ends = |tab: AppTab| [self.nav_count(tab).into(), NavEnd::Button];
+            let items = tabs
+                .iter()
+                .flat_map(|&tab| ends(tab).map(|end| (self.tab_name(tab), end)));
+            let others = [self.tab_name(AppTab::Settings), search_label];
+            let items = items.chain(others.map(|name| (name, NavEnd::Nothing)));
             crate::ui::components::side_nav_width(root, items, 24.0, 212.0, 0.25)
         };
         egui::Panel::left("nav_sidebar")
@@ -3768,16 +3710,12 @@ impl eframe::App for App {
                             if compact {
                                 ui.add_space((ui.available_width() - 36.0).max(0.0) / 2.0);
                             }
-                            // The logo follows the theme: the planet in the text color, the gear in the accent.
+                            // The logo is the program's icon, in the colors chosen in Settings.
+                            // The gear turns a fifth of a circle on each click on it.
+                            use crate::ui::app_icon::{paint_logo, Icon, LOGO_GEAR};
                             let (logo_rect, logo) =
                                 ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::click());
-                            egui::Image::new(ICON_LOGO_BODY)
-                                .tint(THEME.text_primary)
-                                .paint_at(ui, logo_rect);
-                            // The gear (its center in the SVG: 192, 70 of 256) turns a fifth of a
-                            // circle on each click on it.
-                            let gear_at = egui::vec2(192.0 / 256.0, 70.0 / 256.0);
-                            let gear_center = logo_rect.min + gear_at * logo_rect.size();
+                            let gear_center = logo_rect.min + LOGO_GEAR * logo_rect.size();
                             if logo.clicked()
                                 && logo
                                     .interact_pointer_pos()
@@ -3793,10 +3731,7 @@ impl eframe::App for App {
                                 self.gear_clicks.angle(),
                                 0.35,
                             );
-                            egui::Image::new(ICON_LOGO_ACCENT)
-                                .tint(THEME.accent_cyan)
-                                .rotate(angle, gear_at)
-                                .paint_at(ui, logo_rect);
+                            paint_logo(ui, Icon::chosen(&self.ui_prefs), logo_rect, angle);
                             if compact {
                                 logo.on_hover_text(format!("{title} {version}"));
                             } else {
@@ -3922,18 +3857,23 @@ impl eframe::App for App {
                                 } else {
                                     tab_icon(tab)
                                 };
-                                if crate::ui::components::side_nav_item(
-                                    ui,
-                                    icon,
-                                    name_of(tab),
-                                    self.current_tab == tab,
-                                    compact,
-                                    self.nav_count(tab),
-                                )
-                                .clicked()
-                                {
+                                let on = self.current_tab == tab;
+                                let height = crate::ui::components::SIDE_NAV_ITEM_HEIGHT;
+                                let size = egui::vec2(ui.available_width(), height);
+                                let under_mouse =
+                                    ui.rect_contains_pointer(egui::Rect::from_min_size(ui.cursor().min, size));
+                                let button = !compact && (under_mouse || self.tab_in_window(tab));
+                                let end = if button {
+                                    NavEnd::Button
+                                } else {
+                                    self.nav_count(tab).into()
+                                };
+                                let item =
+                                    crate::ui::components::side_nav_item(ui, icon, name_of(tab), on, compact, end);
+                                if item.clicked() {
                                     self.current_tab = tab;
                                 }
+                                self.tab_window_button(ui, tab, &item, button);
                             }
                         }
                     });
@@ -3969,58 +3909,23 @@ impl eframe::App for App {
                 });
             });
 
-        // Main area: window background with 16 px side padding.
-        let central_frame = egui::Frame {
-            inner_margin: egui::Margin {
-                left: 16,
-                right: 16,
-                top: 8,
-                bottom: 12,
-            },
-            fill: THEME.bg_dark,
-            ..Default::default()
-        };
         egui::CentralPanel::default()
-            .frame(central_frame)
-            .show(root, |ui| match self.current_tab {
-                AppTab::Mods => crate::ui::view_mods::render_mods_view(self, ui),
-                AppTab::Sets => crate::ui::view_sets::render_sets_view(self, ui),
-                AppTab::Saves => crate::ui::view_saves::render_saves_view(self, ui),
-                AppTab::Workshop => crate::ui::view_workshop::render_workshop_view(self, ui),
-                AppTab::Translations => crate::ui::view_translations::render_translations_view(self, ui),
-                // Long pages scroll as a whole, so nothing below the window edge is cut off.
-                AppTab::Optimizer => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("optimizer_page_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| crate::ui::view_optimizer::render_optimizer_view(self, ui));
-                }
-                AppTab::Analyzer => crate::ui::view_analyzer::render_analyzer_view(self, ui),
-                AppTab::Settings => crate::ui::view_settings::render_settings_view(self, ui),
-            });
+            .frame(page_frame())
+            .show(root, |ui| self.render_tab(self.current_tab, ui));
+        self.render_tab_windows(ctx);
         // Snow (petals, fireflies, leaves) over the panels, under windows and menus.
         crate::ui::seasons::paint_backdrop(root);
 
         // The app-wide search (Ctrl+K or the side bar's magnifier) over everything else.
         crate::ui::view_search::render(self, &root.ctx().clone());
 
-        // Ctrl+Z / Ctrl+Y on the Mods tab, unless a text field has the keyboard.
-        if self.current_tab == AppTab::Mods && !ctx.egui_wants_keyboard_input() {
-            let (redo, undo) = ctx.input_mut(|i| {
-                let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z)
-                    || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
-                (redo, i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z))
-            });
-            if redo {
-                self.redo_active();
-            } else if undo {
-                self.undo_active();
-            }
-        }
+        self.go_to_tab_window(ctx, shown);
         self.track_active_changes();
-        // The newest save's mods are needed for the "used by the last save" warning.
-        if self.saves.loaded_at.is_none() {
-            self.refresh_saves();
+        // The newest save tells what its mods are ("used by the last save") and since when they
+        // were updated. Back from the game there may be a new one.
+        let back = ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true)));
+        if back || self.saves.loaded_at.is_none() {
+            self.ensure_saves_loaded();
         }
 
         // Closing the window with an unsaved load order: ask first.
@@ -4029,16 +3934,22 @@ impl eframe::App for App {
             self.pending_question = Some(PendingQuestion::CloseUnsaved);
         }
 
+        // Before the questions its buttons ask.
+        crate::ui::view_updated::render_updated_window(self, ctx);
+        crate::ui::view_mods::render_color_names(self, ctx);
+        crate::ui::mod_card::render_card_window(self, ctx);
         self.render_delete_confirmation(ctx);
         self.render_question(ctx);
-        self.render_history_window(ctx);
+        crate::ui::view_backups::render_history_window(self, ctx);
         self.render_modlist_dialog(ctx);
         self.render_pack_delete(ctx);
+        crate::ui::view_sets::render_compare_window(self, ctx);
         self.render_save_dialog(ctx);
         crate::ui::view_bisect::render_bisect_window(self, ctx);
         crate::ui::view_name_search::render_name_search_window(self, ctx);
         crate::ui::view_changelog::render_changelog_window(self, ctx);
         crate::ui::view_steamcmd::render_steamcmd_window(self, ctx);
+        windows::end_frame(ctx, frame);
         self.save_settings_if_changed();
 
         if self.optimizer.is_running {
@@ -4049,7 +3960,34 @@ impl eframe::App for App {
 
 const NAV_GAME_CARD_HEIGHT: f32 = 48.0;
 
+/// Around a tab: the window background with 16 px at the sides.
+fn page_frame() -> egui::Frame {
+    egui::Frame {
+        inner_margin: egui::Margin {
+            left: 16,
+            right: 16,
+            top: 8,
+            bottom: 12,
+        },
+        fill: THEME.bg_dark,
+        ..Default::default()
+    }
+}
+
 impl App {
+    fn render_tab(&mut self, tab: AppTab, ui: &mut egui::Ui) {
+        match tab {
+            AppTab::Mods => crate::ui::view_mods::render_mods_view(self, ui),
+            AppTab::Sets => crate::ui::view_sets::render_sets_view(self, ui),
+            AppTab::Saves => crate::ui::view_saves::render_saves_view(self, ui),
+            AppTab::Workshop => crate::ui::view_workshop::render_workshop_view(self, ui),
+            AppTab::Translations => crate::ui::view_translations::render_translations_view(self, ui),
+            AppTab::Optimizer => crate::ui::view_optimizer::render_optimizer_view(self, ui),
+            AppTab::Analyzer => crate::ui::view_analyzer::render_analyzer_view(self, ui),
+            AppTab::Settings => crate::ui::view_settings::render_settings_view(self, ui),
+        }
+    }
+
     fn render_nav_footer(&mut self, ui: &mut egui::Ui, compact: bool, search_label: &str) {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
             if crate::ui::components::side_nav_item(
@@ -4131,7 +4069,7 @@ impl App {
         let t = self.i18n;
         let idle = self.delete_rx.is_none();
         let mut confirm = false;
-        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut cancel = false;
 
         let (title, body, button) = match pending.kind {
             DeleteKind::Unsubscribe => (
@@ -4160,39 +4098,29 @@ impl App {
                 TranslationKey::ConfirmDeleteBtn,
             ),
         };
-        let (_, max_height) = crate::ui::components::dialog_size(ctx, 560.0);
-        egui::Window::new(t.get(title))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(max_height)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                ui.label(fmt(t.get(body), &[&pending.names.len().to_string()]));
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("confirm_delete_list")
-                    .max_height(260.0)
-                    .show(ui, |ui| {
-                        for (name, id) in pending.names.iter().zip(&pending.ids) {
-                            ui.label(format!("• {}  ({})", name, id));
-                        }
-                    });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    let style = crate::ui::components::ButtonStyle::Danger;
-                    if crate::ui::components::button_if(ui, idle, None, t.get(button), style).clicked() {
-                        confirm = true;
-                    }
-                    if crate::ui::components::secondary_button(ui, t.get(TranslationKey::BtnCancel)).clicked() {
-                        cancel = true;
-                    }
-                });
+        let style = match pending.kind {
+            DeleteKind::Freeze | DeleteKind::Unfreeze => ButtonStyle::Primary,
+            _ => ButtonStyle::Danger,
+        };
+        let open = windows::dialog(ctx, "delete", t.get(title), 560.0, |ui, room| {
+            ui.add(egui::Label::new(fmt(t.get(body), &[&pending.names.len().to_string()])).wrap());
+            ui.add_space(8.0);
+            windows::list_above(ui, room, 48.0, |ui| {
+                for (name, id) in pending.names.iter().zip(&pending.ids) {
+                    let name = egui::RichText::new(name).color(THEME.text_secondary).size(12.0);
+                    ui.add(egui::Label::new(name).wrap()).on_hover_text(id);
+                }
             });
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                confirm |= button_if(ui, idle, None, t.get(button), style).clicked();
+                cancel |= secondary_button(ui, t.get(TranslationKey::BtnCancel)).clicked();
+            });
+        });
 
         if confirm {
             self.confirm_pending_delete();
-        } else if cancel {
+        } else if cancel || !open {
             self.pending_delete = None;
         }
     }
@@ -4211,11 +4139,7 @@ impl App {
             Secondary,
             Cancel,
         }
-        let mut answer = if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            Answer::Cancel
-        } else {
-            Answer::None
-        };
+        let mut answer = Answer::None;
 
         let (title, body, primary, secondary): (&str, String, &str, &str) = match &question {
             PendingQuestion::LaunchUnsaved => (
@@ -4248,12 +4172,7 @@ impl App {
                 tr!("Оставить", "Keep them", "保留"),
                 tr!("Удалить их тоже", "Delete them too", "也一起删除"),
             ),
-            PendingQuestion::RestoreVersion(id) => {
-                let name = self.mod_display_name(id);
-                let date = self
-                    .saved_version(id)
-                    .map(|v| crate::ui::components::local_date_time(v.saved_at))
-                    .unwrap_or_default();
+            PendingQuestion::RestoreVersion(id, version) => {
                 let subscription = self
                     .find_mod(id)
                     .is_some_and(|m| m.origin == crate::models::ModOrigin::Workshop);
@@ -4262,33 +4181,31 @@ impl App {
                 } else {
                     TranslationKey::VersionsRestoreBodyLocal
                 };
+                let since = crate::ui::components::local_date_time(version.since);
+                let mut body = fmt(self.i18n.get(body), &[&self.mod_display_name(id), &since]);
+                if !crate::steamcmd::is_installed(&self.steamcmd_dir()) {
+                    body.push_str(tr!(
+                        " Сначала она скачает сам SteamCMD от Valve, около 45 МБ.",
+                        " It downloads Valve's SteamCMD itself first, about 45 MB.",
+                        "程序会先下载 Valve 的 SteamCMD，约 45 MB。"
+                    ));
+                }
                 (
                     self.i18n.get(TranslationKey::VersionsRestoreTitle),
-                    fmt(self.i18n.get(body), &[&name, &date]),
+                    body,
                     self.i18n.get(TranslationKey::VersionsRestoreBtn),
                     self.i18n.get(TranslationKey::BtnCancel),
                 )
             }
-            PendingQuestion::RemovedFromSave { save, names } => {
-                const SHOWN: usize = 10;
-                let mut list: Vec<String> = names.iter().take(SHOWN).map(|n| format!("• {n}")).collect();
-                if names.len() > SHOWN {
-                    list.push(fmt(
-                        self.i18n.get(TranslationKey::DepMoreMissing),
-                        &[&(names.len() - SHOWN).to_string()],
-                    ));
-                }
-                (
-                    self.i18n.get(TranslationKey::SaveModsOffTitle),
-                    format!(
-                        "{}\n\n{}",
-                        fmt(self.i18n.get(TranslationKey::SaveModsOffBody), &[save, &names.len().to_string()]),
-                        list.join("\n")
-                    ),
-                    self.i18n.get(TranslationKey::SaveModsOffUndo),
-                    self.i18n.get(TranslationKey::SaveModsOffKeep),
-                )
-            }
+            PendingQuestion::RemovedFromSave { save, names } => (
+                self.i18n.get(TranslationKey::SaveModsOffTitle),
+                fmt(
+                    self.i18n.get(TranslationKey::SaveModsOffBody),
+                    &[save, &names.len().to_string()],
+                ),
+                self.i18n.get(TranslationKey::SaveModsOffUndo),
+                self.i18n.get(TranslationKey::SaveModsOffKeep),
+            ),
             PendingQuestion::Seasons => (
                 tr!("Сезонное оформление", "Seasonal look", "季节装饰"),
                 tr!(
@@ -4345,95 +4262,62 @@ impl App {
             }
         };
 
-        let (width, max_height) = crate::ui::components::dialog_size(ctx, 560.0);
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                // The window's own `vscroll` keeps it 400 points high however short the question
-                // is; this one is as high as what is in it.
-                egui::ScrollArea::vertical()
-                    .max_height(max_height)
-                    .min_scrolled_height(max_height)
-                    .show(ui, |ui| {
-                        ui.set_max_width(width);
-                        ui.label(body);
-                        if let PendingQuestion::LegacyDds(paths) = &question {
-                            ui.add_space(6.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("unlogged_dds_list")
-                                .max_height(220.0)
-                                .show(ui, |ui| {
-                                    for p in paths {
-                                        ui.label(
-                                            egui::RichText::new(p.display().to_string())
-                                                .size(11.0)
-                                                .color(THEME.text_muted),
-                                        );
-                                    }
-                                });
+        let open = windows::dialog(ctx, "question", title, 560.0, |ui, room| {
+            ui.add(egui::Label::new(&body).wrap());
+            // What there is to say in detail, over the buttons.
+            let small = |ui: &mut egui::Ui, text: &str| wrapped(ui, text, THEME.text_secondary);
+            match &question {
+                PendingQuestion::LegacyDds(paths) => {
+                    ui.add_space(8.0);
+                    windows::list_above(ui, room, 48.0, |ui| {
+                        for p in paths {
+                            small(ui, &p.display().to_string());
                         }
-                        if matches!(question, PendingQuestion::RemovedFromSave { .. }) {
-                            crate::ui::view_content::save_loss(ui, &self.content.loss);
-                        }
-                        if let PendingQuestion::VramWarning { heavy_mods, .. } = &question {
-                            if !heavy_mods.is_empty() {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(self.i18n.get(TranslationKey::VramHeavyModsTitle))
-                                        .strong()
-                                        .color(THEME.accent_amber),
-                                );
-                                ui.add_space(4.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("vram_heavy_mods_list")
-                                    .max_height(140.0)
-                                    .show(ui, |ui| {
-                                        for (name, bytes) in heavy_mods {
-                                            let mb = (*bytes as f64 / 1_048_576.0).round() as u64;
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(format!("• {}", name))
-                                                        .color(THEME.text_primary),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(fmt(
-                                                        self.i18n.get(TranslationKey::VramModMb),
-                                                        &[&mb.to_string()],
-                                                    ))
-                                                    .color(THEME.text_muted)
-                                                    .size(11.0),
-                                                );
-                                            });
-                                        }
-                                    });
-                            }
-                        }
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if crate::ui::components::primary_button(ui, primary).clicked() {
-                                answer = Answer::Primary;
-                            }
-                            if crate::ui::components::secondary_button(ui, secondary).clicked() {
-                                answer = Answer::Secondary;
-                            }
-                            let own_cancel = matches!(
-                                question,
-                                PendingQuestion::LegacyDds(_)
-                                    | PendingQuestion::RestoreVersion(_)
-                                    | PendingQuestion::Seasons
-                            ) || (vram_waylith
-                                && matches!(question, PendingQuestion::VramWarning { .. }));
-                            if !own_cancel
-                                && crate::ui::components::secondary_button(ui, self.i18n.get(TranslationKey::BtnCancel))
-                                    .clicked()
-                            {
-                                answer = Answer::Cancel;
-                            }
-                        });
                     });
+                }
+                PendingQuestion::RemovedFromSave { names, .. } => {
+                    ui.add_space(8.0);
+                    windows::list_above(ui, room, 48.0, |ui| {
+                        for name in names {
+                            small(ui, name);
+                        }
+                        crate::ui::view_content::save_loss(ui, &self.content.loss);
+                    });
+                }
+                PendingQuestion::VramWarning { heavy_mods, .. } if !heavy_mods.is_empty() => {
+                    ui.add_space(8.0);
+                    let title = self.i18n.get(TranslationKey::VramHeavyModsTitle);
+                    wrapped(ui, title, THEME.accent_amber);
+                    windows::list_above(ui, room, 48.0, |ui| {
+                        for (name, bytes) in heavy_mods {
+                            let mb = (*bytes as f64 / 1_048_576.0).round() as u64;
+                            let size = fmt(self.i18n.get(TranslationKey::VramModMb), &[&mb.to_string()]);
+                            small(ui, &format!("{name} {size}"));
+                        }
+                    });
+                }
+                _ => {}
+            }
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if primary_button(ui, primary).clicked() {
+                    answer = Answer::Primary;
+                }
+                if secondary_button(ui, secondary).clicked() {
+                    answer = Answer::Secondary;
+                }
+                let own_cancel = matches!(
+                    question,
+                    PendingQuestion::LegacyDds(_) | PendingQuestion::RestoreVersion(..) | PendingQuestion::Seasons
+                ) || (vram_waylith && matches!(question, PendingQuestion::VramWarning { .. }));
+                if !own_cancel && secondary_button(ui, self.i18n.get(TranslationKey::BtnCancel)).clicked() {
+                    answer = Answer::Cancel;
+                }
             });
+        });
+        if !open && answer == Answer::None {
+            answer = Answer::Cancel;
+        }
 
         if answer == Answer::None {
             return;
@@ -4457,7 +4341,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             (PendingQuestion::LegacyDds(paths), Answer::Secondary) => self.delete_unlogged_dds(paths),
-            (PendingQuestion::RestoreVersion(id), Answer::Primary) => self.restore_version_now(&id),
+            (PendingQuestion::RestoreVersion(id, version), Answer::Primary) => self.restore_version(&id, version),
             (PendingQuestion::RemovedFromSave { .. }, Answer::Primary) => self.undo_active(),
             (PendingQuestion::RestartAfterImport, Answer::Primary) => self.restart(ctx),
             // Escape keeps the look as it is (on): the question isn't asked again either way.
@@ -4487,117 +4371,6 @@ impl App {
             _ => {}
         }
         self.settle_measured_launch();
-    }
-
-    /// "History" window: ModsConfig.xml backups with date, size and difference from the
-    /// current list; "Restore" loads one as unsaved changes.
-    fn render_history_window(&mut self, ctx: &egui::Context) {
-        let Some(backups) = self.history.as_ref() else {
-            return;
-        };
-        let mut restore: Option<usize> = None;
-        let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
-
-        let (width, max_height) = crate::ui::components::dialog_size(ctx, 560.0);
-        egui::Window::new(tr!("История порядка модов", "Load order history", "加载顺序历史"))
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .max_height(max_height)
-            .vscroll(true)
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                ui.label(
-                    egui::RichText::new(tr!(
-                        "Перед каждым сохранением программа делает копию ModsConfig.xml (хранятся последние 30). Восстановленный список появится как несохранённый: файл изменится, только когда вы нажмёте «Сохранить порядок».",
-                        "Before every save the manager copies ModsConfig.xml (the last 30 are kept). A restored list shows up as unsaved: the file changes only when you press \"Save Order\".", "每次保存前程序都会复制一份 ModsConfig.xml（保留最近 30 份）。恢复的列表会显示为未保存：只有点击「保存排序」后文件才会改变。"
-                    ))
-                    .color(THEME.text_secondary)
-                    .size(12.0),
-                );
-                ui.add_space(8.0);
-
-                if backups.is_empty() {
-                    ui.label(
-                        egui::RichText::new(tr!(
-                            "Копий пока нет: они появятся после первого сохранения порядка в программе.",
-                            "No copies yet: they appear after the first time you save the order here.", "还没有副本：在这里第一次保存排序后就会出现。"
-                        ))
-                        .color(THEME.text_muted),
-                    );
-                }
-
-                egui::ScrollArea::vertical()
-                    .id_salt("history_list")
-                    .max_height(360.0)
-                    .show(ui, |ui| {
-                        for (i, b) in backups.iter().enumerate() {
-                            let diff = crate::mods_config::diff_lists(&self.active_mods, &b.mods);
-                            egui::Frame {
-                                inner_margin: egui::Margin::symmetric(10, 6),
-                                outer_margin: egui::Margin::symmetric(0, 2),
-                                corner_radius: CornerRadius::same(6),
-                                fill: THEME.bg_card,
-                                ..Default::default()
-                            }
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 12.0;
-                                    ui.label(
-                                        egui::RichText::new(crate::ui::components::local_date_time(b.saved_at))
-                                            .color(THEME.text_primary)
-                                            .strong(),
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(if b.mods.len() == 1 {
-                                            tr!("модов: 1", "1 mod", "1 个模组").to_string()
-                                        } else {
-                                            tr!("модов: {}", "{} mods", "{} 个模组", b.mods.len())
-                                        })
-                                            .color(THEME.text_secondary)
-                                            .size(12.0),
-                                    );
-                                    history_diff_label(ui, diff);
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        ui.add_enabled_ui(!diff.is_same(), |ui| {
-                                            if crate::ui::components::small_button(
-                                                ui,
-                                                tr!("Восстановить", "Restore", "恢复"),
-                                                crate::ui::components::ButtonStyle::Secondary,
-                                            )
-                                            .clicked()
-                                            {
-                                                restore = Some(i);
-                                            }
-                                        });
-                                    });
-                                });
-                            });
-                        }
-                    });
-
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if crate::ui::components::secondary_button_icon(ui, ICON_FOLDER, tr!("Открыть папку", "Open folder", "打开文件夹"))
-                        .clicked()
-                    {
-                        let dir = crate::mods_config::backups_dir();
-                        let _ = std::fs::create_dir_all(&dir);
-                        crate::ui::components::open_external(dir);
-                    }
-                    if crate::ui::components::secondary_button(ui, tr!("Закрыть", "Close", "关闭")).clicked() {
-                        close = true;
-                    }
-                });
-            });
-
-        if let Some(i) = restore {
-            if let Some(b) = self.history.as_ref().and_then(|list| list.get(i)).cloned() {
-                self.restore_backup(&b);
-            }
-        } else if close {
-            self.history = None;
-        }
     }
 }
 
@@ -4754,7 +4527,6 @@ mod tests {
         app.rescan_rx = Some(scan);
         app.workshop_stats_rx = lost();
         app.mod_sizes_rx = lost();
-        app.mod_restore_rx = lost();
         app.ws_item_rx = lost();
         app.ws_item_checked = ["1".to_string(), "2".to_string()].into();
         app.ws_item_titles = [("2".to_string(), "Two".to_string())].into();
@@ -4787,6 +4559,7 @@ mod tests {
             title: String::new(),
             installed: None,
             notes: None,
+            in_list: false,
         });
         app.changelog_rx = lost();
         app.name_search = Some(crate::name_search::NameSearch::new(String::new(), Vec::new()));
@@ -4794,7 +4567,7 @@ mod tests {
         app.poll_background_tasks();
 
         assert!(app.workshop_stats.is_some() && app.mod_sizes.is_some());
-        assert!(app.workshop_stats_rx.is_none() && app.mod_sizes_rx.is_none() && app.mod_restore_rx.is_none());
+        assert!(app.workshop_stats_rx.is_none() && app.mod_sizes_rx.is_none());
         assert!(!app.workshop_item_gone("1"), "nobody answered about it");
         assert!(app.ws_item_rx.is_none() && app.mod_updates_rx.is_none() && !app.steam_busy());
         assert!(app.rules_rx.is_none() && app.cache_rx.is_none() && app.legacy_rx.is_none());
@@ -4811,6 +4584,28 @@ mod tests {
         assert!(matches!(app.workshop.previews["x"], PreviewSlot::Failed));
         assert!(app.changelog_rx.is_none() && app.changelog.unwrap().notes.unwrap().is_err());
         assert!(app.name_search_rx.is_none() && !app.name_search.unwrap().running);
+    }
+
+    /// 23.12.2026: the number was of mods with updates, on yellow whatever the accent, and was
+    /// taken for the number of collections.
+    #[test]
+    fn the_workshop_tab_counts_the_downloaded_collections() {
+        let mut app = App::build(None);
+        let update = crate::mod_updates::ModUpdate {
+            workshop_id: "7".into(),
+            outdated: true,
+            estimated: false,
+            newer_supports_game: false,
+            remote_time: 1,
+        };
+        app.mod_updates = Some(crate::mod_updates::UpdateReport {
+            mods: [("a.mod".to_string(), update)].into(),
+            ..Default::default()
+        });
+        app.workshop.downloaded.clear();
+        assert_eq!(app.nav_count(AppTab::Workshop), None);
+        app.workshop.downloaded = vec![Default::default(); 2];
+        assert_eq!(app.nav_count(AppTab::Workshop), Some(2));
     }
 
     #[test]

@@ -1,6 +1,12 @@
+pub mod app_icon;
+pub mod color_picker;
 pub mod components;
 pub mod icons;
+pub mod mod_card;
+mod pack_view;
 pub mod seasons;
+#[cfg(test)]
+pub mod test_screen;
 pub mod theme;
 pub mod view_analyzer;
 pub mod view_backups;
@@ -16,4 +22,6 @@ pub mod view_sets;
 pub mod view_settings;
 pub mod view_steamcmd;
 pub mod view_translations;
+pub mod view_updated;
 pub mod view_workshop;
+pub mod windows;

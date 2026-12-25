@@ -27,6 +27,33 @@ impl ModList {
     pub fn steam_id(&self, id: &str) -> Option<&str> {
         self.steam_ids.get(&id.to_lowercase()).map(String::as_str)
     }
+
+    pub fn mods(&self) -> impl Iterator<Item = ListedMod<'_>> {
+        listed_mods(&self.ids, &self.names, &self.steam_ids)
+    }
+}
+
+/// A mod as the file of a modpack or a save names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListedMod<'a> {
+    pub id: &'a str,
+    /// Hand-made files may lack some names.
+    pub name: Option<&'a str>,
+    /// Its Workshop item ID, if the file knows one.
+    pub steam_id: Option<&'a str>,
+}
+
+/// The mods of such a file in load order. `steam_ids`: Workshop IDs by lowercase package ID.
+pub fn listed_mods<'a>(
+    ids: &'a [String],
+    names: &'a [String],
+    steam_ids: &'a std::collections::HashMap<String, String>,
+) -> impl Iterator<Item = ListedMod<'a>> {
+    ids.iter().enumerate().map(|(i, id)| ListedMod {
+        id,
+        name: names.get(i).map(String::as_str),
+        steam_id: steam_ids.get(&id.to_lowercase()).map(String::as_str),
+    })
 }
 
 /// A mod to write into a set.
@@ -418,47 +445,28 @@ pub fn write_zip_pack(
     rml_content: &str,
     config_dir: Option<&Path>,
 ) -> Result<usize, String> {
-    use std::io::Write;
-    if let Some(parent) = zip_path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = zip_path.with_extension("zip.tmp");
-    let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-    let mut zip = zip::ZipWriter::new(file);
-    let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     let safe_rml = check_name(rml_name).unwrap_or_else(|_| "Modpack".to_string());
-    zip.start_file(format!("{safe_rml}.rml"), opts)
-        .map_err(|e| e.to_string())?;
-    zip.write_all(rml_content.as_bytes()).map_err(|e| e.to_string())?;
-
-    let mut cfg_count = 0usize;
-    if let Some(dir) = config_dir {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut files: Vec<(String, PathBuf)> = entries
-                .flatten()
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-                .filter_map(|e| {
-                    let fname = e.file_name().to_string_lossy().to_string();
-                    is_mod_config_name(&fname).then_some((fname, e.path()))
-                })
-                .collect();
-            files.sort_by(|a, b| a.0.cmp(&b.0));
-            for (fname, path) in files {
-                if let Ok(bytes) = std::fs::read(&path) {
-                    zip.start_file(format!("Config/{fname}"), opts)
-                        .map_err(|e| e.to_string())?;
-                    zip.write_all(&bytes).map_err(|e| e.to_string())?;
-                    cfg_count += 1;
-                }
+    let mut files: Vec<(String, PathBuf)> = config_dir
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+        .filter(|(name, _)| is_mod_config_name(name))
+        .collect();
+    files.sort();
+    crate::fs_util::write_zip(zip_path, |add| {
+        add(&format!("{safe_rml}.rml"), rml_content.as_bytes())?;
+        let mut packed = 0;
+        for (name, path) in &files {
+            if let Ok(bytes) = std::fs::read(path) {
+                add(&format!("Config/{name}"), &bytes)?;
+                packed += 1;
             }
         }
-    }
-    zip.finish().map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, zip_path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e.to_string()
-    })?;
-    Ok(cfg_count)
+        Ok(packed)
+    })
 }
 
 /// F5: reads a ZIP pack (`.rml` + `Config/Mod_*.xml`).

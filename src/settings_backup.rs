@@ -5,16 +5,17 @@
 //! computer are ignored at start, so the file moves between computers as it is.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-/// Files the player made (settings, own rules, colours, tags, categories, hidden copies...).
-pub const FILES: [&str; 10] = [
+/// Files the player made (settings, own rules, colours, notes, tags, categories, hidden copies...).
+pub const FILES: [&str; 11] = [
     "settings.json",
     "ui_prefs.json",
     "user_order_rules.json",
     "ignored_order_warnings.json",
     "mod_colors.json",
+    "mod_notes.json",
     "modlist_tags.json",
     "category_overrides.json",
     "ignored_duplicates.json",
@@ -57,25 +58,13 @@ pub fn export(data_dir: &Path, target: &Path) -> Result<usize, String> {
     if entries.is_empty() {
         return Err(crate::i18n::text(crate::i18n::TranslationKey::SettingsBackupNothing).to_string());
     }
-    let tmp = target.with_extension("zip.tmp");
-    let write = || -> Result<(), String> {
-        let file = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        let mut zip = zip::ZipWriter::new(file);
-        let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    crate::fs_util::write_zip(target, |add| {
         for name in &entries {
             let bytes = std::fs::read(data_dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
-            zip.start_file(name.as_str(), opts).map_err(|e| e.to_string())?;
-            zip.write_all(&bytes).map_err(|e| e.to_string())?;
+            add(name, &bytes)?;
         }
-        zip.finish().map_err(|e| e.to_string())?;
-        Ok(())
-    };
-    if let Err(e) = write() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, target).map_err(|e| e.to_string())?;
-    Ok(entries.len())
+        Ok(entries.len())
+    })
 }
 
 /// A zip entry this program may write: one of `FILES`, or a file inside one of `DIRS`
@@ -238,6 +227,7 @@ fn rollback(replaced: Vec<(PathBuf, Option<PathBuf>)>, created_dirs: Vec<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rwmm_settings_backup_{name}_{}", std::process::id()));
