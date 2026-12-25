@@ -10,6 +10,20 @@ pub const WAYLITH_EXE: &str = "RimWorld.exe";
 pub const STEAM_API_LIB: &str = "steam_api64.dll";
 pub const CASE_INSENSITIVE_PATHS: bool = true;
 
+pub fn os_version() -> String {
+    let key = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let value = |name| key.as_ref().ok().and_then(|k| k.get_value::<String, _>(name).ok());
+    let build = value("CurrentBuildNumber").unwrap_or_default();
+    // Windows 11 still calls itself 10 there.
+    let name = if build.parse().is_ok_and(|n: u32| n >= 22_000) {
+        "11"
+    } else {
+        "10 or older"
+    };
+    format!("Windows {name}, build {build}")
+}
+
 pub fn shows_one_window() -> bool {
     false
 }

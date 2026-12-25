@@ -11,6 +11,7 @@
 //!   most likely first;
 //! - `manager_data_base()`: the folder that holds this manager's `RimWorldModManager` folder;
 //! - `desktop_dir()`: the user's desktop;
+//! - `os_version()`: the system and its version, for a bug report;
 //! - `shows_one_window()`: other windows of the program would hide it, they stay inside it;
 //! - `game_pid()`: the running game's process ID;
 //! - `system_font(file)`, `has_system_font(file)`: a font file of the system, by its file name;

@@ -97,8 +97,12 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Логи / Logs
+      label: Отчёт или логи / Report or logs
       description: |
+        Проще всего: в программе «Настройки» → «Программа» → «Нашёл баг» → «Сохранить отчёт…», и перетащите zip сюда. В нём версии, список модов и логи, имя пользователя убрано. Кнопка есть с версии 2.2.8.
+        Easiest: in the program Settings → App → "Report a bug" → "Save the report…", then drag the zip here. It has the versions, the mod list and the logs, without your account name. The button is there since version 2.2.8.
+
+        Или по отдельности: / Or one by one:
         Если программа закрылась сама — приложите `%LOCALAPPDATA%\RimWorldModManager\crash_log.txt`.
         Если ошибка связана с запуском игры через программу — `Player.log`:
         1.6 — `%USERPROFILE%\AppData\LocalLow\Ludeon Studios\RimWorld by Ludeon Studios\Player.log`,
@@ -121,6 +125,7 @@ body:
     attributes:
       label: Список модов / Mod list
       description: |
+        Не нужен, если вы приложили отчёт. / Not needed if you attached the report.
         Если ошибка связана с модами (зависимости, порядок, сортировка, сборки), приложите список модов для воспроизведения ошибки.
         Проще всего: вкладка «Сборки» → «Экспорт…» → тип файла `.zip`, и перетащите архив сюда.
         Или приложите `ModsConfig.xml` игры:

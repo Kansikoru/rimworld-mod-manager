@@ -1147,7 +1147,8 @@ fn about_section(app: &mut App, ui: &mut Ui) {
         open_external(data_dir);
     }
 
-    // Feedback: a bug or an idea opens the matching form on GitHub, the versions filled in.
+    // Feedback: a bug has a report in one file first; both open their form on GitHub, the
+    // versions filled in.
     ui.add_space(8.0);
     full_card(ui, |ui| {
         group_title(ui, crate::i18n::tr!("Обратная связь", "Feedback", "反馈"));
@@ -1169,7 +1170,7 @@ fn about_section(app: &mut App, ui: &mut Ui) {
             )
             .clicked()
             {
-                open_external(feedback_url("bug_report.yml", app.steam_paths.game_version.as_deref()));
+                app.open_report();
             }
             if secondary_button_icon(
                 ui,
@@ -1281,7 +1282,7 @@ fn update_result_row(app: &App, ui: &mut Ui) {
 }
 
 /// A new GitHub issue with the given form; the app version (and the game's, for a bug) filled in.
-fn feedback_url(template: &str, game_version: Option<&str>) -> String {
+pub(super) fn feedback_url(template: &str, game_version: Option<&str>) -> String {
     let encode = |s: &str| -> String {
         s.bytes()
             .map(|b| match b {

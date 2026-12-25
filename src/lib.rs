@@ -1,6 +1,7 @@
 pub mod analyzer;
 pub mod app;
 pub mod bisect;
+pub mod bug_report;
 pub mod categories;
 pub mod changelog;
 pub mod cleaner;

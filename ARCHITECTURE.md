@@ -89,6 +89,7 @@ Areas of the application, `src/app/`:
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Log analysis, the companion, the last working order |
 | [backups_tab.rs](src/app/backups_tab.rs) | Copies of the load order, saves and settings: listing them and putting them back |
 | [updated_mods.rs](src/app/updated_mods.rs) | Which mods Steam has updated since the last save, going back to an older version |
+| [report.rs](src/app/report.rs) | What goes into a bug report |
 | [collection_export.rs](src/app/collection_export.rs) | A modpack into a Steam collection: what it lacks, what it has besides, filling it |
 | [content_check.rs](src/app/content_check.rs) | Checking a list by the mods' files: code that is missing, overrides, what a save would lose, reasons for a place, replacements |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Finding the broken mod step by step |
@@ -208,6 +209,7 @@ Among mods whose order doesn't matter, the group decides (frameworks, races, ite
 | [settings_backup.rs](src/settings_backup.rs) | Moving the settings as one file |
 | [fonts.rs](src/fonts.rs) | Loading fonts |
 | [update_check.rs](src/update_check.rs) | Checks GitHub for a new version at the start (at most once an hour) and on a button. Downloads nothing by itself |
+| [bug_report.rs](src/bug_report.rs) | A bug report as one zip: versions, the mod list, the mods' `About.xml`, logs. The account name and Steam IDs are taken out |
 
 ## Screens
 
@@ -230,6 +232,7 @@ All in `src/ui/`. Screens only draw and call `App`'s methods.
 | [view_name_search.rs](src/ui/view_name_search.rs) | The "Find mods by name" window |
 | [view_changelog.rs](src/ui/view_changelog.rs) | The "What changed" window |
 | [view_updated.rs](src/ui/view_updated.rs) | The line on the Mods tab and the "Updated since the last save" window |
+| [view_report.rs](src/ui/view_report.rs) | The "Report a bug" window |
 | [view_collection_export.rs](src/ui/view_collection_export.rs) | The "To a Steam collection" window |
 | [view_content.rs](src/ui/view_content.rs) | All that `content_check` tells: lines of the dependency alert, notes in a mod's card, the analyzer's "What overrides what", what a save would lose |
 | [view_steamcmd.rs](src/ui/view_steamcmd.rs) | The SteamCMD window |

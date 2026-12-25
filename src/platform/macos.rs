@@ -30,6 +30,12 @@ fn application_support() -> Option<PathBuf> {
     home_dir().map(|h| h.join("Library").join("Application Support"))
 }
 
+pub fn os_version() -> String {
+    let asked = std::process::Command::new("sw_vers").arg("-productVersion").output();
+    let version = asked.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
+    format!("macOS {}", version.unwrap_or_default())
+}
+
 pub fn shows_one_window() -> bool {
     false
 }

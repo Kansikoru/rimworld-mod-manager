@@ -14,6 +14,12 @@ pub const WAYLITH_EXE: &str = "RimWorld";
 pub const STEAM_API_LIB: &str = "libsteam_api.so";
 pub const CASE_INSENSITIVE_PATHS: bool = false;
 
+pub fn os_version() -> String {
+    let release = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let name = release.lines().find_map(|l| l.strip_prefix("PRETTY_NAME="));
+    format!("Linux, {}", name.unwrap_or("-").trim_matches('"'))
+}
+
 /// Steam Deck's Game Mode has one window at a time on the screen, whichever comes up last.
 pub fn shows_one_window() -> bool {
     std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|name| name.eq_ignore_ascii_case("gamescope"))
