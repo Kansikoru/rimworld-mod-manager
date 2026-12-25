@@ -1,5 +1,13 @@
 # Release history / История версий
 
+## [v2.2.8](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.8)
+
+The manager can now update itself: click the new version in the side bar, read what has changed and press **Update**. The version before is kept, so you can go back. The Mods tab shows which mods were updated since your last save, with the authors' notes, and brings back the version you had before. Windows can be moved outside the program, and the mod card or a whole tab can be detached into its own window. Also new: notes on mods and your own names for color marks, RimSaves folders and compressed saves, sending a modpack to your Steam collection, your own accent color and program icon, and a bug report in one file. Saves, Optimizer, Translations, Log Analyzer and Settings are redesigned to match Modpacks.
+
+Менеджер теперь обновляется сам: нажмите на новую версию в боковой панели, прочитайте, что изменилось, и нажмите **Обновить**. Прошлая версия сохраняется, к ней можно вернуться. На вкладке «Моды» видно, какие моды обновились с последнего сейва, с заметками авторов, и можно вернуть версию, которая стояла раньше. Окна можно вынести за пределы программы, а карточку мода или целую вкладку открепить в отдельное окно. Ещё появились заметки к модам и свои названия цветных меток, папки RimSaves и сжатые сейвы, отправка сборки в коллекцию Steam, свой цвет акцента и иконка программы, отчёт об ошибке одним файлом. «Сохранения», «Оптимизация», «Переводы», «Анализатор логов» и «Настройки» переделаны в стиле «Сборок».
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.7...v2.2.8)
+
 ## [v2.2.7](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.7)
 
 Settings > Program now has buttons to check for a new version of the manager and to open its GitHub page, and the check itself is more reliable. A new Backups section in Settings lists the saved copies of load orders, saves, mod settings and textures and brings them back. The Log Analyzer shows the summary and the errors on one page, and the seasonal look is redrawn in pixel art.
