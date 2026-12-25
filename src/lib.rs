@@ -43,6 +43,7 @@ pub mod replacements;
 pub mod save_content;
 pub mod saves;
 pub mod scanner;
+pub mod self_update;
 pub mod settings;
 pub mod settings_backup;
 pub mod sorter;

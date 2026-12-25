@@ -2928,6 +2928,7 @@ dependencies = [
  "rayon",
  "regex",
  "rfd",
+ "ring",
  "ruzstd",
  "serde",
  "serde_json",

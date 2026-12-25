@@ -1,6 +1,6 @@
 //! "New version available" badge (F2). Asks GitHub for the latest release at the start, at most
 //! once an hour, and on the button in Settings, which also shows why a check failed.
-//! It never downloads or replaces the exe: the badge only opens the release page.
+//! It only asks: the update itself is `self_update`, and only on a button.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};

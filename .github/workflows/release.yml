@@ -66,6 +66,7 @@ jobs:
         run: cargo build --release
 
       # The exe is there, not empty and carries this version; its SHA-256 is published with it.
+      # The program updates itself from these two files by their names (src/self_update.rs).
       - name: Check the exe
         shell: pwsh
         run: |

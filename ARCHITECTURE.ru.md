@@ -89,6 +89,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Анализ лога, компаньон, последний рабочий порядок |
 | [backups_tab.rs](src/app/backups_tab.rs) | Копии порядка модов, сейвов и настроек: список и восстановление |
 | [updated_mods.rs](src/app/updated_mods.rs) | Какие моды Steam обновил после последнего сейва, возврат прошлой версии |
+| [program_update.rs](src/app/program_update.rs) | Кнопка «Обновить»: скачивание, перезапуск, когда ничего не мешает, возврат прошлой версии программы |
 | [report.rs](src/app/report.rs) | Что входит в отчёт об ошибке |
 | [collection_export.rs](src/app/collection_export.rs) | Сборка в коллекцию Steam: чего в ней не хватает, что лишнее, заполнение |
 | [content_check.rs](src/app/content_check.rs) | Проверка списка по файлам модов: недостающий чужой код, перекрытия, потери сейва, причины места, замены |
@@ -208,7 +209,8 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [ui_prefs.rs](src/ui_prefs.rs) | Внешний вид: тема, акцент, цвета иконки, шрифт, размер текста, видимые вкладки, где карточка мода |
 | [settings_backup.rs](src/settings_backup.rs) | Перенос настроек одним файлом |
 | [fonts.rs](src/fonts.rs) | Загрузка шрифтов |
-| [update_check.rs](src/update_check.rs) | Проверка новой версии на GitHub при запуске (не чаще раза в час) и по кнопке. Сама ничего не скачивает |
+| [update_check.rs](src/update_check.rs) | Проверка новой версии на GitHub при запуске (не чаще раза в час) и по кнопке. Только спрашивает |
+| [self_update.rs](src/self_update.rs) | Обновление самой программы: скачать из релиза, сверить SHA-256, занять место работающего файла, перезапуститься. Прошлая версия хранится для возврата |
 | [bug_report.rs](src/bug_report.rs) | Отчёт об ошибке одним zip: версии, список модов, их `About.xml`, журналы. Имя пользователя и Steam ID убираются |
 
 ## Экраны
@@ -232,6 +234,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [view_name_search.rs](src/ui/view_name_search.rs) | Окно «Найти моды по названию» |
 | [view_changelog.rs](src/ui/view_changelog.rs) | Окно «Что изменилось» |
 | [view_updated.rs](src/ui/view_updated.rs) | Строка на вкладке «Моды» и окно «Обновились с последнего сейва» |
+| [view_program_update.rs](src/ui/view_program_update.rs) | Окно новой версии программы |
 | [view_report.rs](src/ui/view_report.rs) | Окно «Сообщить об ошибке» |
 | [view_collection_export.rs](src/ui/view_collection_export.rs) | Окно «В коллекцию Steam» |
 | [view_content.rs](src/ui/view_content.rs) | Всё, что показывает `content_check`: строки в предупреждении о зависимостях, заметки в карточке мода, раздел анализатора «Что чем перекрыто», потери сейва |
@@ -298,6 +301,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | `replacements.json.gz` | Список замен заброшенных модов, обновляется вместе с проверкой обновлений |
 | `workshop_ids.json`, `category_cache.json`, `texture_sides_cache.tsv`, `cache\` | Кэши, восстанавливаются сами |
 | `update_check.json` | Последняя проверка новой версии |
+| `previous_version\` | Прошлая версия программы, для возврата |
 | `steamcmd\` | SteamCMD и его загрузки |
 | `crash_log.txt` | Падения программы |
 

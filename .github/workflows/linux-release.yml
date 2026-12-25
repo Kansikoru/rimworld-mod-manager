@@ -63,6 +63,8 @@ jobs:
       - name: Build
         run: cargo build --release
 
+      # The AppImage updates itself from its file and the list of SHA-256, by their names
+      # (src/self_update.rs).
       - name: Pack
         run: sh packaging/linux/package.sh target/release/rimworld-mod-manager "${{ steps.version.outputs.version }}" dist
 

@@ -39,6 +39,7 @@ mod mods;
 mod optimizer_tab;
 pub mod pack_delete;
 mod picture;
+mod program_update;
 mod report;
 mod saves_tab;
 mod steamcmd_tab;
@@ -53,6 +54,7 @@ pub use modpacks_tab::{MissingMods, ModpacksState};
 pub use mods::ActiveHistory;
 pub use optimizer_tab::OptimizerState;
 pub use picture::Picture;
+pub use program_update::{ProgramUpdate, UpdateStep};
 pub use report::ReportState;
 pub use saves_tab::SavesState;
 pub use steamcmd_tab::SteamCmdState;
@@ -756,6 +758,7 @@ pub struct App {
     pub update_rx: Option<Receiver<Result<crate::update_check::LatestRelease, String>>>,
     /// How the last check of this run ended (an error as text), for Settings.
     pub update_result: Option<Result<crate::update_check::LatestRelease, String>>,
+    pub program_update: ProgramUpdate,
     pub report: ReportState,
     pub collection_export: collection_export::CollectionExport,
 
@@ -1158,6 +1161,7 @@ impl App {
             },
             update_available: None,
             update_rx: None,
+            program_update: ProgramUpdate::default(),
             report: ReportState::default(),
             collection_export: Default::default(),
             update_result: None,
@@ -1191,6 +1195,7 @@ impl App {
         if cfg!(not(test)) {
             app.rescan_mods();
             app.start_update_check();
+            app.look_at_program_update();
         }
         if start_view == "history" {
             app.history = true;
@@ -2200,7 +2205,9 @@ impl App {
         self.name_search_when_ready();
         let renew_count = std::mem::take(&mut self.status_is_count);
         if !std::mem::take(&mut self.rescan_keep_status) || renew_count {
-            self.status_message = self.mods_count_status();
+            // The first count after an update of the program gives way to the news of it.
+            let news = self.program_update.news.take();
+            self.status_message = news.unwrap_or_else(|| self.mods_count_status());
         }
         if let Some(e) = config_error {
             self.status_message = e;
@@ -3807,12 +3814,12 @@ impl eframe::App for App {
                             let step = self.bisect.session.as_ref().map_or(1, |s| s.stage.answers + 1);
                             fmt(t.get(TranslationKey::BisectHeaderTag), &[&step.to_string()])
                         });
-                        if let (Some(latest), Some(text)) = (self.update_available.clone(), update_text.as_deref()) {
+                        if let Some(text) = update_text.as_deref() {
                             ui.add_space(8.0);
                             let hint = tr!(
-                                "Открыть страницу новой версии на GitHub",
-                                "Open the new version's page on GitHub",
-                                "在 GitHub 上打开新版本页面"
+                                "Что нового и обновление программы",
+                                "What is new, and the update of the app",
+                                "更新内容与程序更新"
                             );
                             let hint = if compact {
                                 format!("{text}\n{hint}")
@@ -3824,7 +3831,7 @@ impl eframe::App for App {
                                 .on_hover_text(hint)
                                 .clicked()
                             {
-                                crate::ui::components::open_external(&latest.url);
+                                self.open_program_update();
                             }
                         }
                         if let Some(text) = bisect_text.as_deref() {
@@ -3945,6 +3952,8 @@ impl eframe::App for App {
         crate::ui::view_updated::render_updated_window(self, ctx);
         crate::ui::view_mods::render_color_names(self, ctx);
         crate::ui::mod_card::render_card_window(self, ctx);
+        self.poll_program_update(ctx);
+        crate::ui::view_program_update::render_program_update(self, ctx);
         self.poll_report();
         crate::ui::view_report::render_report(self, ctx);
         self.poll_collection_export();

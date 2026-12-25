@@ -17,6 +17,7 @@ pub mod view_content;
 pub mod view_mods;
 pub mod view_name_search;
 pub mod view_optimizer;
+pub mod view_program_update;
 pub mod view_report;
 pub mod view_saves;
 pub mod view_search;

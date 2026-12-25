@@ -1233,22 +1233,61 @@ fn about_section(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// How the last update check ended: a newer version, none, or why GitHub didn't answer.
-fn update_result_row(app: &App, ui: &mut Ui) {
-    let Some(result) = &app.update_result else {
+/// A newer version if there is one, else how the last check ended; and the version before.
+fn update_result_row(app: &mut App, ui: &mut Ui) {
+    if let Some(latest) = &app.update_available {
+        ui.add_space(6.0);
+        let text = crate::i18n::tr!("Вышла {}.", "{} is out.", "{} 已发布。", latest.tag);
+        wrapped(ui, &text, THEME.accent_emerald);
+        ui.add_space(4.0);
+        if small_button(
+            ui,
+            crate::i18n::tr!("Обновить…", "Update…", "更新…"),
+            ButtonStyle::Secondary,
+        )
+        .clicked()
+        {
+            app.open_program_update();
+        }
+    }
+    check_result_row(app, ui);
+    // Not after going back to an older one: then it is the version that is out.
+    let out = app.update_available.as_ref().map(|r| r.tag.trim_start_matches('v'));
+    if let Some((version, _)) = app
+        .program_update
+        .previous
+        .as_ref()
+        .filter(|(v, _)| Some(v.as_str()) != out)
+    {
+        ui.add_space(6.0);
+        let text = crate::i18n::tr!(
+            "Предыдущая версия: v{}.",
+            "The version before: v{}.",
+            "上一个版本：v{}。",
+            version
+        );
+        hint(ui, &text);
+        ui.add_space(4.0);
+        let label = crate::i18n::tr!("Вернуть её", "Bring it back", "恢复该版本");
+        let obstacle = app.restart_obstacle();
+        let button = small_button_if(ui, obstacle.is_none(), label, ButtonStyle::Secondary);
+        if button.on_hover_text(obstacle.unwrap_or_default()).clicked() {
+            app.restore_previous_program();
+        }
+    }
+}
+
+fn check_result_row(app: &App, ui: &mut Ui) {
+    let Some(result) = app
+        .update_result
+        .as_ref()
+        .filter(|r| r.is_err() || app.update_available.is_none())
+    else {
         return;
     };
     ui.add_space(6.0);
-    let (text, color, link) = match (result, &app.update_available) {
-        (Ok(_), Some(latest)) => (
-            crate::i18n::tr!("Вышла {}.", "{} is out.", "{} 已发布。", latest.tag),
-            THEME.accent_emerald,
-            Some((
-                crate::i18n::tr!("Открыть страницу версии", "Open its page", "打开版本页面"),
-                latest.url.as_str(),
-            )),
-        ),
-        (Ok(_), None) => (
+    let (text, color, link) = match result {
+        Ok(_) => (
             crate::i18n::tr!(
                 "Установлена последняя версия: v{}.",
                 "You have the latest version: v{}.",
@@ -1258,7 +1297,7 @@ fn update_result_row(app: &App, ui: &mut Ui) {
             THEME.accent_emerald,
             None,
         ),
-        (Err(e), _) => (
+        Err(e) => (
             crate::i18n::tr!(
                 "Не удалось спросить GitHub: {}. Новую версию можно посмотреть в браузере.",
                 "Couldn't ask GitHub: {}. You can look for a new version in the browser.",

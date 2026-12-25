@@ -34,6 +34,10 @@ fn main() {
         helper_main();
         return;
     }
+    // The version before an update, asked to delete the file it ran from.
+    if rimworld_mod_manager::self_update::cleaned_up() {
+        return;
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         // Wide enough on the first start for the Mods tab to show a mod's details on the
