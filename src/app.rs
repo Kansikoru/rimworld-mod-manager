@@ -32,6 +32,7 @@ use crate::workshop_search::{search_steam_workshop, WorkshopItemResult};
 mod analyzer_tab;
 pub mod backups_tab;
 mod bisect_tab;
+pub mod collection_export;
 pub mod content_check;
 mod modpacks_tab;
 mod mods;
@@ -753,6 +754,7 @@ pub struct App {
     pub update_rx: Option<Receiver<Result<crate::update_check::LatestRelease, String>>>,
     /// How the last check of this run ended (an error as text), for Settings.
     pub update_result: Option<Result<crate::update_check::LatestRelease, String>>,
+    pub collection_export: collection_export::CollectionExport,
 
     /// Mods found more than once on disk (same packageId in several folders).
     pub duplicate_mods: Vec<crate::scanner::DuplicateModEntry>,
@@ -1153,6 +1155,7 @@ impl App {
             },
             update_available: None,
             update_rx: None,
+            collection_export: Default::default(),
             update_result: None,
             duplicate_mods: Vec::new(),
 
@@ -3938,6 +3941,8 @@ impl eframe::App for App {
         crate::ui::view_updated::render_updated_window(self, ctx);
         crate::ui::view_mods::render_color_names(self, ctx);
         crate::ui::mod_card::render_card_window(self, ctx);
+        self.poll_collection_export();
+        crate::ui::view_collection_export::render_collection_export(self, ctx);
         self.render_delete_confirmation(ctx);
         self.render_question(ctx);
         crate::ui::view_backups::render_history_window(self, ctx);

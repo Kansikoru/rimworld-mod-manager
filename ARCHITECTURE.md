@@ -89,6 +89,7 @@ Areas of the application, `src/app/`:
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Log analysis, the companion, the last working order |
 | [backups_tab.rs](src/app/backups_tab.rs) | Copies of the load order, saves and settings: listing them and putting them back |
 | [updated_mods.rs](src/app/updated_mods.rs) | Which mods Steam has updated since the last save, going back to an older version |
+| [collection_export.rs](src/app/collection_export.rs) | A modpack into a Steam collection: what it lacks, what it has besides, filling it |
 | [content_check.rs](src/app/content_check.rs) | Checking a list by the mods' files: code that is missing, overrides, what a save would lose, reasons for a place, replacements |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Finding the broken mod step by step |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Installing SteamCMD and downloading through it |
@@ -229,6 +230,7 @@ All in `src/ui/`. Screens only draw and call `App`'s methods.
 | [view_name_search.rs](src/ui/view_name_search.rs) | The "Find mods by name" window |
 | [view_changelog.rs](src/ui/view_changelog.rs) | The "What changed" window |
 | [view_updated.rs](src/ui/view_updated.rs) | The line on the Mods tab and the "Updated since the last save" window |
+| [view_collection_export.rs](src/ui/view_collection_export.rs) | The "To a Steam collection" window |
 | [view_content.rs](src/ui/view_content.rs) | All that `content_check` tells: lines of the dependency alert, notes in a mod's card, the analyzer's "What overrides what", what a save would lose |
 | [view_steamcmd.rs](src/ui/view_steamcmd.rs) | The SteamCMD window |
 | [view_search.rs](src/ui/view_search.rs) | App-wide search (Ctrl+K) |

@@ -89,6 +89,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Анализ лога, компаньон, последний рабочий порядок |
 | [backups_tab.rs](src/app/backups_tab.rs) | Копии порядка модов, сейвов и настроек: список и восстановление |
 | [updated_mods.rs](src/app/updated_mods.rs) | Какие моды Steam обновил после последнего сейва, возврат прошлой версии |
+| [collection_export.rs](src/app/collection_export.rs) | Сборка в коллекцию Steam: чего в ней не хватает, что лишнее, заполнение |
 | [content_check.rs](src/app/content_check.rs) | Проверка списка по файлам модов: недостающий чужой код, перекрытия, потери сейва, причины места, замены |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Поиск сломанного мода по шагам |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Установка SteamCMD и загрузки через него |
@@ -229,6 +230,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [view_name_search.rs](src/ui/view_name_search.rs) | Окно «Найти моды по названию» |
 | [view_changelog.rs](src/ui/view_changelog.rs) | Окно «Что изменилось» |
 | [view_updated.rs](src/ui/view_updated.rs) | Строка на вкладке «Моды» и окно «Обновились с последнего сейва» |
+| [view_collection_export.rs](src/ui/view_collection_export.rs) | Окно «В коллекцию Steam» |
 | [view_content.rs](src/ui/view_content.rs) | Всё, что показывает `content_check`: строки в предупреждении о зависимостях, заметки в карточке мода, раздел анализатора «Что чем перекрыто», потери сейва |
 | [view_steamcmd.rs](src/ui/view_steamcmd.rs) | Окно SteamCMD |
 | [view_search.rs](src/ui/view_search.rs) | Общий поиск (Ctrl+K) |

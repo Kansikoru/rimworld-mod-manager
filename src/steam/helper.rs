@@ -13,7 +13,7 @@
 //! helper's stdin tells it to finish: to stop waiting for a download, or to let go of Steam
 //! after an unsubscribe. A manager that was closed or killed does the same.
 
-use super::{DownloadItem, DownloadOutcome, SteamDownloadProgress, UgcItem, UgcPageQuery};
+use super::{CollectionOutcome, DownloadItem, DownloadOutcome, SteamDownloadProgress, UgcItem, UgcPageQuery};
 use crate::i18n::{current_language, tr, I18n, Language};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
@@ -61,6 +61,14 @@ pub enum Job {
     Details {
         ids: Vec<u64>,
     },
+    /// Reads the user's own collections; changes nothing.
+    MyCollections,
+    /// Adds items to a collection of the user's and takes others out of it.
+    ChangeCollection {
+        collection: u64,
+        add: Vec<u64>,
+        remove: Vec<u64>,
+    },
 }
 
 impl Job {
@@ -68,7 +76,10 @@ impl Job {
     fn silence_limit(&self) -> Duration {
         let queries = match self {
             Job::QueryPages { first, last, .. } => last.saturating_sub(*first) + 1,
-            Job::Details { ids } => ids.len().div_ceil(super::UGC_PER_PAGE) as u32,
+            Job::Details { ids } | Job::ChangeCollection { remove: ids, .. } => {
+                ids.len().div_ceil(super::UGC_PER_PAGE) as u32
+            }
+            Job::MyCollections => 2,
             _ => 0,
         };
         SILENCE_LIMIT + super::UGC_QUERY_TIMEOUT * queries
@@ -92,6 +103,7 @@ pub enum Answer {
     Subscribed(DownloadOutcome),
     Unsubscribed { done: Vec<u64>, left: Vec<u64> },
     Items(Vec<UgcItem>),
+    CollectionChanged(CollectionOutcome),
     Failed(String),
 }
 
@@ -381,6 +393,13 @@ pub fn helper_main() {
             super::ugc_query_pages_here(dll, &query, *first..=*last).map(|items| Some(Answer::Items(items)))
         }
         Job::Details { ids } => super::ugc_item_details_here(dll, ids).map(|items| Some(Answer::Items(items))),
+        Job::MyCollections => super::my_collections_here(dll).map(|items| Some(Answer::Items(items))),
+        Job::ChangeCollection {
+            collection,
+            add,
+            remove,
+        } => super::change_collection_here(dll, *collection, add, remove, &closed, |p| say(&Answer::Progress(p)))
+            .map(|outcome| Some(Answer::CollectionChanged(outcome))),
     };
     match result {
         Ok(Some(answer)) => say(&answer),

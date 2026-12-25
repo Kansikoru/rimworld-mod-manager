@@ -356,12 +356,22 @@ struct Sent {
 
 /// Sends the requests batch by batch; what Steam didn't answer goes to the end of the line.
 /// `go_on` runs before each batch with the number of unanswered batches in a row.
-fn send_in_batches(ids: &[u64], mut go_on: impl FnMut(u32) -> bool, mut ask: impl FnMut(&[u64]) -> Vec<Reply>) -> Sent {
+fn send_in_batches(ids: &[u64], go_on: impl FnMut(u32) -> bool, ask: impl FnMut(&[u64]) -> Vec<Reply>) -> Sent {
+    send_by(REQUEST_BATCH, ids, go_on, ask)
+}
+
+/// `send_in_batches` with batches of this size.
+fn send_by(
+    size: usize,
+    ids: &[u64],
+    mut go_on: impl FnMut(u32) -> bool,
+    mut ask: impl FnMut(&[u64]) -> Vec<Reply>,
+) -> Sent {
     let mut line: std::collections::VecDeque<u64> = ids.iter().copied().collect();
     let mut sent = Sent::default();
     let mut fruitless = 0;
     while !line.is_empty() && fruitless < FRUITLESS_BATCHES && go_on(fruitless) {
-        let batch: Vec<u64> = line.drain(..line.len().min(REQUEST_BATCH)).collect();
+        let batch: Vec<u64> = line.drain(..line.len().min(size)).collect();
         fruitless += 1;
         for (id, reply) in batch.iter().zip(ask(&batch)) {
             match reply {
@@ -393,10 +403,17 @@ fn wait_before_batch(fruitless: u32, stop: Option<&AtomicBool>) -> bool {
 struct RequestApi {
     ugc: Ptr,
     utils: Option<Ptr>,
-    call: UgcFn,
+    call: Request,
     is_completed: Option<unsafe extern "C" fn(Ptr, u64, *mut bool) -> bool>,
     call_result: Option<CallResultFn>,
     callback: i32,
+}
+
+/// A call with one item: alone, or together with the collection it goes into or out of.
+#[derive(Clone, Copy)]
+enum Request {
+    Item(UgcFn),
+    InCollection(unsafe extern "C" fn(Ptr, u64, u64) -> u64, u64),
 }
 
 impl RequestApi {
@@ -404,16 +421,34 @@ impl RequestApi {
         Ok(Self {
             ugc,
             utils: steam_utils(lib),
-            call: symbol(lib, name)?,
+            call: Request::Item(symbol(lib, name)?),
             is_completed: symbol(lib, b"SteamAPI_ISteamUtils_IsAPICallCompleted\0").ok(),
             call_result: symbol(lib, b"SteamAPI_ISteamUtils_GetAPICallResult\0").ok(),
             callback,
         })
     }
 
+    /// Calls that change a `collection`.
+    unsafe fn load_for(
+        ugc: Ptr,
+        lib: &libloading::Library,
+        name: &[u8],
+        callback: i32,
+        collection: u64,
+    ) -> Result<Self, String> {
+        // Its answer has the same first field, which is all that is read.
+        let mut api = Self::load(ugc, lib, name, callback)?;
+        api.call = Request::InCollection(symbol(lib, name)?, collection);
+        Ok(api)
+    }
+
     /// Sends one request per item and waits for the answers.
     unsafe fn ask(&self, ids: &[u64]) -> Vec<Reply> {
-        let calls: Vec<u64> = ids.iter().map(|id| (self.call)(self.ugc, *id)).collect();
+        let send = |id: &u64| match self.call {
+            Request::Item(call) => call(self.ugc, *id),
+            Request::InCollection(call, collection) => call(self.ugc, collection, *id),
+        };
+        let calls: Vec<u64> = ids.iter().map(send).collect();
         let (Some(utils), Some(is_completed)) = (self.utils, self.is_completed) else {
             // No way to read the answers: give Steam time to take the batch.
             std::thread::sleep(CALLBACK_PUMP);
@@ -448,10 +483,11 @@ impl RequestApi {
     }
 
     unsafe fn read(&self, utils: Ptr, call: u64) -> Reply {
-        // { EResult, PublishedFileId_t }: Steam packs its structs at 8 on Windows, at 4
-        // elsewhere. In u64s, for the alignment of the first.
-        let mut answer = [0u64; 2];
-        let size = if cfg!(windows) { 16 } else { 12 };
+        // { EResult, PublishedFileId_t, and for a collection one more }: Steam packs its structs
+        // at 8 on Windows, at 4 elsewhere. In u64s, for the alignment of the first.
+        let mut answer = [0u64; 3];
+        let ids = if matches!(self.call, Request::Item(_)) { 1 } else { 2 };
+        let size = if cfg!(windows) { 8 } else { 4 } + ids * 8;
         let mut failed = false;
         let known = self.call_result.is_some_and(|read| {
             read(
@@ -469,7 +505,7 @@ impl RequestApi {
 
 /// An answer that could not be read is no answer: taken for "done", an item Steam refused
 /// would count as subscribed to (or an unsubscribe that failed as done).
-fn reply_from(known: bool, answer: &[u64; 2]) -> Reply {
+fn reply_from(known: bool, answer: &[u64]) -> Reply {
     if !known {
         return Reply::Later;
     }
@@ -849,7 +885,7 @@ struct UgcDetailsRaw {
     _time_created: u32,
     time_updated: u32,
     _time_added_to_user_list: u32,
-    _visibility: i32,
+    visibility: i32,
     _banned: u8,
     _accepted_for_use: u8,
     _tags_truncated: u8,
@@ -918,6 +954,9 @@ pub struct UgcItem {
     pub is_collection: bool,
     /// A collection's items in its order.
     pub children: Vec<u64>,
+    /// Only its author sees it, or only their friends.
+    #[serde(default)]
+    pub private: bool,
 }
 
 type Ptr = *mut std::ffi::c_void;
@@ -1111,6 +1150,8 @@ impl UgcQueryApi {
             time_updated: u64::from(d.time_updated),
             is_collection: d.file_type == FILE_TYPE_COLLECTION,
             children,
+            // Friends only, private; the others are public and "by the link".
+            private: matches!(d.visibility, 1 | 2),
         }
     }
 }
@@ -1205,6 +1246,176 @@ fn ugc_item_details_here(dll_path: &Path, ids: &[u64]) -> Result<Vec<UgcItem>, S
             Ok(out)
         })
     }
+}
+
+/// `EUserUGCList`: what the user has published; `EUserUGCListSortOrder`: by title.
+const USER_LIST_PUBLISHED: i32 = 0;
+const USER_LIST_BY_TITLE: i32 = 2;
+
+/// `AddUGCDependencyResult_t` / `RemoveUGCDependencyResult_t`.
+const ADD_DEPENDENCY_CALLBACK: i32 = 3412;
+const REMOVE_DEPENDENCY_CALLBACK: i32 = 3413;
+
+/// The RimWorld collections the user has made, the hidden ones too, by title. Read-only.
+pub fn my_collections(dll_path: &Path) -> Result<Vec<UgcItem>, String> {
+    let _session = session_lock(Session::Query)?;
+    match helper::run(dll_path, helper::Job::MyCollections)? {
+        helper::Answer::Items(items) => Ok(items),
+        _ => Err(no_answer()),
+    }
+}
+
+/// The part of the user's Steam ID that queries take.
+unsafe fn account_id(lib: &libloading::Library) -> Option<u32> {
+    let user = (17..=40).rev().find_map(|version| {
+        let name = format!("SteamAPI_SteamUser_v{version:03}\0");
+        let user = lib.get::<unsafe extern "C" fn() -> Ptr>(name.as_bytes()).ok()?();
+        Some(user).filter(|user| !user.is_null())
+    })?;
+    let id: unsafe extern "C" fn(Ptr) -> u64 = symbol(lib, b"SteamAPI_ISteamUser_GetSteamID\0").ok()?;
+    Some(id(user) as u32)
+}
+
+fn my_collections_here(dll_path: &Path) -> Result<Vec<UgcItem>, String> {
+    unsafe {
+        with_steam_ugc(dll_path, Session::Query, |ugc, lib, _| {
+            let account = account_id(lib).ok_or_else(no_answer)?;
+            let api = UgcQueryApi::load(ugc, lib)?;
+            let create: unsafe extern "C" fn(Ptr, u32, i32, i32, i32, u32, u32, u32) -> u64 =
+                symbol(lib, b"SteamAPI_ISteamUGC_CreateQueryUserUGCRequest\0")?;
+            let mut out = Vec::new();
+            for page in 1..=20 {
+                let handle = create(
+                    ugc,
+                    account,
+                    USER_LIST_PUBLISHED,
+                    UGC_MATCHING_COLLECTIONS,
+                    USER_LIST_BY_TITLE,
+                    // Collections are made on Steam's own pages, not by the game.
+                    0,
+                    RIMWORLD_APP_ID,
+                    page,
+                );
+                if handle == UGC_QUERY_HANDLE_INVALID {
+                    return Err(no_answer());
+                }
+                let (items, returned) = api.run(handle)?;
+                out.extend(items);
+                if (returned as usize) < UGC_PER_PAGE {
+                    break;
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// What became of the changes to a collection.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CollectionOutcome {
+    pub added: Vec<u64>,
+    pub removed: Vec<u64>,
+    /// Steam doesn't take these: deleted or hidden, or the collection isn't the user's.
+    pub refused: Vec<u64>,
+    /// Not sent, or not answered.
+    pub left: Vec<u64>,
+    /// Collections inside it, which stay.
+    pub nested: Vec<u64>,
+}
+
+/// Adds items to a collection of the user's in this order, then takes others out of it: a
+/// collection is never empty on the way. Collections inside it stay. `stop` ends it early.
+pub fn change_collection(
+    dll_path: &Path,
+    collection: u64,
+    add: Vec<u64>,
+    remove: Vec<u64>,
+    stop: &AtomicBool,
+    on_progress: impl FnMut(SteamDownloadProgress),
+) -> Result<CollectionOutcome, String> {
+    let _session = session_lock(Session::Requests)?;
+    let job = helper::Job::ChangeCollection {
+        collection,
+        add,
+        remove,
+    };
+    match helper::Helper::start(dll_path, job)?.result(Some(stop), on_progress)? {
+        helper::Answer::CollectionChanged(outcome) => Ok(outcome),
+        _ => Err(no_answer()),
+    }
+}
+
+fn change_collection_here(
+    dll_path: &Path,
+    collection: u64,
+    add: &[u64],
+    remove: &[u64],
+    stop: &AtomicBool,
+    mut on_progress: impl FnMut(SteamDownloadProgress),
+) -> Result<CollectionOutcome, String> {
+    unsafe {
+        with_steam_ugc(dll_path, Session::Requests, |ugc, lib, _| {
+            let total = add.len() + remove.len();
+            let mut installed = 0;
+            // One by one: Steam keeps the order in which they come.
+            let mut send = |name: &[u8], callback: i32, ids: &[u64]| -> Result<Sent, String> {
+                let api = RequestApi::load_for(ugc, lib, name, callback, collection)?;
+                Ok(send_by(
+                    1,
+                    ids,
+                    |fruitless| wait_before_batch(fruitless, Some(stop)),
+                    |batch| {
+                        let replies = api.ask(batch);
+                        installed += replies.iter().filter(|r| **r != Reply::Later).count();
+                        on_progress(SteamDownloadProgress {
+                            installed,
+                            total,
+                            active: true,
+                            ..Default::default()
+                        });
+                        replies
+                    },
+                ))
+            };
+            let added = send(b"SteamAPI_ISteamUGC_AddDependency\0", ADD_DEPENDENCY_CALLBACK, add)?;
+            let mut outcome = CollectionOutcome {
+                added: added.done,
+                refused: added.refused,
+                left: added.left,
+                ..Default::default()
+            };
+            // Steam stopped answering, or the user did: nothing is taken out then.
+            if !remove.is_empty() && outcome.left.is_empty() {
+                let nested = collections_among(ugc, lib, remove)?;
+                let remove: Vec<u64> = remove.iter().copied().filter(|id| !nested.contains(id)).collect();
+                outcome.nested = nested;
+                let removed = send(
+                    b"SteamAPI_ISteamUGC_RemoveDependency\0",
+                    REMOVE_DEPENDENCY_CALLBACK,
+                    &remove,
+                )?;
+                outcome.removed = removed.done;
+                outcome.refused.extend(removed.refused);
+                outcome.left.extend(removed.left);
+            }
+            Ok(outcome)
+        })
+    }
+}
+
+/// Which of these items are collections themselves.
+unsafe fn collections_among(ugc: Ptr, lib: &libloading::Library, ids: &[u64]) -> Result<Vec<u64>, String> {
+    let api = UgcQueryApi::load(ugc, lib)?;
+    let mut found = Vec::new();
+    for chunk in ids.chunks(UGC_PER_PAGE) {
+        let handle = (api.create_details)(ugc, chunk.as_ptr(), chunk.len() as u32);
+        if handle == UGC_QUERY_HANDLE_INVALID {
+            return Err(no_answer());
+        }
+        let items = api.run(handle)?.0;
+        found.extend(items.iter().filter(|i| i.is_collection).map(|i| i.id));
+    }
+    Ok(found)
 }
 
 /// Steam Workshop page of an item.

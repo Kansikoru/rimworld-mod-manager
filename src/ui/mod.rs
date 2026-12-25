@@ -12,6 +12,7 @@ pub mod view_analyzer;
 pub mod view_backups;
 pub mod view_bisect;
 pub mod view_changelog;
+pub mod view_collection_export;
 pub mod view_content;
 pub mod view_mods;
 pub mod view_name_search;

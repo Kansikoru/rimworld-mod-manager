@@ -29,6 +29,8 @@ enum SetAction {
         name: String,
         target: std::path::PathBuf,
     },
+    /// The window that puts the modpack into a Steam collection.
+    ToCollection(String),
     Copied(String),
     SetPicture(String, std::path::PathBuf),
     RemovePicture(String),
@@ -137,6 +139,7 @@ fn apply_actions(app: &mut App, actions: Vec<SetAction>) {
             SetAction::ForgetSettings(name) => app.forget_modlist_settings(&name),
             SetAction::Compare(name, with) => app.open_set_compare(&name, with),
             SetAction::Merge(first, second) => app.merge_modlists(&first, &second),
+            SetAction::ToCollection(name) => app.open_collection_export(&name),
             SetAction::OpenFolder => {
                 if let Some(dir) = app.modlists_folder() {
                     let _ = std::fs::create_dir_all(&dir);
@@ -562,6 +565,11 @@ fn render_details(
                         target,
                     });
                 }
+            }
+            let label = tr!("В коллекцию Steam…", "To a Steam collection…", "导出到 Steam 合集…");
+            // Only the Steam client can change it.
+            if app.steam_paths.steam_dll_path.is_some() && menu_item(ui, Some(ICON_STEAM), label).clicked() {
+                actions.push(SetAction::ToCollection(name.clone()));
             }
             if menu_item(ui, Some(ICON_COPY), t.get(TranslationKey::SetsBtnCopyText)).clicked() {
                 let text = app.modlist_share_text(list);
