@@ -1169,7 +1169,12 @@ impl App {
 
             category_overrides: crate::categories::load_overrides(&crate::categories::overrides_path()),
             category_filter: std::collections::HashSet::new(),
-            ui_prefs: crate::ui_prefs::UiPrefs::load(),
+            // The tests share one file: what one of them saves mustn't change what others draw.
+            ui_prefs: if cfg!(test) {
+                Default::default()
+            } else {
+                crate::ui_prefs::UiPrefs::load()
+            },
             gear_clicks: Default::default(),
             content: Default::default(),
 
