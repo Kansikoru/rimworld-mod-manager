@@ -111,7 +111,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [freeze.rs](src/freeze.rs) | «Заморозка»: оставить текущую версию мода |
 | [mod_colors.rs](src/mod_colors.rs) | Цветные метки модов |
 | [mod_notes.rs](src/mod_notes.rs) | Заметки игрока о модах и его названия цветов |
-| [relations.rs](src/relations.rs) | Подсветка связанных модов: переводы, дополнения, зависимости |
+| [relations.rs](src/relations.rs) | Связанные моды: подсветка и то, какие переводы включаются и выключаются вместе с модом |
 | [icon_cache.rs](src/icon_cache.rs) | Кэш картинок модов |
 | [mod_content.rs](src/mod_content.rs) | Что игра загрузит из каждого мода при этом списке: DLL, предметы (Defs), заменяющие патчи. Прочитанное хранится в кэше |
 | [dotnet.rs](src/dotnet.rs) | Чтение DLL без .NET: имя сборки, какие сборки ей нужны, какие в ней классы |
@@ -220,6 +220,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | Файл | Что показывает |
 |---|---|
 | [view_mods.rs](src/ui/view_mods.rs) | Моды: списки доступных и активных |
+| [guide.rs](src/ui/guide.rs) | Первый запуск: язык и гайд с обводкой мест окна |
 | [mod_card.rs](src/ui/mod_card.rs) | Карточка выбранного мода: под списком активных, справа или в отдельном окне с картинкой мода |
 | [view_workshop.rs](src/ui/view_workshop.rs) | Workshop: моды, коллекции, скачанные |
 | [view_sets.rs](src/ui/view_sets.rs) | Сборки |

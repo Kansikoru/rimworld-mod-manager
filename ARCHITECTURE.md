@@ -111,7 +111,7 @@ Areas of the application, `src/app/`:
 | [freeze.rs](src/freeze.rs) | "Freeze": keep the current version of a mod |
 | [mod_colors.rs](src/mod_colors.rs) | Colour marks of mods |
 | [mod_notes.rs](src/mod_notes.rs) | The player's notes on mods and names for the colours |
-| [relations.rs](src/relations.rs) | Highlighting related mods: translations, add-ons, dependencies |
+| [relations.rs](src/relations.rs) | Related mods: highlighting them, and which translations go on and off with a mod |
 | [icon_cache.rs](src/icon_cache.rs) | Cache of mod pictures |
 | [mod_content.rs](src/mod_content.rs) | What the game loads from each mod with this list: DLLs, defs, replacing patches. What was read is cached |
 | [dotnet.rs](src/dotnet.rs) | Reading a DLL without .NET: its assembly name, the assemblies it needs, its classes |
@@ -220,6 +220,7 @@ All in `src/ui/`. Screens only draw and call `App`'s methods.
 | File | What it shows |
 |---|---|
 | [view_mods.rs](src/ui/view_mods.rs) | Mods: the available and the active list |
+| [guide.rs](src/ui/guide.rs) | The first start: the language and the tour that outlines places of the window |
 | [mod_card.rs](src/ui/mod_card.rs) | The card of the chosen mod: under the active list, on the right, or in a window of its own with the mod's picture |
 | [view_workshop.rs](src/ui/view_workshop.rs) | Workshop: mods, collections, downloaded |
 | [view_sets.rs](src/ui/view_sets.rs) | Modpacks |
