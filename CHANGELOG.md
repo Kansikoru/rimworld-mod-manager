@@ -1,5 +1,25 @@
 # Release history / История версий
 
+## [v2.2.9](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.9)
+
+Translations now go with their mods. Turn a mod off and its translation goes off too. Turn a mod on and a translation you already have, in the game's language, comes on with it. Auto-fix no longer brings back a mod that conflicts with an active one.
+
+The mod card fits on the right in a smaller window, and a button moves it under the list and back. You can drag the border between the two lists. Right-click a mod and choose **Versions of the mod** to see its updates and go back to a version you had before.
+
+On the first start the app speaks your system's language and offers a short tour. You can open the tour later in Settings > App. Downloaded collections are now also kept next to the game's data, so they stay if the app's folder is deleted. Settings show which mod copies are hidden.
+
+Fixed: mods can be dragged by their names, and the **Find the culprit** button works after its window was closed.
+
+Переводы теперь включаются и выключаются вместе с модом. Выключили мод - выключится и его перевод. Включили - включится перевод на язык игры, если он уже скачан. «Авто-исправление» больше не возвращает мод, который конфликтует с включённым.
+
+Карточка мода справа помещается в окне поменьше, а кнопка переносит её под список и обратно. Границу между списками можно двигать. Нажмите на мод правой кнопкой и выберите **Версии мода**: там видно обновления и можно вернуть версию, которая у вас уже стояла.
+
+При первом запуске программа открывается на языке системы и предлагает короткий гайд. Позже его можно открыть в «Настройки → Программа». Скачанные коллекции хранятся ещё и рядом с данными игры и не пропадут, если удалить папку программы. В настройках видно, какие копии модов скрыты.
+
+Исправили: моды можно перетаскивать за название, а кнопка **Найти виновника** работает и после того, как закрыли её окно.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.8...v2.2.9)
+
 ## [v2.2.8](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.8)
 
 The manager can now update itself: click the new version in the side bar, read what has changed and press **Update**. The version before is kept, so you can go back. The Mods tab shows which mods were updated since your last save, with the authors' notes, and brings back the version you had before. Windows can be moved outside the program, and the mod card or a whole tab can be detached into its own window. Also new: notes on mods and your own names for color marks, RimSaves folders and compressed saves, sending a modpack to your Steam collection, your own accent color and program icon, and a bug report in one file. Saves, Optimizer, Translations, Log Analyzer and Settings are redesigned to match Modpacks.
