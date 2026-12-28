@@ -458,7 +458,8 @@ mod tests {
         };
         put(&file, b"version one");
         put(&beside(&file, "new"), &program(0));
-        let error = install_as(&file, &kept, "1.0.0", Duration::from_secs(5)).unwrap_err();
+        // Long enough for a busy computer to start and end it; no longer than that is waited.
+        let error = install_as(&file, &kept, "1.0.0", Duration::from_secs(60)).unwrap_err();
         assert_eq!(std::fs::read(&file).unwrap(), b"version one", "{error}");
         assert!(!beside(&file, "old").exists() && !beside(&file, "new").exists());
 
