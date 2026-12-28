@@ -24,6 +24,7 @@ pub const ICON_PLUS: ImageSource<'static> = egui::include_image!("../../assets/i
 pub const ICON_FOLDER: ImageSource<'static> = egui::include_image!("../../assets/icons/folder.svg");
 pub const ICON_STEAM: ImageSource<'static> = egui::include_image!("../../assets/icons/steam.svg");
 pub const ICON_EXTERNAL: ImageSource<'static> = egui::include_image!("../../assets/icons/external.svg");
+pub const ICON_PANEL_BOTTOM: ImageSource<'static> = egui::include_image!("../../assets/icons/panel_bottom.svg");
 pub const ICON_PANEL_RIGHT: ImageSource<'static> = egui::include_image!("../../assets/icons/panel_right.svg");
 pub const ICON_NOTE: ImageSource<'static> = egui::include_image!("../../assets/icons/note.svg");
 pub const ICON_INFO: ImageSource<'static> = egui::include_image!("../../assets/icons/info.svg");

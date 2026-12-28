@@ -288,6 +288,14 @@ impl App {
     /// The setup screen is closed without starting.
     pub fn close_bisect_window(&mut self) {
         self.bisect.open = false;
+        if self.bisect.session.is_some() {
+            self.status_message = tr!(
+                "Поиск виновника не закончен: вернуться к нему можно кнопкой под «Играть»",
+                "The search for the broken mod isn't finished: go back to it with the button under Play",
+                "故障模组搜索尚未完成：可通过“开始游戏”下方的按钮返回"
+            )
+            .to_string();
+        }
         self.bisect.keep = None;
         self.bisect.note = None;
     }

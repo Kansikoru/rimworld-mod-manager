@@ -148,9 +148,12 @@ pub struct UiPrefs {
     #[serde(default)]
     pub tabs: TabPrefs,
     /// Mods tab: the mod's details in a full-height strip on the right (true) or as a card
-    /// under the active list (false, after the strip's close button).
+    /// under the active list (false).
     #[serde(default = "default_true")]
     pub details_side: bool,
+    /// Mods tab: what part of the two lists' width the available one takes.
+    #[serde(default = "default_list_split")]
+    pub list_split: f32,
     /// The mod's card is in a window of its own (it comes back here when that is closed), and
     /// where that window was.
     #[serde(default)]
@@ -181,6 +184,10 @@ pub struct UiPrefs {
     /// The start question about the seasonal look was answered (it is asked once).
     #[serde(default)]
     pub season_asked: bool,
+    /// The first window with the offer of a tour was answered. Settings from before it: no
+    /// first start any more.
+    #[serde(default = "default_true")]
+    pub guide_asked: bool,
     /// Settings show the choice of a season, not only on and off (`seasons::GearClicks`).
     #[serde(default)]
     pub seasons_unlocked: bool,
@@ -237,6 +244,7 @@ impl Default for UiPrefs {
             text_scale: default_text_scale(),
             tabs: TabPrefs::first_start(),
             details_side: true,
+            list_split: default_list_split(),
             card_window: false,
             card_place: None,
             // The game's own look for a first start; a file saved before the themes keeps the
@@ -249,9 +257,14 @@ impl Default for UiPrefs {
             own_icon: None,
             season: Default::default(),
             season_asked: false,
+            guide_asked: false,
             seasons_unlocked: false,
         }
     }
+}
+
+fn default_list_split() -> f32 {
+    0.5
 }
 
 pub const TEXT_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.9..=1.5;

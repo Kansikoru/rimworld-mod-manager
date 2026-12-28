@@ -123,6 +123,15 @@ pub fn steam_api_in_game(game_dir: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// The user's first language ("ru-RU"): a program started from Finder has no `LANG`.
+pub fn system_locale() -> Option<String> {
+    let args = ["read", "-g", "AppleLanguages"];
+    let out = std::process::Command::new("defaults").args(args).output().ok()?;
+    let list = String::from_utf8_lossy(&out.stdout).into_owned();
+    let first = list.split(|c: char| c.is_whitespace() || "(),\"".contains(c));
+    first.map(str::to_string).find(|l| !l.is_empty())
+}
+
 /// `~/Library/Application Support/Steam` when it has a library.
 pub fn steam_install_dir() -> Option<PathBuf> {
     let steam = application_support()?.join("Steam");

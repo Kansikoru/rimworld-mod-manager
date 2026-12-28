@@ -558,6 +558,8 @@ pub struct App {
     /// The preview in the window of the mod's card.
     pub card_picture: Picture,
     pub is_details_panel_visible: bool,
+    /// The tour of the program.
+    pub guide: crate::ui::guide::Guide,
 
     // Icons State
     pub icon_cache: crate::icon_cache::IconDiskCache,
@@ -820,7 +822,11 @@ impl App {
     fn build(repaint_ctx: Option<egui::Context>) -> Self {
         // Settings from the previous run (S13). Hand-picked paths win over auto-detection.
         let saved = crate::settings::AppSettings::load_from(&crate::settings::AppSettings::path());
-        let s = saved.clone().unwrap_or_default();
+        let mut s = saved.clone().unwrap_or_default();
+        // The first start speaks the language of the system.
+        if saved.is_none() && cfg!(not(test)) {
+            s.language = crate::ui::guide::system_language();
+        }
 
         let i18n = I18n::new(s.language);
         let mut steam_paths = detect_steam_paths();
@@ -943,6 +949,7 @@ impl App {
             order_moves: Vec::new(),
             card_picture: Picture::default(),
             is_details_panel_visible: true,
+            guide: Default::default(),
 
             icon_cache,
             mod_textures: std::collections::HashMap::new(),
@@ -1270,10 +1277,21 @@ impl App {
         // The first start (and the first one after the update that brought the seasonal look)
         // asks once whether to show it; it is already on behind the question. Not in the tests
         // or a screenshot.
-        if cfg!(not(test)) && !app.ui_prefs.season_asked && !taking_picture() {
-            app.pending_question = Some(PendingQuestion::Seasons);
+        // The very first start begins with the language and a tour of the program.
+        if cfg!(not(test)) && !taking_picture() {
+            if app.ui_prefs.guide_asked {
+                app.ask_about_seasons();
+            } else {
+                app.guide = crate::ui::guide::Guide::Welcome;
+            }
         }
         app
+    }
+
+    pub(crate) fn ask_about_seasons(&mut self) {
+        if !self.ui_prefs.season_asked {
+            self.pending_question = Some(PendingQuestion::Seasons);
+        }
     }
 
     /// The fifth quick click on the logo's gear: Settings show the choice of a season from now
@@ -1804,9 +1822,13 @@ impl App {
     }
 
     fn mods_count_status(&self) -> String {
+        self.mods_count(self.active_mods.len())
+    }
+
+    fn mods_count(&self, active: usize) -> String {
         fmt(
             self.i18n.get(TranslationKey::StatusModsCount),
-            &[&self.all_mods.len().to_string(), &self.active_mods.len().to_string()],
+            &[&self.all_mods.len().to_string(), &active.to_string()],
         )
     }
 
@@ -2878,12 +2900,12 @@ impl App {
             .is_some_and(|dirs| d.origins.iter().all(|(_, dir)| dirs.contains(dir)))
     }
 
-    /// How many duplicates are hidden now (for "Show again" in Settings).
-    pub fn ignored_duplicate_count(&self) -> usize {
+    /// The duplicates that are hidden now (Settings).
+    pub fn hidden_duplicates(&self) -> Vec<&crate::scanner::DuplicateModEntry> {
         self.duplicate_mods
             .iter()
             .filter(|d| self.is_duplicate_ignored(d))
-            .count()
+            .collect()
     }
 
     /// "Ignore" on a duplicate: hidden while it has these copies.
@@ -2948,6 +2970,12 @@ impl App {
     /// Shows every hidden duplicate again.
     pub fn show_ignored_duplicates(&mut self) {
         self.ignored_duplicates.clear();
+        self.save_ignored_duplicates();
+    }
+
+    /// Shows one hidden duplicate again.
+    pub fn show_ignored_duplicate(&mut self, package_id: &str) {
+        self.ignored_duplicates.remove(&package_id.to_lowercase());
         self.save_ignored_duplicates();
     }
 
@@ -3162,7 +3190,15 @@ impl App {
     /// Enables every missing dependency, including dependencies of the mods it just
     /// enabled, then sorts the load order once.
     pub fn auto_fix_dependencies(&mut self) {
+        let dropped = self.drop_translations_of_conflicting();
         let added = enable_dependencies_recursive(&mut self.active_mods, &self.all_mods);
+        let translations = match self.game_language() {
+            Some(folder) => {
+                let active = self.active_mods.clone();
+                self.add_translations_of(&active, |m| mods::has_language_folder(m, &folder))
+            }
+            None => Vec::new(),
+        };
         self.active_mods = sort_load_order_with_db(&self.active_mods, &self.all_mods, Some(&self.community_db));
         self.dep_alert_ignored.clear();
         self.validate_deps();
@@ -3176,6 +3212,24 @@ impl App {
         } else {
             self.i18n.get(TranslationKey::AppSortedMsg).to_string()
         };
+        if !translations.is_empty() {
+            self.status_message.push_str(" | ");
+            self.status_message.push_str(&tr!(
+                "включено скачанных переводов: {}",
+                "turned on translations already on disk: {}",
+                "已启用本地已有的翻译：{}",
+                translations.len()
+            ));
+        }
+        if !dropped.is_empty() {
+            self.status_message.push_str(" | ");
+            self.status_message.push_str(&tr!(
+                "выключены переводы модов, которые конфликтуют с включёнными: {}",
+                "turned off translations of mods that conflict with the active ones: {}",
+                "已关闭与已启用模组冲突的模组的翻译：{}",
+                dropped.len()
+            ));
+        }
         let missing = self.dependency_report.missing_list().len();
         if missing > 0 {
             self.status_message.push_str(" | ");
@@ -3259,7 +3313,7 @@ impl App {
             DeleteKind::Unsubscribe => {
                 if done.steam_ok {
                     let ids: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
-                    remove_mods(&mut self.active_mods, &ids);
+                    self.turn_off(&ids);
                     let removals = targets.into_iter().filter_map(|(_, dir, ws)| {
                         let ws = ws?;
                         let accepted = done.unsubscribed.contains(&ws);
@@ -3292,7 +3346,7 @@ impl App {
                     .filter(|(_, dir, _)| !dir.exists())
                     .map(|(id, _, _)| id)
                     .collect();
-                remove_mods(&mut self.active_mods, &gone);
+                self.turn_off(&gone);
             }
         }
     }
@@ -3903,6 +3957,7 @@ impl eframe::App for App {
                                 };
                                 let item =
                                     crate::ui::components::side_nav_item(ui, icon, name_of(tab), on, compact, end);
+                                crate::ui::guide::mark(ui, crate::ui::guide::Place::Tab(tab), item.rect);
                                 if item.clicked() {
                                     self.current_tab = tab;
                                 }
@@ -3942,9 +3997,10 @@ impl eframe::App for App {
                 });
             });
 
-        egui::CentralPanel::default()
-            .frame(page_frame())
-            .show(root, |ui| self.render_tab(self.current_tab, ui));
+        egui::CentralPanel::default().frame(page_frame()).show(root, |ui| {
+            crate::ui::guide::mark(ui, crate::ui::guide::Place::Page, ui.max_rect().expand(8.0));
+            self.render_tab(self.current_tab, ui);
+        });
         self.render_tab_windows(ctx);
         // Snow (petals, fireflies, leaves) over the panels, under windows and menus.
         crate::ui::seasons::paint_backdrop(root);
@@ -3988,12 +4044,30 @@ impl eframe::App for App {
         crate::ui::view_name_search::render_name_search_window(self, ctx);
         crate::ui::view_changelog::render_changelog_window(self, ctx);
         crate::ui::view_steamcmd::render_steamcmd_window(self, ctx);
+        crate::ui::guide::render(self, ctx);
         windows::end_frame(ctx, frame);
         self.save_settings_if_changed();
 
         if self.optimizer.is_running {
             ctx.request_repaint();
         }
+    }
+}
+
+#[cfg(test)]
+impl App {
+    /// The side bar's places and the open tab, for the test of the tour.
+    pub(crate) fn test_window(&mut self, root: &mut egui::Ui) {
+        egui::Panel::left("test_nav").exact_size(64.0).show(root, |ui| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+            for tab in [AppTab::Workshop, AppTab::Settings] {
+                crate::ui::guide::mark(ui, crate::ui::guide::Place::Tab(tab), rect);
+            }
+        });
+        egui::CentralPanel::default().frame(page_frame()).show(root, |ui| {
+            crate::ui::guide::mark(ui, crate::ui::guide::Place::Page, ui.max_rect().expand(8.0));
+            self.render_tab(self.current_tab, ui);
+        });
     }
 }
 
@@ -4029,16 +4103,17 @@ impl App {
 
     fn render_nav_footer(&mut self, ui: &mut egui::Ui, compact: bool, search_label: &str) {
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-            if crate::ui::components::side_nav_item(
+            let settings = crate::ui::components::side_nav_item(
                 ui,
                 ICON_SETTINGS,
                 Self::tab_title(self.i18n, AppTab::Settings),
                 self.current_tab == AppTab::Settings,
                 compact,
                 None,
-            )
-            .clicked()
-            {
+            );
+            let place = crate::ui::guide::Place::Tab(AppTab::Settings);
+            crate::ui::guide::mark(ui, place, settings.rect);
+            if settings.clicked() {
                 self.current_tab = AppTab::Settings;
             }
             // Search over the whole app (also Ctrl+K), right above Settings.
@@ -4923,6 +4998,92 @@ mod tests {
         assert!(required_dlcs(&ModInfo::default()).is_empty());
     }
 
+    #[test]
+    fn a_translation_leaves_with_its_mod_and_auto_fix_doesnt_bring_the_mod_back() {
+        let preset = |id: &str, needs: &[&str]| ModInfo {
+            package_id: id.into(),
+            name: id.into(),
+            dependencies: ids(needs),
+            ..Default::default()
+        };
+        let mut qol = preset("My.Qol", &[]);
+        qol.incompatible_with = ids(&["Pete.Arms"]);
+        let mut ru = preset("arms.ru", &["Pete.Arms"]);
+        ru.is_translation_mod = true;
+        ru.translation_of = Some("Pete.Arms".into());
+        let mut app = App {
+            all_mods: vec![
+                preset("ludeon.rimworld", &[]),
+                qol,
+                preset("Pete.Arms", &[]),
+                ru,
+                preset("addon", &["Pete.Arms"]),
+            ],
+            ..Default::default()
+        };
+        let clean = ids(&["ludeon.rimworld", "my.qol"]);
+        let full = ids(&["ludeon.rimworld", "my.qol", "pete.arms", "arms.ru"]);
+
+        app.rebuild_mod_index();
+        // The button in the conflict row.
+        app.active_mods = full.clone();
+        app.validate_deps();
+        assert_eq!(app.dependency_report.incompatible_count(), 1);
+        app.deactivate_mod("Pete.Arms");
+        assert_eq!(app.active_mods, clean);
+        assert!(app.dependency_report.is_empty());
+        assert!(app.status_message.contains("arms.ru"));
+
+        // Turned on again, the mod brings the translation: only into the game's language.
+        let dir = std::env::temp_dir().join(format!("rwmm_translations_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        app.mods_config_path = Some(dir.join("ModsConfig.xml"));
+        app.all_mods[3].languages = ids(&["Russian"]);
+        let speak = |lang: &str| {
+            let text = format!("<PrefsData><langFolderName>{lang}</langFolderName></PrefsData>");
+            std::fs::write(dir.join("Prefs.xml"), text).unwrap();
+        };
+        for (lang, expected) in [
+            ("English", &full[..3]),
+            ("German (Deutsch)", &full[..3]),
+            ("Russian (Русский)", &full[..]),
+        ] {
+            speak(lang);
+            app.active_mods = clean.clone();
+            app.activate_mod("Pete.Arms");
+            app.turn_on_translations_of(&ids(&["Pete.Arms"]));
+            assert_eq!(app.active_mods, expected, "{lang}");
+        }
+        // Auto-fix does it for the mods that are on already, and so does the search.
+        app.active_mods = ids(&["ludeon.rimworld", "pete.arms"]);
+        app.auto_fix_dependencies();
+        assert_eq!(app.active_mods, ids(&["ludeon.rimworld", "pete.arms", "arms.ru"]));
+        app.active_mods = ids(&["ludeon.rimworld", "pete.arms"]);
+        app.start_batch_translation_search();
+        assert_eq!(app.active_mods, ids(&["ludeon.rimworld", "pete.arms", "arms.ru"]));
+        app.mods_config_path = None;
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A list where the translation is already alone.
+        app.active_mods = ids(&["ludeon.rimworld", "my.qol", "arms.ru"]);
+        app.validate_deps();
+        assert!(app.dependency_report.auto_fixable());
+        app.auto_fix_dependencies();
+        assert_eq!(app.active_mods, clean);
+        assert!(app.dependency_report.is_empty());
+
+        // Without the conflict auto-fix still turns on the mod a translation is for, and so
+        // it does when another mod needs it.
+        app.active_mods = ids(&["ludeon.rimworld", "arms.ru"]);
+        app.validate_deps();
+        app.auto_fix_dependencies();
+        assert_eq!(app.active_mods, ids(&["ludeon.rimworld", "pete.arms", "arms.ru"]));
+        app.active_mods = ids(&["ludeon.rimworld", "my.qol", "arms.ru", "addon"]);
+        app.validate_deps();
+        app.auto_fix_dependencies();
+        assert_eq!(app.active_mods.len(), 5);
+    }
+
     /// "Auto-fix" on the real mods and the saved list, in memory only (run by hand:
     /// `cargo test live_auto_fix -- --ignored --nocapture`).
     #[test]
@@ -4956,6 +5117,17 @@ mod tests {
             }
         };
         show("before", &active);
+        for id in &active {
+            let mut rest = active.clone();
+            remove_mods(&mut rest, std::slice::from_ref(id));
+            let left = crate::relations::translations_left_alone(&rest, std::slice::from_ref(id), &mods);
+            if !left.is_empty() {
+                println!("  {id} takes along: {}", left.join(", "));
+            }
+        }
+        let russian = |m: &ModInfo| crate::app::mods::has_language_folder(m, "Russian (Русский)");
+        let on = crate::relations::translations_to_turn_on(&active, &active, &mods, russian, |_| true);
+        println!("  translations on disk to turn on: {on:#?}");
         let added = enable_dependencies_recursive(&mut active, &mods);
         let sorted = sort_load_order_with_db(&active, &mods, Some(&db));
         println!("enabled {added}");

@@ -32,6 +32,8 @@ pub enum Translated {
     BuiltIn,
     /// By another mod on disk.
     Installed,
+    /// By one that is off.
+    TurnedOff,
 }
 
 /// State of the Translations tab.
@@ -65,6 +67,8 @@ pub struct TranslationsState {
     pub batch_searched: bool,
     /// Active mods not searched: the language is already in the mod or a translation is installed.
     pub batch_skipped: usize,
+    /// Translations already on disk that the search turned on first.
+    pub batch_turned_on: usize,
     /// Mods Steam gave no answer about.
     pub batch_errors: usize,
     /// Workshop IDs ticked for "Subscribe", and the ones already sent to Steam.
@@ -243,12 +247,13 @@ impl App {
     pub fn mods_to_translate(&self, off_too: bool) -> Vec<(&ModInfo, Option<Translated>)> {
         let lang = self.translations.target_lang;
         // Not only `translations_for_target_lang`: a translation may bring patches along.
-        let translated: HashSet<String> = self
-            .all_mods
-            .iter()
-            .filter(|m| m.translation_of.is_some() && lang.matches_mod_info(m))
-            .filter_map(|m| m.translation_of.as_deref().map(str::to_lowercase))
-            .collect();
+        let mut translations: HashMap<String, Vec<&ModInfo>> = HashMap::new();
+        for tr in self.all_mods.iter().filter(|m| lang.matches_mod_info(m)) {
+            if let Some(of) = &tr.translation_of {
+                translations.entry(of.to_lowercase()).or_default().push(tr);
+            }
+        }
+        let on = crate::mod_content::plain_ids(&self.active_mods);
         let mods: Vec<&ModInfo> = if off_too {
             self.all_mods.iter().collect()
         } else {
@@ -262,7 +267,20 @@ impl App {
                 let has = if lang.is_built_into(m) {
                     Some(Translated::BuiltIn)
                 } else {
-                    translated.contains(&id).then_some(Translated::Installed)
+                    let state = |tr: &&ModInfo| {
+                        if on.contains(&crate::mod_content::plain_id(&tr.package_id)) {
+                            Translated::Installed
+                        } else {
+                            Translated::TurnedOff
+                        }
+                    };
+                    let mut of_it = translations.get(&id).into_iter().flatten().map(state);
+                    let first = of_it.next();
+                    if of_it.any(|s| s == Translated::Installed) {
+                        Some(Translated::Installed)
+                    } else {
+                        first
+                    }
                 };
                 seen.insert(id).then_some((m, has))
             })
@@ -300,12 +318,18 @@ impl App {
     /// "Find translations for the whole modpack" (T1): searches the Workshop for a translation
     /// of every active mod into the selected language, in the background (3 requests at a time).
     /// Skipped: Core/DLC, translation mods, mods that already ship the language, mods that
-    /// already have a translation installed. Shown: only items whose title names the mod.
+    /// already have a translation installed: one that is off is turned on first. Shown: only items whose title names the mod.
     pub fn start_batch_translation_search(&mut self) {
         if self.translations.batch_rx.is_some() {
             return;
         }
         let lang = self.translations.target_lang;
+        let active = self.active_mods.clone();
+        let turned_on = self.add_translations_of(&active, |m| lang.is_built_into(m)).len();
+        if turned_on > 0 {
+            self.validate_deps();
+        }
+        self.translations.batch_turned_on = turned_on;
         let installed_steam = workshop_ids_of(&self.all_mods);
         let (needed, translated): (Vec<_>, Vec<_>) = self
             .mods_to_translate(false)
@@ -332,6 +356,7 @@ impl App {
                 "无需搜索：没有需要 {} 翻译的已启用模组",
                 lang.label()
             );
+            self.tell_turned_on();
             return;
         }
         self.status_message = tr!(
@@ -341,6 +366,7 @@ impl App {
             lang.label(),
             candidates.len()
         );
+        self.tell_turned_on();
 
         let stop = Arc::new(AtomicBool::new(false));
         self.translations.batch_stop = stop.clone();
@@ -464,6 +490,19 @@ impl App {
         self.status_message = tr!("Останавливаю поиск...", "Stopping the search...", "正在停止搜索...").to_string();
     }
 
+    /// Adds to the status line how many translations from the disk the search turned on.
+    fn tell_turned_on(&mut self) {
+        let count = self.translations.batch_turned_on;
+        if count > 0 {
+            self.status_message.push_str(&tr!(
+                " | включено уже скачанных: {} (порядок не сохранён)",
+                " | already on disk and turned on: {} (order not saved)",
+                " | 已启用本地已有的：{}（排序未保存）",
+                count
+            ));
+        }
+    }
+
     pub(super) fn poll_batch_search(&mut self) {
         let Some(rx) = &self.translations.batch_rx else { return };
         let mut finished = None;
@@ -508,6 +547,7 @@ impl App {
                 ));
             }
             self.status_message = msg;
+            self.tell_turned_on();
         } else if lost {
             self.translations.batch_rx = None;
             self.status_message = task_lost();

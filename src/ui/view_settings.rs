@@ -1,12 +1,13 @@
 use eframe::egui::{self, CornerRadius, Ui, Vec2};
 
 use super::components::*;
+use super::guide::{mark, Place, LANGUAGES};
 use super::icons::*;
 use super::pack_view::{row_name, wide_row};
 use super::theme::THEME;
 use crate::app::App;
 use crate::game_install::{known_launch_flags, GameEngine};
-use crate::i18n::{fmt, Language, TranslationKey};
+use crate::i18n::{fmt, TranslationKey};
 use crate::ui_prefs::{UiFont, TEXT_SCALE_RANGE};
 
 /// A path and its "Browse…" button on one line: a long path is cut with "…" (the whole
@@ -39,9 +40,11 @@ fn render_steamcmd_card(app: &mut App, ui: &mut Ui) {
             group_title(ui, t.get(TranslationKey::SteamCmdCardTitle));
             hint(ui, t.get(TranslationKey::SteamCmdCardHint));
             ui.add_space(6.0);
+            let top = ui.cursor().min;
             if setting_row(ui, t.get(TranslationKey::SteamCmdUse), None, &mut app.steamcmd.enabled) {
                 app.steamcmd.enabled_set = true;
             }
+            mark_card(ui, Place::SteamCmdSwitch, top);
             if app.steam_paths.steam_path.is_none() && !app.steamcmd.enabled {
                 ui.add(
                     egui::Label::new(
@@ -81,7 +84,9 @@ fn render_steamcmd_card(app: &mut App, ui: &mut Ui) {
                 } else {
                     t.get(TranslationKey::SteamCmdBtnInstall)
                 };
-                if button_if(ui, !busy, Some(ICON_STEAM), label, ButtonStyle::Secondary).clicked() {
+                let install = button_if(ui, !busy, Some(ICON_STEAM), label, ButtonStyle::Secondary);
+                mark(ui, Place::SteamCmdInstall, install.rect);
+                if install.clicked() {
                     app.install_steamcmd();
                 }
                 if installed
@@ -219,7 +224,7 @@ fn render_tabs_card(app: &mut App, ui: &mut Ui) {
 
 /// The settings sections, listed on the left like a settings dialog.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Section {
+pub enum Section {
     #[default]
     Appearance,
     Tabs,
@@ -384,6 +389,14 @@ pub fn open_backups(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(section_id(), Section::Backups));
 }
 
+pub(super) fn open_section_named(ctx: &egui::Context, section: Section) {
+    ctx.data_mut(|d| d.insert_temp(section_id(), section));
+}
+
+pub(super) fn shown_section(ctx: &egui::Context) -> Section {
+    ctx.data(|d| d.get_temp(section_id()).unwrap_or_default())
+}
+
 /// Opens a section by its index from `search_sections` (the tab itself is switched by the caller).
 pub fn open_section(ctx: &egui::Context, index: usize) {
     if let Some(section) = Section::ALL.get(index) {
@@ -412,7 +425,9 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                     ui.label(egui::RichText::new(name).color(THEME.text_muted).size(11.0).strong());
                     ui.add_space(2.0);
                     for &item in items {
-                        if nav_item(ui, item, item == section).clicked() {
+                        let row = nav_item(ui, item, item == section);
+                        mark(ui, Place::SettingsSection(item), row.rect);
+                        if row.clicked() {
                             section = item;
                         }
                     }
@@ -430,6 +445,7 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                 cap_width(ui, 780.0);
                 page_title(ui, section.title());
                 ui.add_space(10.0);
+                let top = ui.cursor().min;
                 match section {
                     Section::Appearance => appearance_section(app, ui),
                     Section::Tabs => render_tabs_card(app, ui),
@@ -448,29 +464,35 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                     Section::Backups => super::view_backups::render_backups_section(app, ui),
                     Section::About => about_section(app, ui),
                 }
+                match section {
+                    Section::Tabs => mark_card(ui, Place::TabSwitches, top),
+                    Section::Companion => mark_card(ui, Place::Companion, top),
+                    Section::Mods => mark_card(ui, Place::Copies, top),
+                    _ => {}
+                }
                 ui.add_space(12.0);
             });
     });
 }
 
+/// For the tour: the card that was just drawn, from `top` on.
+fn mark_card(ui: &Ui, place: Place, top: egui::Pos2) {
+    let end = egui::pos2(top.x + ui.available_width(), ui.min_rect().bottom());
+    mark(ui, place, egui::Rect::from_min_max(top, end));
+}
+
 /// Language, theme cards with a preview, accent, font and text size.
 fn appearance_section(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
+    let top = ui.cursor().min;
     full_card(ui, |ui| {
         group_title(ui, t.get(TranslationKey::SettingsLanguage));
         let mut lang = app.i18n.language();
-        if segmented(
-            ui,
-            &mut lang,
-            &[
-                (Language::Russian, "Русский"),
-                (Language::English, "English"),
-                (Language::Chinese, "简体中文"),
-            ],
-        ) {
+        if segmented(ui, &mut lang, &LANGUAGES) {
             app.set_language(lang);
         }
     });
+    mark_card(ui, Place::Languages, top);
 
     ui.add_space(8.0);
 
@@ -786,6 +808,7 @@ fn theme_card(ui: &mut Ui, theme: crate::ui::theme::ThemeKind, name: &str, selec
 /// Game folder, Workshop folder and ModsConfig.xml, each with "Browse…".
 fn paths_section(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
+    let top = ui.cursor().min;
     full_card(ui, |ui| {
         group_title(ui, t.get(TranslationKey::SettingsRimWorldPath));
         let path_str = app
@@ -816,6 +839,7 @@ fn paths_section(app: &mut App, ui: &mut Ui) {
             });
         }
     });
+    mark_card(ui, Place::GameFolder, top);
     ui.add_space(8.0);
     full_card(ui, |ui| {
         group_title(ui, t.get(TranslationKey::SettingsWorkshopPath));
@@ -1020,16 +1044,37 @@ fn mods_section(app: &mut App, ui: &mut Ui) {
             ui,
             crate::i18n::tr!("Скрытые копии модов", "Hidden mod copies", "已隐藏的模组副本"),
         );
-        let hidden = app.ignored_duplicate_count();
+        let hidden = app.hidden_duplicates().len();
         if hidden > 0 {
             let count = crate::i18n::tr!("Скрыто: {}", "Hidden: {}", "已隐藏：{}", hidden);
             let show = t.get(TranslationKey::SettingsShowDuplicates);
-            let size = Vec2::new(styled_button_width(ui, false, show), 32.0);
+            let show_all = if hidden > 1 {
+                crate::i18n::tr!("Показать все снова", "Show all again", "全部重新显示")
+            } else {
+                show
+            };
+            let size = Vec2::new(styled_button_width(ui, false, show_all), 32.0);
             control_row(ui, &count, None, size, |ui| {
-                if secondary_button(ui, show).clicked() {
+                if secondary_button(ui, show_all).clicked() {
                     app.show_ignored_duplicates();
                 }
             });
+            let mut show_one = None;
+            for copy in app.hidden_duplicates() {
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(egui::RichText::new(&copy.name).color(THEME.text_primary).size(13.0))
+                        .on_hover_text(&copy.package_id);
+                    if hidden > 1 && small_button(ui, show, ButtonStyle::Secondary).clicked() {
+                        show_one = Some(copy.package_id.clone());
+                    }
+                });
+                super::view_mods::copy_folders(ui, copy);
+            }
+            if let Some(id) = show_one {
+                app.show_ignored_duplicate(&id);
+            }
         } else {
             hint(
                 ui,
@@ -1085,6 +1130,10 @@ fn about_section(app: &mut App, ui: &mut Ui) {
                 .clicked()
             {
                 open_external(crate::update_check::REPO_PAGE);
+            }
+            if secondary_button(ui, crate::i18n::tr!("Гайд по программе", "Tour of the app", "程序导览")).clicked()
+            {
+                app.start_guide(ui.ctx());
             }
         });
         update_result_row(app, ui);
@@ -1150,6 +1199,7 @@ fn about_section(app: &mut App, ui: &mut Ui) {
     // Feedback: a bug has a report in one file first; both open their form on GitHub, the
     // versions filled in.
     ui.add_space(8.0);
+    let top = ui.cursor().min;
     full_card(ui, |ui| {
         group_title(ui, crate::i18n::tr!("Обратная связь", "Feedback", "反馈"));
         hint(
@@ -1183,6 +1233,8 @@ fn about_section(app: &mut App, ui: &mut Ui) {
             }
         });
     });
+
+    mark_card(ui, Place::Feedback, top);
 
     // The game the app works with: its version and folder; a click opens the folder.
     ui.add_space(8.0);
@@ -1559,5 +1611,43 @@ mod tests {
         assert_eq!(prefs.own_accent, picked, "kept for later");
         screen.click(name.center(), |ui| accent_choice(&mut app, ui));
         assert_eq!(own(&app), picked);
+    }
+}
+
+#[cfg(test)]
+mod hidden_copies_tests {
+    use super::*;
+    use crate::models::ModOrigin;
+    use crate::scanner::DuplicateModEntry;
+    use crate::ui::test_screen::Screen;
+
+    #[test]
+    fn hidden_copies_are_named_and_come_back_one_by_one() {
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.duplicate_mods = ["one", "two"]
+            .map(|id| DuplicateModEntry {
+                package_id: format!("copy.{id}"),
+                name: format!("Copied {id}"),
+                origins: vec![
+                    (ModOrigin::Local, format!("Mods/{id}").into()),
+                    (ModOrigin::Workshop, format!("294100/{id}").into()),
+                ],
+            })
+            .to_vec();
+        app.ignored_duplicates.clear();
+        app.ignore_duplicate("copy.one");
+        app.ignore_duplicate("copy.two");
+        let mut screen = Screen::new(640.0, 900.0, 1.0);
+        screen.draw(|ui| mods_section(&mut app, ui));
+        assert!(["Copied one", "Mods/one", "294100/one", "Copied two"]
+            .iter()
+            .all(|text| screen.shows(text)));
+        let row = screen.text("Copied one").center().y;
+        let right = screen.text("Copied one").right();
+        screen.click(egui::pos2(right + 30.0, row), |ui| mods_section(&mut app, ui));
+        screen.draw(|ui| mods_section(&mut app, ui));
+        assert!(!screen.shows("Copied one") && screen.shows("Copied two"));
+        app.show_ignored_duplicates();
     }
 }

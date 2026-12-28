@@ -32,7 +32,7 @@ impl App {
     }
 
     /// The first tab shown in the program itself.
-    pub(super) fn first_tab(&self) -> AppTab {
+    pub(crate) fn first_tab(&self) -> AppTab {
         let mut tabs = self.visible_tabs().into_iter();
         tabs.find(|tab| !self.tab_in_window(*tab)).unwrap_or(AppTab::Settings)
     }

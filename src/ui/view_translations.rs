@@ -364,6 +364,7 @@ impl ModRow<'_> {
                 (_, Some(Err(_)), _) => tr!("Steam не ответил", "no answer from Steam", "Steam 无响应"),
                 (.., Some(Translated::BuiltIn)) => tr!("есть в моде", "in the mod itself", "模组自带"),
                 (.., Some(Translated::Installed)) => tr!("переведён", "translated", "已翻译"),
+                (.., Some(Translated::TurnedOff)) => tr!("перевод выключен", "translation is off", "翻译未启用"),
                 _ => return,
             };
             ui.label(egui::RichText::new(state).color(THEME.text_muted).size(12.0));
@@ -497,8 +498,8 @@ fn render_batch_search(app: &mut App, ui: &mut Ui) {
         let label = fitting(ui, label, tr!("Найти переводы", "Find translations", "查找翻译"));
         if button_if(ui, ready, Some(ICON_SEARCH), label, ButtonStyle::Primary)
             .on_hover_text(tr!(
-                "Ищет перевод на {} для каждого активного мода. Показывает только переводы, в названии которых есть название мода. Моды, где этот язык уже есть, пропускаются.",
-                "Looks for a {} translation of every active mod. Shows only translations whose title has the mod's name. Mods that already have this language are skipped.", "为每个已启用的模组查找 {} 翻译。只显示标题中含有该模组名称的翻译。已经有该语言的模组会被跳过。",
+                "Ищет перевод на {} для каждого активного мода. Показывает только переводы, в названии которых есть название мода. Моды, где этот язык уже есть, пропускаются. Уже скачанные, но выключенные переводы сначала включаются.",
+                "Looks for a {} translation of every active mod. Shows only translations whose title has the mod's name. Mods that already have this language are skipped. Translations already on disk but off are turned on first.", "为每个已启用的模组查找 {} 翻译。只显示标题中含有该模组名称的翻译。已经有该语言的模组会被跳过。本地已有但未启用的翻译会先被启用。",
                 lang
             ))
             .clicked()

@@ -342,9 +342,9 @@ fn render_culprits(ui: &mut Ui, t: I18n, report: &LogReport) {
                 };
                 tag(ui, culprit.severity.badge_text(t.language()), color);
             });
-            let headline = egui::RichText::new(&culprit.headline).color(THEME.text_secondary);
+            let headline = egui::RichText::new(quoted(&culprit.headline)).color(THEME.text_secondary);
             ui.add(egui::Label::new(headline.strong()).wrap());
-            hint(ui, &culprit.explanation);
+            hint(ui, &quoted(&culprit.explanation));
             if !culprit.stack_trace_excerpt.is_empty() {
                 ui.add_space(6.0);
                 sunken(ui, |ui| {
@@ -1097,10 +1097,38 @@ fn render_full_log_view(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// The names a report puts between backticks (it may go to GitHub), in the quotes of the
+/// interface; quotes that came with a name from the log go.
+fn quoted(text: &str) -> String {
+    let (open, close) = tr!("«|»", "\"|\"", "「|」").split_once('|').unwrap_or_default();
+    let mut out = String::new();
+    for (i, part) in text.split('`').enumerate() {
+        if i % 2 == 0 {
+            out.push_str(part);
+        } else {
+            out.push_str(open);
+            out.push_str(part.trim_matches(['\'', '"']));
+            out.push_str(close);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::test_screen::Screen;
+
+    #[test]
+    fn names_in_a_report_are_in_plain_quotes() {
+        let text = quoted("Missing ThingDef `'Things/Smoke'` in `Mod`");
+        assert!(!text.contains('`') && !text.contains('\''), "{text}");
+        assert!(text.contains(tr!(
+            "«Things/Smoke» in «Mod»",
+            "\"Things/Smoke\" in \"Mod\"",
+            "「Things/Smoke」 in 「Mod」"
+        )));
+    }
 
     #[test]
     fn what_the_companion_found_is_read_in_rows_that_open() {

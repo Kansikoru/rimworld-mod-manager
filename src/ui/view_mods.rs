@@ -40,6 +40,11 @@ fn undo_keys(app: &mut App, ctx: &egui::Context) {
     if ctx.egui_wants_keyboard_input() {
         return;
     }
+    // Escape lets the selected mods go; while they are dragged it only stops that.
+    let menu = egui::Popup::is_any_open(ctx);
+    if app.mod_drag.is_none() && !menu && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.selected_mod_ids.clear();
+    }
     let (redo, undo) = ctx.input_mut(|i| {
         let redo = i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z)
             || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y);
@@ -276,6 +281,19 @@ fn selected_workshop_ids(lists: &ModLists) -> Vec<String> {
         }
     }
     out
+}
+
+/// Where the copies of a mod are; a click opens the folder.
+pub(super) fn copy_folders(ui: &mut Ui, dup: &crate::scanner::DuplicateModEntry) {
+    for (origin, dir) in &dup.origins {
+        ui.horizontal(|ui| {
+            origin_badge(ui, *origin);
+            let link = egui::RichText::new(dir.display().to_string()).size(12.0);
+            if ui.add(egui::Link::new(link)).clicked() {
+                open_external(dir);
+            }
+        });
+    }
 }
 
 /// The app's mod lists, borrowed field by field: a context menu inside a list row can't
@@ -578,25 +596,33 @@ fn fade_row(ui: &Ui, rect: egui::Rect) {
 /// Width of the details strip on the right (the player can drag its edge).
 const SIDE_DETAILS_W: f32 = 320.0;
 
+/// Between the lists and the strip.
+const SIDE_DETAILS_GAP: f32 = 12.0;
+/// The narrowest strip.
+const SIDE_DETAILS_MIN: f32 = 276.0;
+
 /// The mod's details on the right, as a strip the full height of the tab, when the window
-/// is wide enough for it and both lists; otherwise (or after its close button) as a card
-/// under the active list. Neither while they are in a window of their own.
+/// is wide enough for it and both lists; otherwise (or by its button) as a card under the
+/// active list. Neither while they are in a window of their own.
 fn render_mods_view_inner(app: &mut App, ui: &mut Ui) {
-    let detached = app.ui_prefs.card_window;
-    let side = app.is_details_panel_visible
-        && app.ui_prefs.details_side
-        && ui.available_width() >= NARROW_MODS + SIDE_DETAILS_W;
-    if detached || !side {
-        render_mods_main(app, ui, detached);
-        return;
+    use super::mod_card::Place;
+    // What the two lists leave: the strip can't be dragged wider and push one of them out.
+    let room = ui.available_width() - NARROW_MODS - SIDE_DETAILS_GAP;
+    let fits = room >= SIDE_DETAILS_MIN;
+    let side = app.is_details_panel_visible && app.ui_prefs.details_side && fits;
+    if app.ui_prefs.card_window {
+        return render_mods_main(app, ui, None);
+    }
+    if !side {
+        return render_mods_main(app, ui, Some(if fits { Place::Below } else { Place::OnlyBelow }));
     }
     egui::Panel::right("mod_details_side")
         .resizable(true)
         .default_size(SIDE_DETAILS_W)
-        .size_range(260.0..=560.0)
+        .size_range(SIDE_DETAILS_MIN..=room.min(560.0))
         .show_separator_line(false)
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 12,
+            left: SIDE_DETAILS_GAP as i8,
             right: 0,
             top: 4,
             bottom: 4,
@@ -605,11 +631,15 @@ fn render_mods_view_inner(app: &mut App, ui: &mut Ui) {
         // scrolls inside it.
         .show(ui, |ui| {
             unclip_edges(ui);
-            super::mod_card::render_card(app, ui, true)
+            // Exactly the strip's width: a mod with something too wide for it (a long name of
+            // a dependency) can't hold the strip's edge or push the lists.
+            let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            super::mod_card::render_card(app, &mut inside, Place::Side)
         });
     egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
         unclip_edges(ui);
-        render_mods_main(app, ui, true)
+        render_mods_main(app, ui, None)
     });
 }
 
@@ -977,10 +1007,13 @@ fn render_dependency_details(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Toolbar, filters and the two lists. `side`: the details are in the strip on the right or in
-/// their own window, so the active list gets no card under it.
-fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
+/// Toolbar, filters and the two lists. `card`: the details go under the active list; `None`
+/// while they are in the strip on the right or in their own window.
+fn render_mods_main(app: &mut App, ui: &mut Ui, card: Option<super::mod_card::Place>) {
     let t = app.i18n;
+    // A press on a name starts the drag of the row; as selectable text it would mark the names
+    // of both lists instead.
+    ui.style_mut().interaction.selectable_labels = false;
     // The tab's own width, taken before anything is drawn: a row that comes out too wide
     // makes `available_width` larger afterwards, and the lists would then run past the edge.
     let full_width = ui.available_width();
@@ -1066,6 +1099,7 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
         }
 
         let save = primary_button_icon(ui, ICON_SAVE, if main_icons { "" } else { save_label });
+        super::guide::mark(ui, super::guide::Place::SaveOrder, save.rect);
         if if main_icons {
             save.on_hover_text(save_label)
         } else {
@@ -1147,6 +1181,10 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.set_min_width(240.0);
+                    // Ready to type in as soon as it opens.
+                    if resp.clicked() {
+                        focus_next_search(ui.ctx());
+                    }
                     search_input_width(ui, &mut app.mod_search_query, placeholder, 240.0);
                 });
         });
@@ -1187,17 +1225,7 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
                         ignore_dup = Some(dup.package_id.clone());
                     }
                 });
-                for (origin, dir) in &dup.origins {
-                    ui.horizontal(|ui| {
-                        origin_badge(ui, *origin);
-                        if ui
-                            .link(egui::RichText::new(dir.display().to_string()).size(12.0))
-                            .clicked()
-                        {
-                            open_external(dir);
-                        }
-                    });
-                }
+                copy_folders(ui, dup);
             }
         });
         ui.add_space(4.0);
@@ -1252,11 +1280,12 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
         ui.add_space(6.0);
         let width = ui.available_width();
         let height = ui.available_height();
+        super::guide::mark(ui, super::guide::Place::Lists, ui.available_rect_before_wrap());
         if app.mods_show_active {
             // A short window gives the space to the list; the details card opens from
             // the toolbar's info button.
             let details_fit = height > 420.0;
-            panel_card(ui, width, height, |ui| render_active_panel(app, ui, details_fit, !side));
+            panel_card(ui, width, height, |ui| render_active_panel(app, ui, details_fit, card));
         } else {
             panel_card(ui, width, height, |ui| render_inactive_mods_column(app, ui));
         }
@@ -1268,32 +1297,78 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, side: bool) {
 
     // Two panels side by side with a 16 px gap: available mods | active mods (+ details card).
     let gap = 16.0;
-    let col_width = ((full_width.min(ui.available_width()) - gap) / 2.0).floor().max(280.0);
+    let both = (full_width.min(ui.available_width()) - gap).max(2.0 * LIST_MIN);
+    let left = list_width(both, app.ui_prefs.list_split);
     let total_height = ui.available_height();
 
+    let top = ui.cursor().min;
+    super::guide::mark(ui, super::guide::Place::Lists, ui.available_rect_before_wrap());
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        panel_card(ui, col_width, total_height, |ui| render_inactive_mods_column(app, ui));
-        panel_card(ui, col_width, total_height, |ui| {
-            render_active_panel(app, ui, true, !side)
+        panel_card(ui, left, total_height, |ui| render_inactive_mods_column(app, ui));
+        panel_card(ui, both - left, total_height, |ui| {
+            render_active_panel(app, ui, true, card)
         });
     });
+    let between = egui::Rect::from_min_size(egui::pos2(top.x + left, top.y), Vec2::new(gap, total_height));
+    split_handle(app, ui, between, both);
 }
 
-/// Below this width the Mods tab shows one list at a time (two lists with their headers,
-/// badges and buttons need about 470 px each).
-const NARROW_MODS: f32 = 940.0;
+/// The narrowest either list gets.
+const LIST_MIN: f32 = 300.0;
+
+/// The width of the available list when the two share `both`, and it has `share` of it.
+fn list_width(both: f32, share: f32) -> f32 {
+    (both * share).floor().clamp(LIST_MIN, (both - LIST_MIN).max(LIST_MIN))
+}
+
+/// The gap between the lists: dragged, it makes one wider at the cost of the other; a double
+/// click makes them equal again.
+fn split_handle(app: &mut App, ui: &mut Ui, between: egui::Rect, both: f32) {
+    let grip = ui
+        .interact(
+            between,
+            egui::Id::unique("mods_list_split"),
+            egui::Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+    if grip.hovered() || grip.dragged() {
+        let color = if grip.dragged() {
+            THEME.accent_cyan
+        } else {
+            THEME.border_strong
+        };
+        ui.painter()
+            .vline(between.center().x, between.y_range(), Stroke::new(1.0_f32, color));
+    }
+    if grip.dragged() {
+        if let Some(at) = grip.interact_pointer_pos() {
+            let left = at.x - (between.left() - list_width(both, app.ui_prefs.list_split)) - between.width() / 2.0;
+            app.ui_prefs.list_split = list_width(both, left / both) / both;
+        }
+    }
+    if grip.double_clicked() {
+        app.ui_prefs.list_split = 0.5;
+    }
+    if grip.drag_stopped() || grip.double_clicked() {
+        let _ = app.ui_prefs.save();
+    }
+}
+
+/// Below this width the Mods tab shows one list at a time. In narrower columns than these the
+/// rows shorten the names and the headers their search.
+const NARROW_MODS: f32 = 648.0;
 /// Below this width the category chips fold behind a "Filters" button.
 const NARROW_FILTERS: f32 = 900.0;
 
 /// The active list with the details card at its bottom (`card`: the details aren't in the
 /// strip on the right). The card gets at most 55% of the height, 40% in a short window
 /// (`details_fit` false), and scrolls, so the list stays usable.
-fn render_active_panel(app: &mut App, ui: &mut Ui, details_fit: bool, card: bool) {
+fn render_active_panel(app: &mut App, ui: &mut Ui, details_fit: bool, card: Option<super::mod_card::Place>) {
     // Details card takes exactly its own height at the bottom; the list gets the rest.
     // In a short window the summary (no mod selected) isn't worth the space.
-    let show_card = card && app.is_details_panel_visible && (details_fit || app.selected_mod_id.is_some());
-    if show_card {
+    let wanted = app.is_details_panel_visible && (details_fit || app.selected_mod_id.is_some());
+    if let Some(place) = card.filter(|_| wanted) {
         let panel = egui::Panel::bottom("mod_details_card")
             .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
             .show_separator_line(false)
@@ -1308,7 +1383,7 @@ fn render_active_panel(app: &mut App, ui: &mut Ui, details_fit: bool, card: bool
                 // A panel has the height its content had in the last frame: without this the
                 // scroll area would fit itself into that, and the card would never grow.
                 .min_scrolled_height(max_h - 24.0)
-                .show(ui, |ui| super::mod_card::render_card(app, ui, false));
+                .show(ui, |ui| super::mod_card::render_card(app, ui, place));
         });
     }
     egui::CentralPanel::default()
@@ -2253,21 +2328,24 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
         ui.spacing_mut().item_spacing.x = 8.0;
         // The search gives way to the title in a narrow panel (details strip open): a header
         // wider than the panel would widen the whole panel and push the rows past its edge.
-        // Too narrow even for a 90 px field: no search (the buttons and the title stay).
-        let buttons = 3.0 * (24.0 + 8.0);
-        let room = ui.available_width() - buttons;
+        // Too narrow for a 90 px field beside the arrows: they go, every row has its own.
+        const BUTTON: f32 = 24.0 + 8.0;
+        let arrows = ui.available_width() - 3.0 * BUTTON >= 90.0;
+        let room = ui.available_width() - if arrows { 3.0 * BUTTON } else { BUTTON };
         if room >= 90.0 {
             search_input_width(ui, &mut app.active_search_query, search_hint, room.min(192.0));
         }
-        if boxed_icon_button(ui, ICON_ARROW_DOWN)
-            .on_hover_text(t.get(TranslationKey::ModsCtxMoveDown))
-            .clicked()
+        if arrows
+            && boxed_icon_button(ui, ICON_ARROW_DOWN)
+                .on_hover_text(t.get(TranslationKey::ModsCtxMoveDown))
+                .clicked()
         {
             move_selected = 1;
         }
-        if boxed_icon_button(ui, ICON_ARROW_UP)
-            .on_hover_text(t.get(TranslationKey::ModsCtxMoveUp))
-            .clicked()
+        if arrows
+            && boxed_icon_button(ui, ICON_ARROW_UP)
+                .on_hover_text(t.get(TranslationKey::ModsCtxMoveUp))
+                .clicked()
         {
             move_selected = -1;
         }
@@ -2985,6 +3063,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
 
     if let Some(req_id) = enable_dep_id {
         app.activate_mod(&req_id);
+        app.turn_on_translations_of(&[req_id]);
     }
     if let Some(idx) = move_up_idx {
         if idx > 0 {
@@ -3005,12 +3084,11 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
     // Deactivate all selected mods (from context menu)
     if deactivate_selected {
         // Protected mods (Core) stay active even when they are part of the selection.
-        let to_remove: HashSet<String> = app.selected_mod_ids.iter().map(|s| s.to_lowercase()).collect();
-        app.active_mods
-            .retain(|id| is_protected_package_id(id) || !to_remove.contains(&id.to_lowercase()));
-        app.selected_mod_ids.clear();
+        let to_remove: Vec<String> = app.selected_mod_ids.drain().collect();
+        app.turn_off(&to_remove);
     } else if let Some(idx) = deactivate_idx {
-        app.active_mods.remove(idx);
+        let id = app.active_mods[idx].clone();
+        app.turn_off(&[id]);
     }
 }
 
@@ -3404,8 +3482,8 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
         true,
         Some(ICON_PLUS),
         tr!(
-            "Нажмите + или перетащите мод вправо, чтобы включить его.",
-            "Use + or drag a mod to the right to enable it.",
+            "Нажмите + или перетащите выделенный мод вправо.",
+            "Use + or drag a selected mod to the right.",
             "点击 + 或把模组拖到右侧即可启用。"
         ),
         None,
@@ -3466,6 +3544,7 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
         activate_id.into_iter().collect()
     };
     let enabled: Vec<String> = to_enable.into_iter().filter(|id| app.activate_mod(id)).collect();
+    app.turn_on_translations_of(&enabled);
     app.warn_no_version(&enabled);
 }
 
@@ -3633,5 +3712,75 @@ mod dependency_alert_tests {
         assert!(text_position(&expanded, &manual).is_some());
         assert_eq!(app.dependency_report.order_count(), 0);
         assert_eq!(app.dependency_report.incompatible_count(), 1);
+    }
+}
+
+#[cfg(test)]
+mod list_mouse_tests {
+    use super::*;
+    use crate::ui::test_screen::Screen;
+
+    fn page(app: &mut App, ui: &mut Ui) {
+        render_mods_view(app, ui);
+        app.track_active_changes();
+    }
+
+    #[test]
+    fn a_selected_mod_is_dragged_by_its_name_and_escape_lets_it_go() {
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        app.is_details_panel_visible = false;
+        app.all_mods = ["ludeon.rimworld", "drag.one", "drag.two"]
+            .map(|id| ModInfo {
+                package_id: id.into(),
+                name: format!("Name {id}"),
+                name_lower: format!("name {id}"),
+                ..Default::default()
+            })
+            .to_vec();
+        app.rebuild_mod_index();
+        app.active_mods = vec!["ludeon.rimworld".into()];
+        app.set_language(app.i18n.language());
+        let mut screen = Screen::new(1300.0, 700.0, 1.0);
+        screen.draw(|ui| page(&mut app, ui));
+        let count = app.status_message.clone();
+        let from = screen.text("Name drag.one").center();
+        let to = screen.text("Name ludeon").center() + Vec2::new(0.0, 60.0);
+
+        screen.click(from, |ui| page(&mut app, ui));
+        assert_eq!(app.selected_mod_id.as_deref(), Some("drag.one"));
+        screen.mouse(from, Some(true), |ui| page(&mut app, ui));
+        for step in 1..=5 {
+            screen.mouse(from + (to - from) * (step as f32 / 5.0), None, |ui| page(&mut app, ui));
+        }
+        screen.mouse(to, Some(false), |ui| page(&mut app, ui));
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "drag.one"]);
+        // The line with the number of mods goes with the list.
+        assert_ne!(app.status_message, count);
+
+        app.selected_mod_ids = ["drag.one", "drag.two"].map(String::from).into();
+        screen.key(egui::Key::Escape, |ui| page(&mut app, ui));
+        assert!(app.selected_mod_ids.is_empty());
+    }
+
+    #[test]
+    fn the_search_behind_the_magnifier_is_ready_to_type_in() {
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        let mut screen = Screen::new(640.0, 700.0, 1.5);
+        screen.draw(|ui| page(&mut app, ui));
+        let placeholder = app.i18n.get(TranslationKey::SearchPlaceholder);
+        assert!(!screen.shows(placeholder), "behind the magnifier in a narrow window");
+        let mut y = 0.0;
+        screen.draw(|ui| {
+            page(&mut app, ui);
+            y = ui.min_rect().top() + 4.0 + 16.0;
+        });
+        screen.click(egui::pos2(640.0 - 16.0, y), |ui| page(&mut app, ui));
+        assert!(screen.shows(placeholder));
+        screen.write("harm", |ui| page(&mut app, ui));
+        assert_eq!(app.mod_search_query, "harm");
     }
 }

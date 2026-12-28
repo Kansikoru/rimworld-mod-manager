@@ -92,9 +92,11 @@ const BADGE_ICON: f32 = 14.0;
 
 /// Small pill with text (category, version, status). `bg` is usually `tint(fg)`.
 pub fn badge(ui: &mut Ui, text: &str, bg: Color32, fg: Color32) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_string(), egui::FontId::proportional(12.0), fg);
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), egui::FontId::proportional(12.0), fg);
+    // Longer than a whole row: cut with "…".
+    let row = (ui.max_rect().width() - BADGE_PAD.x * 2.0).max(60.0);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(row);
+    let galley = ui.painter().layout_job(job);
     let (rect, response) = ui.allocate_exact_size(galley.size() + BADGE_PAD * 2.0, Sense::hover());
     if ui.is_rect_visible(rect) {
         ui.painter()
@@ -531,6 +533,15 @@ pub fn chip(
 
 // ---------------------------------------------------------------- inputs and containers
 
+fn focus_search_id() -> egui::Id {
+    egui::Id::unique("focus_next_search")
+}
+
+/// The next search field that is drawn gets the cursor.
+pub fn focus_next_search(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(focus_search_id(), true));
+}
+
 /// Search field: dark field, border, search icon, clear button.
 pub fn search_input(ui: &mut Ui, query: &mut String, placeholder: &str) {
     search_input_width(ui, query, placeholder, ui.available_width().min(320.0));
@@ -563,6 +574,9 @@ pub fn search_input_width(ui: &mut Ui, query: &mut String, placeholder: &str, wi
                     .desired_width((ui.available_width() - clear_w).max(40.0)),
             );
             entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.data_mut(|d| d.remove_temp::<bool>(focus_search_id())).is_some() {
+                field.request_focus();
+            }
             if !query.is_empty() && icon_button(ui, ICON_CLOSE, Vec2::new(12.0, 12.0), THEME.text_muted).clicked() {
                 query.clear();
             }

@@ -163,26 +163,31 @@ fn updated_page(app: &App, ui: &mut Ui, room: f32, icons: &mut Icons, action: &m
     });
 
     ui.add_space(8.0);
-    let idle = app.bisect.session.is_none();
-    let label = tr!(
-        "Найти виновника среди них",
-        "Find the culprit among them",
-        "在其中查找问题模组"
-    );
-    let hint = if idle {
-        tr!(
-            "Если игра сломалась после обновлений. Программа по очереди выключит часть этих модов, остальные останутся включены",
-            "If the game broke after the updates. The app turns some of these mods off in turn, the others stay on",
-            "如果更新后游戏出错。程序会轮流停用其中一部分模组，其他模组保持启用"
+    // One search at a time: while one is under way, the button leads back to it.
+    let (label, hint) = if app.bisect.session.is_some() {
+        (
+            tr!("Вернуться к поиску виновника", "Back to the search", "返回查找"),
+            tr!(
+                "Поиск сломанного мода уже идёт. Продолжить или отменить его можно в его окне",
+                "A broken-mod search is already under way. Go on with it or cancel it in its window",
+                "故障模组搜索正在进行。可在其窗口中继续或取消"
+            ),
         )
     } else {
-        tr!(
-            "Поиск сломанного мода уже идёт: сначала закончите или отмените его",
-            "A broken-mod search is already under way: finish or cancel it first",
-            "故障模组搜索正在进行：请先完成或取消它"
+        (
+            tr!(
+                "Найти виновника среди них",
+                "Find the culprit among them",
+                "在其中查找问题模组"
+            ),
+            tr!(
+                "Если игра сломалась после обновлений. Программа по очереди выключит часть этих модов, остальные останутся включены",
+                "If the game broke after the updates. The app turns some of these mods off in turn, the others stay on",
+                "如果更新后游戏出错。程序会轮流停用其中一部分模组，其他模组保持启用"
+            ),
         )
     };
-    let find = button_if(ui, idle, Some(ICON_SEARCH), label, ButtonStyle::Secondary);
+    let find = secondary_button_icon(ui, ICON_SEARCH, label);
     if find.on_hover_text(hint).clicked() {
         *action = Some(Action::FindCulprit);
     }
@@ -250,20 +255,67 @@ fn version_items(
     picked
 }
 
-/// The same as a submenu of a mod's menu.
+/// The same as a submenu of a Workshop mod's menu, and the way to the window with every update.
 pub(crate) fn versions_submenu(state: &UpdatedState, ui: &mut Ui, m: &ModInfo, out: &mut Option<(String, Version)>) {
-    let older = state.older_versions(m);
-    if older.is_empty() {
+    let Some(item) = crate::app::changelog_id_of(m) else {
         return;
-    }
+    };
+    let older = state.older_versions(m);
     let menu = ui.menu_button(
-        tr!("Вернуть версию", "Restore a version", "恢复版本"),
-        |ui| version_items(state, ui, m, &older, &[]),
+        tr!("Версии мода", "Versions of the mod", "模组版本"),
+        |ui| {
+            let picked = version_items(state, ui, m, &older, &[]);
+            if older.is_empty() {
+                hint(ui, none_was_here());
+            }
+            ui.separator();
+            let all = tr!("Все обновления…", "All updates…", "所有更新…");
+            if ui.button(all).clicked() {
+                open_changelog_window(ui.ctx(), &item);
+                ui.close();
+            }
+            picked
+        },
     );
-    menu.response.on_hover_text(versions_hint());
+    if !older.is_empty() {
+        menu.response.on_hover_text(versions_hint());
+    }
     if let Some(version) = menu.inner.flatten() {
         *out = Some((m.package_id.clone(), version));
     }
+}
+
+fn none_was_here() -> &'static str {
+    tr!(
+        "Другой версии у вас ещё не было",
+        "You haven't had another version yet",
+        "您还没有使用过其他版本"
+    )
+}
+
+/// "What changed": the version that came with the update `note`, if it was on this computer.
+/// `newer`: when the next update was published.
+pub(super) fn version_of_note<'a>(older: &[&'a Version], note: u64, newer: Option<u64>) -> Option<&'a Version> {
+    let came = |v: &&&Version| v.since + SAME_UPDATE >= note && newer.is_none_or(|newer| v.since + SAME_UPDATE < newer);
+    older.iter().find(came).copied()
+}
+
+/// "What changed", above the updates: which of them can be brought back.
+pub(super) fn which_come_back(ui: &mut Ui, older: &[&Version]) {
+    let text = if older.is_empty() {
+        tr!(
+            "Можно вернуть версию, которая уже стояла у вас: номера остальных Steam не сообщает. Другой версии этого мода у вас ещё не было.",
+            "A version you already had can be brought back: Steam doesn't tell the numbers of the others. You haven't had another version of this mod yet.",
+            "只能恢复您曾使用过的版本：Steam 不提供其他版本的编号。您还没有使用过该模组的其他版本。"
+        )
+    } else {
+        tr!(
+            "Можно вернуть версии, которые уже стояли у вас: номера остальных Steam не сообщает. Программа скачает выбранную и заморозит её.",
+            "The versions you already had can be brought back: Steam doesn't tell the numbers of the others. The app downloads the one you pick and freezes it.",
+            "只能恢复您曾使用过的版本：Steam 不提供其他版本的编号。程序会下载所选版本并将其冻结。"
+        )
+    };
+    hint(ui, text);
 }
 
 /// Under the row that was clicked: what can be done, and what the author wrote about the updates

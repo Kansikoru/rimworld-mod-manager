@@ -498,7 +498,7 @@ mod tests {
         assert!(e.is_slower());
         assert_eq!(
             e.change_text_in(Language::English).unwrap(),
-            "after adding `ALPHA.ANIMALS` (+40.0s)"
+            "after adding \"ALPHA.ANIMALS\" (+40.0s)"
         );
         assert!(e.change_text_in(Language::Russian).unwrap().contains("ALPHA.ANIMALS"));
         assert!(e.change_text_in(Language::Chinese).unwrap().contains("+40.0秒"));

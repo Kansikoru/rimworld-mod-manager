@@ -700,7 +700,9 @@ fn clean_description(desc: &str) -> String {
     if desc.is_empty() {
         return String::new();
     }
-    let cleaned = BBCODE_RE.replace_all(desc, "");
+    // The game reads a "\\n" in About.xml as a new line.
+    let desc = desc.replace("\\n", "\n");
+    let cleaned = BBCODE_RE.replace_all(&desc, "");
     cleaned.trim().to_string()
 }
 

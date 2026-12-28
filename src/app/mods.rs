@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// The mod has the game's language `folder`: a folder of the same name, or of the short one
+/// ("Russian" for "Russian (Русский)"), which the game takes as well.
+pub(super) fn has_language_folder(m: &ModInfo, folder: &str) -> bool {
+    let short = |name: &str| name.split(" (").next().unwrap_or(name).trim().to_lowercase();
+    m.languages.iter().any(|l| short(l) == short(folder))
+}
+
 /// Undo / redo of the active list (F9 of the plan, item 23).
 #[derive(Debug, Default)]
 pub struct ActiveHistory {
@@ -309,21 +316,23 @@ impl App {
             .into_iter()
             .map(|i| self.all_mods[i].package_id.clone())
             .collect();
-        for id in ids {
-            self.activate_mod(&id);
-        }
+        let enabled: Vec<String> = ids.into_iter().filter(|id| self.activate_mod(id)).collect();
+        self.turn_on_translations_of(&enabled);
         self.validate_deps();
     }
 
     /// "Disable All": every mod but Core, or only the active mods the chips and the search show.
     pub fn deactivate_all_mods(&mut self) {
         let mut shown = self.visible_active_rows().into_iter().peekable();
-        let mut row = 0;
-        self.active_mods.retain(|id| {
-            let visible = shown.next_if_eq(&row).is_some();
-            row += 1;
-            !visible || is_protected_package_id(id)
-        });
+        let off: Vec<String> = self
+            .active_mods
+            .iter()
+            .enumerate()
+            .filter(|(row, _)| shown.next_if_eq(row).is_some())
+            .map(|(_, id)| id.clone())
+            .filter(|id| !is_protected_package_id(id))
+            .collect();
+        self.turn_off(&off);
         self.validate_deps();
     }
 
@@ -332,10 +341,125 @@ impl App {
         let before = self.active_mods.len();
         self.active_mods.retain(|a| !a.eq_ignore_ascii_case(id));
         if self.active_mods.len() != before {
-            self.validate_deps();
             let name = self.mod_display_name(id);
             self.status_message = fmt(self.i18n.get(TranslationKey::DepTurnedOff), &[&name]);
+            self.turn_off_translations_of(&[id.to_string()]);
+            self.validate_deps();
         }
+    }
+
+    /// Turns `ids` off together with their translations; Core and the DLCs stay.
+    pub fn turn_off(&mut self, ids: &[String]) {
+        if remove_mods(&mut self.active_mods, ids) > 0 {
+            self.turn_off_translations_of(ids);
+        }
+    }
+
+    /// The mods `off` have just left the list: their translations leave it too, or they would
+    /// ask for the mods back. Says so in the status line.
+    fn turn_off_translations_of(&mut self, off: &[String]) {
+        let left = crate::relations::translations_left_alone(&self.active_mods, off, &self.all_mods);
+        if left.is_empty() {
+            return;
+        }
+        remove_mods(&mut self.active_mods, &left);
+        self.status_message = tr!(
+            "Вместе с модом выключен его перевод: {} (порядок не сохранён)",
+            "Turned off together with its translation: {} (order not saved)",
+            "已连同其翻译一起关闭：{}（排序未保存）",
+            self.short_mod_list(&left)
+        );
+    }
+
+    /// The mods `ids` were just turned on: their translations into the game's language that
+    /// are on disk are turned on with them. Says so in the status line.
+    pub fn turn_on_translations_of(&mut self, ids: &[String]) {
+        let Some(folder) = self.game_language() else { return };
+        let on = self.add_translations_of(ids, |m| has_language_folder(m, &folder));
+        if !on.is_empty() {
+            self.status_message = tr!(
+                "Вместе с модом включён его перевод: {} (порядок не сохранён)",
+                "Turned on together with its translation: {} (order not saved)",
+                "已连同其翻译一起启用：{}（排序未保存）",
+                self.short_mod_list(&on)
+            );
+        }
+    }
+
+    /// Turns on the installed translations of the active mods `ids`, each after its mod.
+    pub(super) fn add_translations_of(&mut self, ids: &[String], speaks: impl Fn(&ModInfo) -> bool) -> Vec<String> {
+        let game = self.steam_paths.game_major_minor();
+        let fits = |m: &ModInfo| crate::version_check::supports_version(m, game.as_deref()) != Some(false);
+        let on = crate::relations::translations_to_turn_on(&self.active_mods, ids, &self.all_mods, speaks, fits);
+        for id in &on {
+            add_active_id(&mut self.active_mods, id);
+        }
+        on
+    }
+
+    /// The language folder the game is set to (`Russian (Русский)`). `None` for English: the
+    /// mods are written in it.
+    pub(super) fn game_language(&self) -> Option<String> {
+        let prefs = self.mods_config_path.as_deref()?.with_file_name("Prefs.xml");
+        let text = std::fs::read_to_string(prefs).ok()?;
+        let folder = text
+            .split_once("<langFolderName>")?
+            .1
+            .split_once("</langFolderName>")?
+            .0;
+        let folder = folder.trim();
+        (!folder.is_empty() && !folder.eq_ignore_ascii_case("English")).then(|| folder.to_string())
+    }
+
+    /// Names of the first three of `ids`, and how many more there are.
+    fn short_mod_list(&self, ids: &[String]) -> String {
+        let mut names: Vec<String> = ids
+            .iter()
+            .take(3)
+            .map(|id| format!("«{}»", self.mod_display_name(id)))
+            .collect();
+        if ids.len() > names.len() {
+            names.push(format!("+{}", ids.len() - names.len()));
+        }
+        names.join(", ")
+    }
+
+    /// Auto-fix: a translation asks for a mod that is off and that an active mod is
+    /// incompatible with. Turning the mod on would bring the conflict back, so the translation
+    /// goes instead. Returns the translations turned off.
+    pub(super) fn drop_translations_of_conflicting(&mut self) -> Vec<String> {
+        use crate::mod_content::plain_id;
+        let on: Vec<&ModInfo> = self.active_mods.iter().filter_map(|id| self.find_mod(id)).collect();
+        let lists = |m: &ModInfo, id: &str| m.incompatible_with.iter().any(|x| plain_id(x) == plain_id(id));
+        let asked: Vec<(&str, &ModInfo)> = self
+            .dependency_report
+            .problems
+            .iter()
+            .filter_map(|p| match p {
+                DependencyProblem::Disabled {
+                    dependent_id,
+                    required_id,
+                    ..
+                } => Some((dependent_id.as_str(), self.find_mod(required_id)?)),
+                _ => None,
+            })
+            .collect();
+        // A mod that isn't a translation needs it as well: it is turned on for that one.
+        let needed_anyway = |id: &str| {
+            asked.iter().any(|(by, m)| {
+                m.package_id.eq_ignore_ascii_case(id) && self.find_mod(by).is_some_and(|m| m.translation_of.is_none())
+            })
+        };
+        let off: Vec<String> = asked
+            .iter()
+            .map(|(_, m)| *m)
+            .filter(|m| !needed_anyway(&m.package_id))
+            .filter(|m| on.iter().any(|a| lists(a, &m.package_id) || lists(m, &a.package_id)))
+            .map(|m| m.package_id.clone())
+            .collect();
+        let left = crate::relations::translations_left_alone(&self.active_mods, &off, &self.all_mods);
+        remove_mods(&mut self.active_mods, &left);
+        left
     }
 
     /// Puts an active mod right after another one (a dependency it has to load after), then
@@ -623,11 +747,12 @@ impl App {
             Some(DropTarget::Active(to)) => {
                 move_mods(&mut self.active_mods, &drag.ids, to);
                 if !drag.from_active {
+                    self.turn_on_translations_of(&drag.ids);
                     self.warn_no_version(&drag.ids);
                 }
             }
             Some(DropTarget::Available) if drag.from_active => {
-                remove_mods(&mut self.active_mods, &drag.ids);
+                self.turn_off(&drag.ids);
             }
             _ => {}
         }
@@ -637,9 +762,13 @@ impl App {
 
     /// Called once a frame: remembers each change of the active list for undo, and warns
     /// when an edit turns off mods the newest save is made with (item 24).
-    pub(super) fn track_active_changes(&mut self) {
+    pub(crate) fn track_active_changes(&mut self) {
         let whole_list = std::mem::take(&mut self.skip_save_check);
         if let Some(before) = self.active_history.observe(&self.active_mods) {
+            // The line with the number of active mods goes with the list.
+            if self.status_message == self.mods_count(before.len()) {
+                self.status_message = self.mods_count_status();
+            }
             if !whole_list {
                 self.warn_removed_from_save(&before);
             }

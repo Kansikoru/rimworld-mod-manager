@@ -238,8 +238,12 @@ impl App {
         });
     }
 
-    /// Searches for the broken mod among the updated ones.
+    /// Searches for the broken mod among the updated ones, or opens the search that is under way.
     pub fn start_bisect_on_since_save(&mut self) {
+        if self.bisect.session.is_some() {
+            self.close_updated_window();
+            return self.open_bisect();
+        }
         let suspects = self.updated_mods().iter().map(|m| m.package_id.clone()).collect();
         self.close_updated_window();
         self.start_bisect_among(suspects);
@@ -558,7 +562,7 @@ mod tests {
         let mut menu = |ui: &mut egui::Ui| versions_submenu(&app.updated, ui, &m, &mut picked);
         let mut lists = Screen::new(640.0, 480.0, 1.5);
         lists.draw(&mut menu);
-        for item in [tr!("Вернуть версию", "Restore a version", "恢复版本"), &since(HOUR)] {
+        for item in [tr!("Версии мода", "Versions of the mod", "模组版本"), &since(HOUR)] {
             let at = lists.text(item).center();
             lists.click(at, &mut menu);
         }
@@ -567,6 +571,25 @@ mod tests {
             picked.map(|(id, v)| (id, v.manifest)),
             Some(("Mod.b".into(), "b3600".into()))
         );
+
+        // And in "What changed": a button at each update that was here.
+        app.open_changelog("b");
+        app.changelog_rx = None;
+        let notes = [note(HOUR, "Broke turrets"), note(-3 * HOUR, "Played with that one")];
+        app.changelog.as_mut().unwrap().notes = Some(Ok(notes.to_vec()));
+        let mut page = |ui: &mut egui::Ui| crate::ui::view_changelog::render_changelog_window(&mut app, ui.ctx());
+        let mut updates = Screen::new(640.0, 900.0, 1.0);
+        updates.draw(&mut page);
+        let back = updates.text(tr!("Вернуть", "Restore", "恢复"));
+        assert!(back.top() > updates.text(&date(HOUR)).top() && back.top() < updates.text(&date(-3 * HOUR)).top());
+        updates.click(back.center(), &mut page);
+        let hour_later = Version {
+            since: SAVED + 3600,
+            manifest: "b3600".into(),
+        };
+        let question = PendingQuestion::RestoreVersion("Mod.b".into(), hour_later);
+        assert_eq!(app.pending_question.take(), Some(question));
+        assert!(app.changelog.is_none());
 
         // The mod whose notes are open leaves the list: they don't come up in a window of their own.
         let row = screen.text("Mod a").center();

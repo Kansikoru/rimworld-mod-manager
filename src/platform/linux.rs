@@ -130,6 +130,14 @@ fn steam_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+/// The language of the session, as the environment names it ("ru_RU.UTF-8").
+pub fn system_locale() -> Option<String> {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty())
+}
+
 /// The first Steam folder that has a library (`steamapps`).
 pub fn steam_install_dir() -> Option<PathBuf> {
     steam_dirs().into_iter().find(|d| d.join("steamapps").is_dir())

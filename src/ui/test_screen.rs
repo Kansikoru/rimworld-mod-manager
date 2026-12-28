@@ -93,6 +93,12 @@ impl Screen {
         found.unwrap_or_else(|| panic!("no {start:?} in {:?}", all())).1
     }
 
+    /// Like `text`, the one drawn last: on top.
+    pub fn last_text(&self, start: &str) -> Rect {
+        let found = self.texts.iter().rev().find(|(text, ..)| text.starts_with(start));
+        found.unwrap_or_else(|| panic!("no {start:?}")).1
+    }
+
     pub fn shows(&self, start: &str) -> bool {
         self.texts.iter().any(|(text, ..)| text.starts_with(start))
     }

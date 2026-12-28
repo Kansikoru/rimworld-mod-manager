@@ -75,6 +75,21 @@ pub fn steam_api_in_game(game_dir: &Path) -> Vec<PathBuf> {
     ]
 }
 
+/// The language Windows is shown in ("ru-RU"), else the first one the user has chosen.
+pub fn system_locale() -> Option<String> {
+    let user = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let first = |key: &str, value: &str| -> Option<String> {
+        let list: Vec<String> = user.open_subkey(key).ok()?.get_value(value).ok()?;
+        list.into_iter().find(|l| !l.is_empty())
+    };
+    first(r"Control Panel\Desktop", "PreferredUILanguages")
+        .or_else(|| first(r"Control Panel\International\User Profile", "Languages"))
+        .or_else(|| {
+            let key = user.open_subkey(r"Control Panel\International").ok()?;
+            key.get_value("LocaleName").ok()
+        })
+}
+
 /// `SteamPath` of the current user, else the machine-wide `InstallPath`.
 pub fn steam_install_dir() -> Option<PathBuf> {
     use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};

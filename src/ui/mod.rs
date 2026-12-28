@@ -1,6 +1,7 @@
 pub mod app_icon;
 pub mod color_picker;
 pub mod components;
+pub mod guide;
 pub mod icons;
 pub mod mod_card;
 mod pack_view;

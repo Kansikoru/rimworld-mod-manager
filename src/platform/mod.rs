@@ -7,6 +7,7 @@
 //! - `STEAM_API_LIB`: the file name of the Steam API library;
 //! - `steam_api_in_game(game_dir)`: where the game keeps that library, most likely first;
 //! - `steam_install_dir()`: the Steam client's folder;
+//! - `system_locale()`: the language of the system, as the system writes it;
 //! - `game_data_dirs()`: the game's user data folder (Config, Saves, ModLists, Player.log),
 //!   most likely first;
 //! - `manager_data_base()`: the folder that holds this manager's `RimWorldModManager` folder;
