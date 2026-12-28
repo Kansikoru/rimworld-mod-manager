@@ -6,7 +6,8 @@ name: Windows release
 # one (which is not archived automatically). The bullet list of
 # the tagged version commit becomes the Nexus changelog for that version.
 #
-# Before anything is published: the tag must match the Cargo.toml version, and
+# Before anything is published: the tag must match the Cargo.toml version,
+# CHANGELOG.md must have its entry (it becomes the release's description), and
 # formatting, clippy and the tests must pass (the same checks as CI). After the
 # build the exe is checked (present, not empty, right version) and its SHA-256
 # is attached next to it.
@@ -52,6 +53,22 @@ jobs:
           }
           "version=$cargo" >> $env:GITHUB_OUTPUT
 
+      # The release's description: this version's entry of CHANGELOG.md, English and Russian.
+      # Its last line, the link to all changes, stays out: GitHub adds its own.
+      - name: Description from CHANGELOG.md
+        shell: bash
+        run: |
+          version="${{ steps.version.outputs.version }}"
+          awk -v head="## [v$version]" '
+            index($0, "## ") == 1 { on = index($0, head) == 1; next }
+            on && index($0, "[Full changelog") != 1
+          ' CHANGELOG.md > release-notes.md
+          if ! grep -q '[^[:space:]]' release-notes.md; then
+            echo "::error title=No description::CHANGELOG.md has no entry for v$version"
+            exit 1
+          fi
+          cat release-notes.md
+
       # Same checks as CI: a tag on a broken commit never becomes a release.
       - name: Formatting
         run: cargo fmt --check
@@ -96,6 +113,8 @@ jobs:
             target/release/rimworld-mod-manager.exe
             target/release/rimworld-mod-manager.exe.sha256
           fail_on_unmatched_files: true
+          body_path: release-notes.md
+          # Put after the description.
           generate_release_notes: true
 
       - name: Pack for Nexus Mods
