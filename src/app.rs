@@ -844,6 +844,13 @@ impl App {
                 .join("ModsConfig.xml");
             (Some(config), SteamPaths::default())
         };
+        let downloaded_copy = mods_config_path
+            .as_deref()
+            .and_then(crate::workshop_browse::downloaded_copy_path);
+        let downloaded = crate::workshop_browse::load_downloaded(
+            &crate::workshop_browse::downloaded_path(),
+            downloaded_copy.as_deref(),
+        );
         let max_system_threads = total_system_threads();
         let default_threads = s
             .opt_threads
@@ -1154,7 +1161,9 @@ impl App {
                 collection: None,
                 collection_rx: None,
                 requested: std::collections::HashSet::new(),
-                downloaded: crate::workshop_browse::load_downloaded(&crate::workshop_browse::downloaded_path()),
+                downloaded,
+                downloaded_rx: None,
+                downloaded_asked: false,
                 previews: std::collections::HashMap::new(),
                 preview_tx: None,
                 preview_rx: None,
@@ -1248,6 +1257,11 @@ impl App {
             && crate::game_install::game_pid().is_none()
         {
             crate::load_profile::finish_measured_launch();
+        }
+        // One of the two files isn't there (the first start with a copy, a clean program folder).
+        let there = [Some(crate::workshop_browse::downloaded_path()), downloaded_copy];
+        if !app.workshop.downloaded.is_empty() && there.iter().flatten().any(|path| !path.is_file()) {
+            app.save_downloaded_collections();
         }
         // The start tab is hidden (Mods can be): open the first one shown instead.
         if start_view.is_empty() && !app.tab_visible(app.current_tab) {

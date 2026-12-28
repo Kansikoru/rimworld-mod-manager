@@ -569,13 +569,7 @@ pub fn fetch_page(q: &BrowseQuery) -> Result<Vec<WorkshopItem>, String> {
     if q.section == Section::Mods {
         return fetch_details(&ids, DETAILS_TIMEOUT);
     }
-    let mut items = fetch_details(&ids, DETAILS_TIMEOUT)?;
-    let mut children = fetch_children(&ids)?;
-    for item in &mut items {
-        item.is_collection = true;
-        item.children = children.remove(&item.id).unwrap_or_default();
-    }
-    Ok(items)
+    fetch_collections(&ids)
 }
 
 /// `GetCollectionDetails` for the given collections.
@@ -598,16 +592,75 @@ pub fn downloaded_path() -> std::path::PathBuf {
     crate::game_install::manager_data_dir().join("downloaded_collections.json")
 }
 
-pub fn load_downloaded(path: &Path) -> Vec<WorkshopItem> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+/// The same list next to the game's own data (`config` is its ModsConfig.xml): it is still
+/// there when the program's folder was deleted or the program came to a clean one.
+pub fn downloaded_copy_path(config: &Path) -> Option<std::path::PathBuf> {
+    let game = config.parent()?.parent()?;
+    Some(game.join("RimWorldModManager").join("downloaded_collections.json"))
+}
+
+/// `None`: there is no list in the file. An entry another version of the program wrote in a way
+/// this one can't read keeps at least its ID, which is its link.
+fn read_downloaded(path: &Path) -> Option<Vec<WorkshopItem>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let entries: Vec<serde_json::Value> = serde_json::from_str(&text).ok()?;
+    let item = |entry: serde_json::Value| {
+        let text = |name: &str| entry.get(name).and_then(|v| v.as_str()).map(str::to_string);
+        let bare = text("id").map(|id| bare_collection(&id, &text("title").unwrap_or_default()));
+        serde_json::from_value(entry).ok().or(bare)
+    };
+    Some(
+        entries
+            .into_iter()
+            .filter_map(item)
+            .filter(|i| !i.id.is_empty())
+            .collect(),
+    )
+}
+
+/// A collection only its link is known of; `fetch_collections` brings the rest.
+pub fn bare_collection(id: &str, title: &str) -> WorkshopItem {
+    let title = if title.trim().is_empty() {
+        format!("#{id}")
+    } else {
+        title.trim().to_string()
+    };
+    WorkshopItem {
+        id: id.to_string(),
+        title,
+        is_collection: true,
+        ..Default::default()
+    }
+}
+
+/// The list from the program's folder, or the copy when there is none.
+pub fn load_downloaded(path: &Path, copy: Option<&Path>) -> Vec<WorkshopItem> {
+    read_downloaded(path)
+        .or_else(|| read_downloaded(copy?))
         .unwrap_or_default()
 }
 
-pub fn save_downloaded(path: &Path, list: &[WorkshopItem]) -> Result<(), String> {
+/// Writes both; only the program's own file has to succeed.
+pub fn save_downloaded(path: &Path, copy: Option<&Path>, list: &[WorkshopItem]) -> Result<(), String> {
     let json = serde_json::to_string(list).map_err(|e| e.to_string())?;
+    if let Some((copy, dir)) = copy.and_then(|copy| Some((copy, copy.parent()?))) {
+        // Only where the game's data is: a folder isn't made for a game that isn't there.
+        if dir.parent().is_some_and(Path::is_dir) && std::fs::create_dir_all(dir).is_ok() {
+            let _ = crate::fs_util::write_atomic(copy, json.clone());
+        }
+    }
     crate::fs_util::write_atomic(path, json).map_err(|e| e.to_string())
+}
+
+/// Collections by their IDs, with their mods.
+pub fn fetch_collections(ids: &[String]) -> Result<Vec<WorkshopItem>, String> {
+    let mut items = fetch_details(ids, DETAILS_TIMEOUT)?;
+    let mut children = fetch_children(ids)?;
+    for item in &mut items {
+        item.is_collection = true;
+        item.children = children.remove(&item.id).unwrap_or_default();
+    }
+    Ok(items)
 }
 
 /// Puts the collection first in the list, in place of what was known about it before.
@@ -808,10 +861,28 @@ mod tests {
         assert_eq!(list.len(), DOWNLOADED_MAX);
 
         let path = std::env::temp_dir().join(format!("rwmm_downloaded_{}.json", std::process::id()));
-        save_downloaded(&path, &list).unwrap();
-        assert_eq!(load_downloaded(&path), list);
+        let game = path.with_extension("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let copy = downloaded_copy_path(&game.join("Config").join("ModsConfig.xml")).unwrap();
+        save_downloaded(&path, Some(&copy), &list).unwrap();
+        assert_eq!(load_downloaded(&path, None), list);
+        // The program's folder was deleted, or its file is broken: the copy has them.
+        std::fs::write(&path, "[{").unwrap();
+        assert_eq!(load_downloaded(&path, Some(&copy)), list);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(load_downloaded(&path, Some(&copy)), list);
+        // One entry of another version doesn't take the others along.
+        let odd = r#"[{"id":"7","title":"Odd","children":5},{"id":"8","title":"Fine"},{"title":"No link"}]"#;
+        std::fs::write(&path, odd).unwrap();
+        let read = load_downloaded(&path, Some(&copy));
+        let names: Vec<_> = read.iter().map(|i| (i.id.as_str(), i.title.as_str())).collect();
+        assert_eq!(names, [("7", "Odd"), ("8", "Fine")]);
+        // An emptied list stays empty.
+        save_downloaded(&path, None, &[]).unwrap();
+        assert!(load_downloaded(&path, Some(&copy)).is_empty());
         let _ = std::fs::remove_file(&path);
-        assert!(load_downloaded(&path).is_empty());
+        let _ = std::fs::remove_dir_all(&game);
+        assert!(load_downloaded(&path, Some(&copy)).is_empty());
     }
 
     #[test]

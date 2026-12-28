@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// Files the player made (settings, own rules, colours, notes, tags, categories, hidden copies...).
-pub const FILES: [&str; 11] = [
+pub const FILES: [&str; 12] = [
     "settings.json",
     "ui_prefs.json",
     "user_order_rules.json",
@@ -21,6 +21,7 @@ pub const FILES: [&str; 11] = [
     "ignored_duplicates.json",
     "optimizer_ignore.txt",
     "community_rules.json",
+    "downloaded_collections.json",
 ];
 
 /// Folders with the modpacks' pictures and kept mod settings.

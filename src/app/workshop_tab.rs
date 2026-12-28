@@ -20,6 +20,9 @@ pub struct WorkshopTabState {
     pub requested: std::collections::HashSet<String>,
     /// The collections downloaded with the manager, the newest first.
     pub downloaded: Vec<crate::workshop_browse::WorkshopItem>,
+    /// The ones only the link is known of, being asked about; asked once a start.
+    pub(super) downloaded_rx: Option<Receiver<Result<Vec<crate::workshop_browse::WorkshopItem>, String>>>,
+    pub(super) downloaded_asked: bool,
     pub(super) previews: std::collections::HashMap<String, PreviewSlot>,
     pub(super) preview_tx: Option<std::sync::mpsc::Sender<(String, String, u32)>>,
     pub(super) preview_rx: Option<Receiver<(String, Option<egui::ColorImage>)>>,
@@ -173,6 +176,7 @@ impl App {
             Some(Err(TaskLost)) => self.workshop.error = Some(task_lost()),
             None => {}
         }
+        self.poll_downloaded_collections();
         match take_finished(&mut self.workshop.collection_rx) {
             Some(Ok(result)) => self.workshop.collection = Some(result),
             // An error for the collection that is shown, or it would be asked for every frame.
@@ -298,6 +302,44 @@ impl App {
             .filter(|i| text.is_empty() || i.title.to_lowercase().contains(&text))
             .cloned()
             .collect();
+        let bare = self.workshop.downloaded.iter().filter(|i| i.children.is_empty());
+        let bare: Vec<String> = bare.map(|i| i.id.clone()).collect();
+        if !bare.is_empty() && !self.workshop.downloaded_asked && cfg!(not(test)) {
+            self.workshop.downloaded_asked = true;
+            self.workshop.downloaded_rx =
+                Some(self.spawn_task(move || crate::workshop_browse::fetch_collections(&bare)));
+        }
+    }
+
+    pub(super) fn poll_downloaded_collections(&mut self) {
+        if let Some(Ok(Ok(found))) = take_finished(&mut self.workshop.downloaded_rx) {
+            self.fill_downloaded_collections(found);
+        }
+    }
+
+    /// What Steam knows of the remembered collections; one that is gone keeps its link.
+    fn fill_downloaded_collections(&mut self, found: Vec<crate::workshop_browse::WorkshopItem>) {
+        for item in found {
+            if let Some(known) = self.workshop.downloaded.iter_mut().find(|i| i.id == item.id) {
+                *known = item;
+            }
+        }
+        self.save_downloaded_collections();
+        if self.workshop.query.section == crate::workshop_browse::Section::Downloaded {
+            self.show_downloaded_collections();
+        }
+    }
+
+    /// A collection imported by its link: the link is remembered, the rest is asked for when the
+    /// "Downloaded" section is shown.
+    pub(super) fn remember_collection_link(&mut self, id: &str, title: &str) {
+        if self.collection_remembered(id) {
+            return;
+        }
+        let item = crate::workshop_browse::bare_collection(id, title);
+        crate::workshop_browse::remember_downloaded(&mut self.workshop.downloaded, &item);
+        self.workshop.downloaded_asked = false;
+        self.save_downloaded_collections();
     }
 
     /// Puts the collection shown into the "Downloaded" section, whatever of it is on disk.
@@ -329,9 +371,11 @@ impl App {
         }
     }
 
-    fn save_downloaded_collections(&mut self) {
+    pub(super) fn save_downloaded_collections(&mut self) {
         let path = crate::workshop_browse::downloaded_path();
-        if let Err(e) = crate::workshop_browse::save_downloaded(&path, &self.workshop.downloaded) {
+        let config = self.mods_config_path.as_deref();
+        let copy = config.and_then(crate::workshop_browse::downloaded_copy_path);
+        if let Err(e) = crate::workshop_browse::save_downloaded(&path, copy.as_deref(), &self.workshop.downloaded) {
             self.status_message = tr!(
                 "Не удалось сохранить список скачанных коллекций: {}",
                 "Could not save the list of downloaded collections: {}",

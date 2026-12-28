@@ -163,6 +163,8 @@ fn fetch_details_from(
 /// A Steam Workshop collection (or a list of Workshop items) with its title and items in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteCollection {
+    /// `None`: single mods, not a collection.
+    pub id: Option<String>,
     pub title: String,
     /// `(workshop_id, title)` in order.
     pub items: Vec<(String, String)>,
@@ -274,7 +276,8 @@ fn collection_or_items(
                     (id, name)
                 })
                 .collect();
-            return Ok(RemoteCollection { title, items });
+            let id = Some(col_id.clone());
+            return Ok(RemoteCollection { id, title, items });
         }
     }
     let details = fetch_details(&ids)?;
@@ -303,7 +306,7 @@ fn collection_or_items(
     } else {
         String::new()
     };
-    Ok(RemoteCollection { title, items })
+    Ok(RemoteCollection { id: None, title, items })
 }
 
 /// `...\steamapps\workshop\content\294100` -> `...\steamapps\workshop\appworkshop_294100.acf`.

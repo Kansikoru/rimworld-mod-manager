@@ -749,6 +749,9 @@ impl App {
         let version = self.game_version_for_sets();
         match crate::modlists::write_rml(&crate::modlists::path_for(&dir, &name), &version, &entries) {
             Ok(()) => {
+                if let Some(id) = &col.id {
+                    self.remember_collection_link(id, &col.title);
+                }
                 self.refresh_modlists();
                 self.modpacks.selected = Some(name.clone());
                 let mut msg = fmt(
@@ -935,6 +938,7 @@ mod tests {
         }];
         app.rebuild_mod_index();
         app.finish_collection_import(Ok(crate::mod_updates::RemoteCollection {
+            id: Some("3863731024".into()),
             title: "From the Workshop".into(),
             items: vec![
                 ("818773962".into(), "Some mod".into()),
@@ -946,6 +950,18 @@ mod tests {
         assert!(ids.iter().any(|id| id == "some.mod"), "{ids:?}");
         assert!(ids.iter().any(|id| id == "workshop.77"), "{ids:?}");
         assert!(!ids.iter().any(|id| id.contains("818773962")), "{ids:?}");
+
+        // Its link is remembered next to the game's data too: a program with a clean folder of
+        // its own has it again.
+        assert!(app.collection_remembered("3863731024"));
+        let copy = crate::workshop_browse::downloaded_copy_path(app.mods_config_path.as_deref().unwrap()).unwrap();
+        let read = crate::workshop_browse::load_downloaded(&dir.join("no such file"), Some(&copy));
+        assert!(read
+            .iter()
+            .any(|i| i.id == "3863731024" && i.title == "From the Workshop"));
+        app.forget_downloaded_collection("3863731024");
+        let read = crate::workshop_browse::load_downloaded(&dir.join("no such file"), Some(&copy));
+        assert!(!read.iter().any(|i| i.id == "3863731024"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
