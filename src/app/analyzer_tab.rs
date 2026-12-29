@@ -39,6 +39,18 @@ pub struct AnalyzerState {
     pub(super) initial_log_checked: bool,
 }
 
+/// The report on a log with the mod most likely behind a failure (`suspect::find`). `any`: the mod
+/// with the most errors, too, when nothing failed.
+pub(super) fn analyze_log(path: &Path, mods: &[ModInfo], active: &[String], any: bool) -> LogReport {
+    let mut report = analyze_rimworld_log(path, mods);
+    report.suspect = crate::analyzer::suspect::find(&report, mods, active, any);
+    if any {
+        crate::analyzer::suspect::name_who_asks(&mut report, mods, active);
+        crate::analyzer::suspect::name_owners(&mut report, mods, active);
+    }
+    report
+}
+
 impl AnalyzerState {
     /// Reads what the companion mod wrote since. A file that can't be read at this moment (it
     /// is being replaced, or was written by another version) takes nothing away.
@@ -308,12 +320,10 @@ impl App {
             detect_rimworld_log_paths().into_iter().next().map(|(_, p)| p)
         };
 
-        if self.analyzer.rx.is_some() {
-            return;
-        }
         if let Some(path) = log_target {
+            // One that is going on gives way: another log may have been chosen.
             // Matching stack frames to mods walks every mod folder: done in the background (S5).
-            let mods = self.all_mods.clone();
+            let (mods, active) = (self.all_mods.clone(), self.active_mods.clone());
             self.analyzer.silent = false;
             self.status_message = tr!(
                 "Анализ лога {}...",
@@ -321,15 +331,106 @@ impl App {
                 "正在分析日志 {}...",
                 path.display()
             );
-            self.analyzer.rx = Some(self.spawn_task(move || analyze_rimworld_log(&path, &mods)));
+            self.analyzer.rx = Some(self.spawn_task(move || analyze_log(&path, &mods, &active, true)));
         } else {
             self.status_message = self.i18n.get(TranslationKey::CrashFileNotFound).to_string();
         }
     }
 
+    /// The mod is on in the list as it is now (its `_steam` copy counts).
+    pub fn is_on(&self, id: &str) -> bool {
+        let id = crate::mod_content::plain_id(id);
+        self.active_mods.iter().any(|a| crate::mod_content::plain_id(a) == id)
+    }
+
+    /// Asks whether to turn off a mod the log points at, with the active mods that need it.
+    pub fn ask_to_turn_off(&mut self, id: &str) {
+        let requires = self.bisect_requirements(&self.active_mods);
+        let search = crate::bisect::Bisect::new(&self.active_mods, &[], &requires);
+        let plain = crate::mod_content::plain_id(id);
+        let own = self
+            .active_mods
+            .iter()
+            .filter(|a| crate::mod_content::plain_id(a) == plain);
+        let mut ids: Vec<String> = own.map(|a| a.to_lowercase()).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let mut with = search.dependents_of(&ids);
+        ids.append(&mut with);
+        // Their translations would ask for them back.
+        ids.extend(crate::relations::translations_left_alone(
+            &self.active_mods,
+            &ids,
+            &self.all_mods,
+        ));
+        self.pending_question = Some(PendingQuestion::TurnOff(ids));
+    }
+
+    /// The answer was yes: the first one is the mod itself.
+    pub(super) fn turn_off_asked(&mut self, ids: &[String]) {
+        let name = ids.first().map(|id| self.mod_display_name(id)).unwrap_or_default();
+        self.turn_off(ids);
+        self.validate_deps();
+        self.status_message = tr!(
+            "Отключено: {}, всего модов: {}. Нажмите «Сохранить порядок» и запустите игру ещё раз",
+            "Turned off: {}, mods in all: {}. Press \"Save Order\" and start the game again",
+            "已关闭：{}，共 {} 个模组。请点击「保存排序」并重新启动游戏",
+            name,
+            ids.len()
+        );
+    }
+
+    /// The report with what else helps someone who doesn't see the program.
+    pub fn report_to_share(&self) -> Option<LogReport> {
+        const OVERLAPS: usize = 15;
+        let mut report = self.analyzer.report.clone()?;
+        let game = report
+            .raw_content
+            .lines()
+            .find_map(|line| Some(&line[line.find("RimWorld 1.")?..]));
+        report.notes.extend(game.map(|game| game.trim().to_string()));
+        report.notes.push(tr!(
+            "Включено модов: {}",
+            "Mods turned on: {}",
+            "已启用模组：{}",
+            self.active_mods.len()
+        ));
+        let odd = self.content.overlaps.iter().filter(|o| !o.intended);
+        let mut odd: Vec<String> = odd
+            .map(|o| {
+                let why = if o.outdated {
+                    tr!(
+                        " (перевод для другой версии игры)",
+                        " (a translation for another version of the game)",
+                        "（适用于其他游戏版本的翻译）"
+                    )
+                } else {
+                    ""
+                };
+                format!("- {} -> {}: {}{why}", o.winner.1, o.loser.1, o.lines.len())
+            })
+            .collect();
+        if odd.len() > OVERLAPS {
+            let more = odd.len() - OVERLAPS;
+            odd.truncate(OVERLAPS);
+            odd.push(format!("- +{more}"));
+        }
+        if !odd.is_empty() {
+            let title = tr!(
+                "Кто чьи объекты перекрывает (не похоже, что нарочно):",
+                "Who overrides whose objects (most likely not on purpose):",
+                "谁覆盖了谁的对象（很可能并非有意）："
+            );
+            report.notes.push(title.to_string());
+            report.notes.append(&mut odd);
+        }
+        Some(report)
+    }
+
     /// Exports the current analysis report as text or standalone HTML (F13).
     pub fn save_log_report(&mut self) {
-        let Some(report) = &self.analyzer.report else { return };
+        let Some(report) = &self.report_to_share() else { return };
         let t = self.i18n;
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(t.get(TranslationKey::ReportFilterText), &["txt"])
@@ -367,37 +468,6 @@ impl App {
             }
         }
         out
-    }
-
-    pub(super) fn crash_summary_text(&self, report: &LogReport) -> String {
-        if let Some(issue) = report.system_issue {
-            return match issue {
-                crate::analyzer::SystemCrashIssue::GpuReset => {
-                    self.i18n.get(TranslationKey::CrashGpuResetTitle).to_string()
-                }
-                crate::analyzer::SystemCrashIssue::OutOfMemory => {
-                    self.i18n.get(TranslationKey::CrashOomTitle).to_string()
-                }
-            };
-        }
-        if report.has_hard_crash {
-            fmt(
-                self.i18n.get(TranslationKey::CrashSummaryHardCrash),
-                &[&report.culprits.len().to_string()],
-            )
-        } else if !report.culprits.is_empty() {
-            fmt(
-                self.i18n.get(TranslationKey::CrashSummaryCulprits),
-                &[&report.culprits.len().to_string()],
-            )
-        } else if report.total_errors > 0 {
-            fmt(
-                self.i18n.get(TranslationKey::CrashSummaryErrorsOnly),
-                &[&report.total_errors.to_string()],
-            )
-        } else {
-            self.i18n.get(TranslationKey::CrashSummaryClean).to_string()
-        }
     }
 }
 

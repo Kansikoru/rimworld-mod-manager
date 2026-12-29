@@ -20,6 +20,7 @@ impl Section {
         match self {
             Section::Mods => tr!("Для сборки", "For my mods", "为我的模组"),
             Section::Search => tr!("Поиск в Workshop", "Workshop search", "创意工坊搜索"),
+            Section::Machine => tr!("Машинный перевод", "Machine translation", "机器翻译"),
             Section::Installed => tr!("Установленные", "Installed", "已安装"),
         }
     }
@@ -28,6 +29,7 @@ impl Section {
         match self {
             Section::Mods => ICON_MODS,
             Section::Search => ICON_SEARCH,
+            Section::Machine => ICON_CAT_FRAMEWORK,
             Section::Installed => ICON_TRANSLATIONS,
         }
     }
@@ -56,9 +58,10 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
     let count_of = |item: Section| match item {
         Section::Mods => (found > 0).then_some(found),
         Section::Search => (searched > 0).then_some(searched),
+        Section::Machine => None,
         Section::Installed => (installed > 0).then_some(installed),
     };
-    let sections = [Section::Mods, Section::Search, Section::Installed];
+    let sections = [Section::Mods, Section::Search, Section::Machine, Section::Installed];
     let nav_w = side_nav_width(ui, sections.map(|i| (i.title(), count_of(i))), 34.0, NAV_W, 0.4);
 
     side_panel("translations_nav", nav_w, 10).show(ui, |ui| {
@@ -80,7 +83,8 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
         // The language can't change under a running modpack search.
         let lang_text = |l: TranslationTargetLang| format!("{} ({})", l.label(), l.code());
         let before = app.translations.target_lang;
-        ui.add_enabled_ui(!app.is_batch_searching(), |ui| {
+        let busy = app.is_batch_searching() || app.is_machine_translating() || app.model_download().is_some();
+        ui.add_enabled_ui(!busy, |ui| {
             let combo = egui::ComboBox::from_id_salt("translation_target_language")
                 .selected_text(chip_text(lang_text(app.translations.target_lang)))
                 .width(ui.available_width() - 4.0);
@@ -93,6 +97,7 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
         if app.translations.target_lang != before {
             // Results of another language would only confuse.
             app.translations.forget_found();
+            app.machine.ticked.clear();
         }
         ui.add_space(4.0);
         ui.spacing_mut().item_spacing.y = 2.0;
@@ -116,6 +121,7 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
         match section {
             Section::Mods => render_mods_section(app, ui, &mut icons, &mut actions),
             Section::Search => render_search_section(app, ui, &mut actions),
+            Section::Machine => super::view_machine_translation::render(app, ui, &mut icons),
             Section::Installed => render_installed_section(app, ui, &mut icons, &mut actions),
         }
     });
@@ -135,7 +141,7 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
 }
 
 /// A list in a card as tall as the window leaves it: a line of controls, and the rows.
-fn list_card(
+pub(super) fn list_card(
     ui: &mut Ui,
     app: &mut App,
     controls: impl FnOnce(&mut App, &mut Ui),
@@ -157,7 +163,7 @@ fn list_card(
 }
 
 /// A search field that takes what is left of the row, or a row of its own.
-fn list_search(ui: &mut Ui, query: &mut String, placeholder: &str) {
+pub(super) fn list_search(ui: &mut Ui, query: &mut String, placeholder: &str) {
     // `available_width` tells the width of the next row.
     if ui.available_size_before_wrap().x < 180.0 {
         ui.end_row();

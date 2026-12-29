@@ -26,6 +26,10 @@ on:
 permissions:
   contents: write
 
+env:
+  # The translator without its fast code is a failure, not a warning.
+  FXTRANSLATE_REQUIRE_SIMD: "1"
+
 jobs:
   linux:
     runs-on: ubuntu-22.04

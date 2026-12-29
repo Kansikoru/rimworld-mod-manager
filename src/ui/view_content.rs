@@ -477,7 +477,19 @@ fn overlap_row(ui: &mut Ui, row: &OverlapRow) {
         (&row.winner.0, &row.loser.0),
         |ui| row_end(ui, &count, THEME.text_muted),
         |ui| row_name(ui, &title, THEME.text_primary),
-        |ui| lines(ui, row.lines.iter().map(String::as_str)),
+        |ui| {
+            if row.outdated {
+                hint(
+                    ui,
+                    tr!(
+                        "Это перевод для другой версии игры, и он возвращает старые объекты поверх новых. Скорее всего, его стоит выключить или обновить.",
+                        "This is a translation for another version of the game, and it puts old objects back over the new ones. Most likely it should be turned off or updated.",
+                        "这是适用于其他游戏版本的翻译，它会用旧对象覆盖新对象。很可能应将其关闭或更新。"
+                    ),
+                );
+            }
+            lines(ui, row.lines.iter().map(String::as_str));
+        },
     );
 }
 

@@ -96,7 +96,11 @@ impl App {
 
     /// What each mod of `ids` needs among `ids` (alternatives and Prepatcher-for-Harmony count).
     pub fn bisect_requirements(&self, ids: &[String]) -> std::collections::BTreeMap<String, Vec<String>> {
-        let present: std::collections::HashSet<String> = ids.iter().map(|i| i.to_lowercase()).collect();
+        // The copy from Steam is listed as `id_steam` next to a local one; it is asked for as `id`.
+        let present: std::collections::HashMap<String, String> = ids
+            .iter()
+            .map(|i| (crate::mod_content::plain_id(i), i.to_lowercase()))
+            .collect();
         let mut out = std::collections::BTreeMap::new();
         for id in ids {
             let Some(m) = self.find_mod(id) else { continue };
@@ -111,7 +115,7 @@ impl App {
                             .iter()
                             .map(|s| s.to_string()),
                     )
-                    .find(|candidate| present.contains(candidate));
+                    .find_map(|candidate| present.get(&crate::mod_content::plain_id(&candidate)).cloned());
                 if let Some(c) = choice {
                     needs.push(c);
                 }

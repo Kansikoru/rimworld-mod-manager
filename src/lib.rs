@@ -24,6 +24,7 @@ pub mod load_time;
 pub mod matcher;
 pub mod mod_colors;
 pub mod mod_content;
+pub mod mod_install;
 pub mod mod_notes;
 pub mod mod_updates;
 pub mod mod_versions;
@@ -57,6 +58,7 @@ pub mod workshop_browse;
 pub mod workshop_db;
 pub mod workshop_search;
 
+pub mod translator;
 pub mod ui;
 pub mod ui_prefs;
 pub mod update_check;

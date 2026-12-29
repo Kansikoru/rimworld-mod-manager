@@ -107,21 +107,31 @@ impl App {
     }
 
     pub(crate) fn available_mods_filtered(&self) -> bool {
-        self.filters_on() || !self.mod_search_query.trim().is_empty()
+        self.filters_on() || self.searching(&self.available_search_query)
     }
 
     pub(crate) fn active_mods_filtered(&self) -> bool {
-        self.filters_on() || !self.active_search_query.trim().is_empty()
+        self.filters_on() || self.searching(&self.active_search_query)
     }
 
-    /// Both lists search names, IDs and the player's notes; the available one also authors.
-    fn mod_shown(&self, m: Option<&ModInfo>, id: &str, query: &str, game_mm: Option<&str>, by_author: bool) -> bool {
-        let text_ok = query.is_empty()
-            || id.to_lowercase().contains(query)
-            || self.notes.mention(id, query)
-            || m.is_some_and(|m| {
-                m.name_lower.contains(query) || (by_author && m.author.to_lowercase().contains(query))
-            });
+    /// Something is typed in the search above both lists or in the list's `own` one.
+    fn searching(&self, own: &str) -> bool {
+        [&self.mod_search_query, own].iter().any(|q| !q.trim().is_empty())
+    }
+
+    /// What a list is searched for: the search above both lists and the list's `own` one.
+    fn queries(&self, own: &str) -> [String; 2] {
+        [&self.mod_search_query, own].map(|q| q.trim().to_lowercase())
+    }
+
+    /// A mod has to match both searches: by its name, ID, author or the player's note.
+    fn mod_shown(&self, m: Option<&ModInfo>, id: &str, queries: &[String; 2], game_mm: Option<&str>) -> bool {
+        let text_ok = queries.iter().all(|query| {
+            query.is_empty()
+                || id.to_lowercase().contains(query)
+                || self.notes.mention(id, query)
+                || m.is_some_and(|m| m.name_lower.contains(query) || m.author.to_lowercase().contains(query))
+        });
         text_ok && (!self.filters_on() || (self.passes_category_filter(m) && self.passes_extra_filters(m, game_mm)))
     }
 
@@ -136,14 +146,14 @@ impl App {
                 lower.strip_suffix("_steam").map(str::to_string).unwrap_or(lower)
             })
             .collect();
-        let query = self.mod_search_query.trim().to_lowercase();
+        let queries = self.queries(&self.available_search_query);
         let game_mm = self.steam_paths.game_major_minor();
         let mut total = 0;
         let mut shown = Vec::new();
         for (i, m) in self.all_mods.iter().enumerate() {
             if !active.contains(&m.package_id.to_lowercase()) {
                 total += 1;
-                if self.mod_shown(Some(m), &m.package_id, &query, game_mm.as_deref(), true) {
+                if self.mod_shown(Some(m), &m.package_id, &queries, game_mm.as_deref()) {
                     shown.push(i);
                 }
             }
@@ -156,14 +166,14 @@ impl App {
         if !self.active_mods_filtered() {
             return (0..self.active_mods.len()).collect();
         }
-        let query = self.active_search_query.trim().to_lowercase();
+        let queries = self.queries(&self.active_search_query);
         let game_mm = self.steam_paths.game_major_minor();
         self.active_mods
             .iter()
             .enumerate()
             .filter_map(|(i, id)| {
                 let m = self.find_mod(id);
-                self.mod_shown(m, id, &query, game_mm.as_deref(), false).then_some(i)
+                self.mod_shown(m, id, &queries, game_mm.as_deref()).then_some(i)
             })
             .collect()
     }
@@ -709,6 +719,7 @@ impl App {
             Ok(_) => {
                 let saved = self.active_mods.clone();
                 self.remember_saved_order(&saved);
+                self.keep_off_until_saved = false;
                 self.status_message = if crate::game_install::is_game_running() {
                     tr!(
                         "ModsConfig.xml сохранён, но RimWorld запущен: порядок применится после перезапуска игры, а изменения модов в самой игре перезапишут этот файл",
@@ -764,6 +775,10 @@ impl App {
     /// when an edit turns off mods the newest save is made with (item 24).
     pub(crate) fn track_active_changes(&mut self) {
         let whole_list = std::mem::take(&mut self.skip_save_check);
+        if whole_list {
+            // Another list: what was said of the last one doesn't hold for it.
+            self.keep_off_until_saved = false;
+        }
         if let Some(before) = self.active_history.observe(&self.active_mods) {
             // The line with the number of active mods goes with the list.
             if self.status_message == self.mods_count(before.len()) {

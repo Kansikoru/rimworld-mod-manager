@@ -21,7 +21,7 @@ fn text(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-fn unsafe_entry(name: &str) -> String {
+pub(crate) fn unsafe_entry(name: &str) -> String {
     format!("unsafe entry in the archive: {name:?}")
 }
 
@@ -31,7 +31,7 @@ fn too_many_files(limits: &Limits) -> String {
 
 /// An entry's path inside the folder it is unpacked into. Either slash separates (an archive
 /// made on Windows may have the other one).
-fn entry_path(name: &str) -> Result<PathBuf, String> {
+pub(crate) fn entry_path(name: &str) -> Result<PathBuf, String> {
     let mut path = PathBuf::new();
     for (i, part) in name.split(['/', '\\']).enumerate() {
         let absolute = i == 0 && part.is_empty();

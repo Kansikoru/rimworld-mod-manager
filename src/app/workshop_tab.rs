@@ -178,7 +178,7 @@ impl App {
         }
         self.poll_downloaded_collections();
         match take_finished(&mut self.workshop.collection_rx) {
-            Some(Ok(result)) => self.workshop.collection = Some(result),
+            Some(Ok(result)) => self.keep_collection_mods(result),
             // An error for the collection that is shown, or it would be asked for every frame.
             Some(Err(TaskLost)) => {
                 let shown = self.workshop.selected.clone();
@@ -302,12 +302,17 @@ impl App {
             .filter(|i| text.is_empty() || i.title.to_lowercase().contains(&text))
             .cloned()
             .collect();
-        let bare = self.workshop.downloaded.iter().filter(|i| i.children.is_empty());
-        let bare: Vec<String> = bare.map(|i| i.id.clone()).collect();
-        if !bare.is_empty() && !self.workshop.downloaded_asked && cfg!(not(test)) {
+        self.ask_downloaded_collections();
+    }
+
+    /// Asks Steam once a session what the downloaded collections hold now: of some only the link
+    /// is known, and the authors change the others.
+    pub(super) fn ask_downloaded_collections(&mut self) {
+        let ids: Vec<String> = self.workshop.downloaded.iter().map(|i| i.id.clone()).collect();
+        if !ids.is_empty() && !self.workshop.downloaded_asked && cfg!(not(test)) {
             self.workshop.downloaded_asked = true;
             self.workshop.downloaded_rx =
-                Some(self.spawn_task(move || crate::workshop_browse::fetch_collections(&bare)));
+                Some(self.spawn_task(move || crate::workshop_browse::fetch_collections(&ids)));
         }
     }
 
@@ -321,13 +326,70 @@ impl App {
     fn fill_downloaded_collections(&mut self, found: Vec<crate::workshop_browse::WorkshopItem>) {
         for item in found {
             if let Some(known) = self.workshop.downloaded.iter_mut().find(|i| i.id == item.id) {
-                *known = item;
+                known.renew(item);
             }
         }
         self.save_downloaded_collections();
+        self.drop_linked_collections();
+        // The mods of the collection shown may be others now.
+        self.workshop.collection = None;
+        let changed = self
+            .workshop
+            .downloaded
+            .iter()
+            .filter(|i| i.changes() != Default::default());
+        let names: Vec<&str> = changed.map(|i| i.title.as_str()).collect();
+        if !names.is_empty() {
+            self.status_message = tr!(
+                "Авторы изменили скачанные коллекции: {}",
+                "Downloaded collections changed by their authors: {}",
+                "已下载的合集有变动：{}",
+                names.join(", ")
+            );
+        }
         if self.workshop.query.section == crate::workshop_browse::Section::Downloaded {
             self.show_downloaded_collections();
         }
+    }
+
+    /// The mods of the collection shown. Other collections among them are only links: they leave
+    /// the collection's mods, here and in what is remembered of it.
+    pub(super) fn keep_collection_mods(
+        &mut self,
+        (id, mut result): (String, Result<Vec<crate::workshop_browse::WorkshopItem>, String>),
+    ) {
+        if let Ok(mods) = &mut result {
+            let linked: Vec<String> = mods.iter().filter(|m| m.is_collection).map(|m| m.id.clone()).collect();
+            mods.retain(|m| !m.is_collection);
+            for item in self.workshop.items.iter_mut().filter(|i| i.id == id) {
+                item.move_linked(&linked);
+            }
+            let mut known = self.workshop.downloaded.iter_mut().filter(|i| i.id == id);
+            if known.any(|i| i.move_linked(&linked)) {
+                self.save_downloaded_collections();
+                self.drop_linked_collections();
+            }
+        }
+        self.workshop.collection = Some((id, result));
+    }
+
+    /// Up to 2.2.9 a modpack saved from a collection took the collections it links to for mods
+    /// ("workshop.<ID>", never on disk): they leave the modpacks shown and the active mods.
+    pub(super) fn drop_linked_collections(&mut self) {
+        self.refresh_modlists();
+        let linked = self.linked_collection_ids();
+        let before = self.active_mods.len();
+        self.active_mods.retain(|id| !linked.contains(&id.to_lowercase()));
+        if self.active_mods.len() < before {
+            self.skip_save_check = true;
+            self.validate_deps();
+        }
+    }
+
+    /// The collections other downloaded ones link to, as modpacks have named them.
+    pub(super) fn linked_collection_ids(&self) -> HashSet<String> {
+        let linked = self.workshop.downloaded.iter().flat_map(|i| &i.linked);
+        linked.map(|id| format!("workshop.{id}")).collect()
     }
 
     /// A collection imported by its link: the link is remembered, the rest is asked for when the
@@ -344,10 +406,26 @@ impl App {
 
     /// Puts the collection shown into the "Downloaded" section, whatever of it is on disk.
     pub fn remember_collection(&mut self, id: &str) {
-        if let Some(item) = self.workshop.items.iter().find(|i| i.id == id).cloned() {
+        if let Some(mut item) = self.workshop.items.iter().find(|i| i.id == id).cloned() {
+            let before = self.workshop.downloaded.iter().find(|i| i.id == id);
+            // One kept by an older version has only `children`: what it was downloaded with.
+            let before = before.unwrap_or(&item);
+            let known = [&before.known, &before.children]
+                .into_iter()
+                .find(|ids| !ids.is_empty());
+            item.known = known.cloned().unwrap_or_default();
             crate::workshop_browse::remember_downloaded(&mut self.workshop.downloaded, &item);
             self.save_downloaded_collections();
         }
+    }
+
+    /// The player has seen what changed in a downloaded collection.
+    pub fn accept_collection_changes(&mut self, id: &str) {
+        let lists = [&mut self.workshop.downloaded, &mut self.workshop.items];
+        for item in lists.into_iter().flatten().filter(|i| i.id == id) {
+            item.known.clone_from(&item.children);
+        }
+        self.save_downloaded_collections();
     }
 
     /// The collection is in the "Downloaded" section.

@@ -227,6 +227,25 @@ impl Stage {
         Ok(())
     }
 
+    /// `swap`, and the old folder goes to `trash`; when it can't, it is back in its place.
+    pub fn swap_and_trash(&self, trash: &dyn Fn(&Path) -> Result<(), String>) -> Result<(), String> {
+        let fail = |path: &Path, e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+        self.swap().map_err(|e| fail(&self.dest, &e))?;
+        let old = self.old_dir();
+        if present(&old) {
+            if let Err(e) = trash(&old) {
+                // A link that is gone from the Mods folder only left its files where they are.
+                if present(&old) {
+                    std::fs::rename(&self.dest, self.new_dir())
+                        .and_then(|()| self.put_back())
+                        .map_err(|undo| fail(&old, &format!("{e}; {undo}")))?;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn discard_old(&self) {
         let _ = std::fs::remove_dir_all(self.old_dir());
     }

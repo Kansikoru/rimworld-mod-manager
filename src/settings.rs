@@ -49,6 +49,9 @@ pub struct AppSettings {
     /// Workshop tab: when the Steam website refuses, ask the Steam client (off unless turned on).
     #[serde(default)]
     pub workshop_via_steam_client: bool,
+    /// What mods are translated into (None = the language of the interface).
+    #[serde(default)]
+    pub translate_into: Option<crate::models::TranslationTargetLang>,
     /// Look for updates of the mods at the start, and tell what was updated since the last save.
     #[serde(default = "default_true")]
     pub watch_mod_updates: bool,
@@ -79,6 +82,7 @@ impl Default for AppSettings {
             backup_save_before_launch: true,
             save_backups_to_keep: 5,
             workshop_via_steam_client: false,
+            translate_into: None,
             watch_mod_updates: true,
         }
     }

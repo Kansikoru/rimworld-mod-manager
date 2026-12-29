@@ -234,12 +234,13 @@ pub enum Section {
     Companion,
     Order,
     Mods,
+    Translator,
     Backups,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 10] = [
+    const ALL: [Section; 11] = [
         Section::Appearance,
         Section::Tabs,
         Section::Paths,
@@ -248,6 +249,7 @@ impl Section {
         Section::Companion,
         Section::Order,
         Section::Mods,
+        Section::Translator,
         Section::Backups,
         Section::About,
     ];
@@ -262,6 +264,7 @@ impl Section {
             Section::Companion => crate::i18n::tr!("Мод-компаньон", "Companion mod", "伴侣模组"),
             Section::Order => crate::i18n::tr!("Порядок загрузки", "Load order", "加载顺序"),
             Section::Mods => crate::i18n::tr!("Версии и копии", "Versions and copies", "版本和副本"),
+            Section::Translator => crate::i18n::tr!("Переводчик", "Translator", "翻译器"),
             Section::Backups => crate::i18n::tr!("Бэкапы", "Backups", "备份"),
             Section::About => crate::i18n::tr!("Программа", "App", "程序"),
         }
@@ -277,6 +280,7 @@ impl Section {
             Section::Companion => ICON_CAT_FRAMEWORK,
             Section::Order => ICON_SORT,
             Section::Mods => ICON_HISTORY,
+            Section::Translator => ICON_TRANSLATIONS,
             Section::Backups => ICON_SAVE,
             Section::About => ICON_INFO,
         }
@@ -296,7 +300,7 @@ fn groups() -> [(&'static str, &'static [Section]); 4] {
         ),
         (
             crate::i18n::tr!("Моды", "Mods", "模组"),
-            &[Section::Order, Section::Mods],
+            &[Section::Order, Section::Mods, Section::Translator],
         ),
         (
             crate::i18n::tr!("Общее", "General", "常规"),
@@ -461,6 +465,7 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                         ignored_order_card(app, ui);
                     }
                     Section::Mods => mods_section(app, ui),
+                    Section::Translator => super::view_machine_translation::models_card(app, ui),
                     Section::Backups => super::view_backups::render_backups_section(app, ui),
                     Section::About => about_section(app, ui),
                 }
@@ -468,6 +473,7 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                     Section::Tabs => mark_card(ui, Place::TabSwitches, top),
                     Section::Companion => mark_card(ui, Place::Companion, top),
                     Section::Mods => mark_card(ui, Place::Copies, top),
+                    Section::Translator => mark_card(ui, Place::Translator, top),
                     _ => {}
                 }
                 ui.add_space(12.0);

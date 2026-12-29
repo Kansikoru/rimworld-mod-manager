@@ -168,6 +168,8 @@ pub struct RemoteCollection {
     pub title: String,
     /// `(workshop_id, title)` in order.
     pub items: Vec<(String, String)>,
+    /// How many other collections it links to: their mods are not in `items`.
+    pub linked: usize,
 }
 
 /// Extracts Workshop item IDs from a URL, a text with Workshop links, or raw IDs, keeping order.
@@ -193,9 +195,43 @@ pub fn extract_workshop_ids(input: &str) -> Vec<String> {
     out
 }
 
+/// What a collection holds, each once and in its order. Steam lists the collections it links to
+/// among its mods: there is nothing to download in them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectionChildren {
+    pub mods: Vec<String>,
+    pub linked: Vec<String>,
+}
+
+impl CollectionChildren {
+    /// `col`: an entry of `collectiondetails`.
+    pub fn read(col: &serde_json::Value) -> Self {
+        const COLLECTION: i64 = 2;
+        let mut found: Vec<(i64, &str, bool)> = (col["children"].as_array().into_iter().flatten().enumerate())
+            .filter_map(|(i, c)| {
+                let id = c["publishedfileid"].as_str()?;
+                let order = c["sortorder"].as_i64().unwrap_or(i as i64);
+                crate::modlists::is_workshop_id(id).then_some((order, id, c["filetype"].as_i64() == Some(COLLECTION)))
+            })
+            .collect();
+        found.sort_by_key(|(order, ..)| *order);
+        let mut seen = std::collections::HashSet::new();
+        let mut children = Self::default();
+        for (_, id, linked) in found.into_iter().filter(|(_, id, _)| seen.insert(*id)) {
+            let list = if linked {
+                &mut children.linked
+            } else {
+                &mut children.mods
+            };
+            list.push(id.to_string());
+        }
+        children
+    }
+}
+
 /// Reads `collectiondetails[0].children` of a `GetCollectionDetails` answer: Workshop IDs in
 /// order. `None`: Steam knows no such collection (the ID may be a mod's).
-pub fn parse_collection_children(json: &str) -> Result<Option<Vec<String>>, String> {
+pub fn parse_collection_children(json: &str) -> Result<Option<CollectionChildren>, String> {
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let col = value["response"]["collectiondetails"]
         .as_array()
@@ -206,29 +242,21 @@ pub fn parse_collection_children(json: &str) -> Result<Option<Vec<String>>, Stri
         Some(9) => return Ok(None),
         other => return Err(format!("GetCollectionDetails: result {}", other.unwrap_or(0))),
     }
-    let children = col["children"].as_array().ok_or("no children")?;
-    let mut indexed: Vec<(usize, i64, String)> = children
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| {
-            let id = c["publishedfileid"].as_str()?;
-            if !crate::modlists::is_workshop_id(id) {
-                return None;
-            }
-            let order = c["sortorder"].as_i64().unwrap_or(i as i64);
-            Some((i, order, id.to_string()))
-        })
-        .collect();
-    indexed.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    let mut seen = std::collections::HashSet::new();
-    let out: Vec<String> = indexed
-        .into_iter()
-        .filter_map(|(_, _, id)| seen.insert(id.clone()).then_some(id))
-        .collect();
-    if out.is_empty() {
-        return Err("empty collection".into());
+    col["children"].as_array().ok_or("no children")?;
+    let children = CollectionChildren::read(col);
+    if children.mods.is_empty() {
+        return Err(if children.linked.is_empty() {
+            "empty collection".into()
+        } else {
+            crate::i18n::tr!(
+                "в коллекции нет модов, только ссылки на другие коллекции",
+                "the collection has no mods, only links to other collections",
+                "该合集没有模组，只有指向其他合集的链接"
+            )
+            .to_string()
+        });
     }
-    Ok(Some(out))
+    Ok(Some(children))
 }
 
 /// Fetches a Steam collection (by URL or ID) or a list of Workshop items (from text with links).
@@ -255,7 +283,7 @@ fn collection_or_items(
     }
     if ids.len() == 1 {
         let col_id = &ids[0];
-        if let Some(children) = parse_collection_children(&ask(col_id)?)? {
+        if let Some(CollectionChildren { mods: children, linked }) = parse_collection_children(&ask(col_id)?)? {
             let mut all_ids = vec![col_id.clone()];
             all_ids.extend(children.iter().cloned());
             // Without them the mods are still the right ones.
@@ -277,7 +305,13 @@ fn collection_or_items(
                 })
                 .collect();
             let id = Some(col_id.clone());
-            return Ok(RemoteCollection { id, title, items });
+            let linked = linked.len();
+            return Ok(RemoteCollection {
+                id,
+                title,
+                items,
+                linked,
+            });
         }
     }
     let details = fetch_details(&ids)?;
@@ -306,7 +340,12 @@ fn collection_or_items(
     } else {
         String::new()
     };
-    Ok(RemoteCollection { id: None, title, items })
+    Ok(RemoteCollection {
+        id: None,
+        title,
+        items,
+        linked: 0,
+    })
 }
 
 /// `...\steamapps\workshop\content\294100` -> `...\steamapps\workshop\appworkshop_294100.acf`.
@@ -775,13 +814,15 @@ mod tests {
         let col_json = r#"{"response":{"result":1,"resultcount":1,"collectiondetails":[
             {"publishedfileid":"999","result":1,"children":[
                 {"publishedfileid":"730936602","sortorder":1,"filetype":0},
+                {"publishedfileid":"3267469578","sortorder":2,"filetype":2},
                 {"publishedfileid":"2009463077","sortorder":0,"filetype":0}
             ]}
         ]}}"#;
-        assert_eq!(
-            parse_collection_children(col_json).unwrap().unwrap(),
-            vec!["2009463077", "730936602"]
-        );
+        let children = parse_collection_children(col_json).unwrap().unwrap();
+        assert_eq!(children.mods, ["2009463077", "730936602"]);
+        assert_eq!(children.linked, ["3267469578"], "a collection is no mod");
+        let only_links = col_json.replace("\"filetype\":0", "\"filetype\":2");
+        assert!(parse_collection_children(&only_links).is_err());
     }
 
     #[test]

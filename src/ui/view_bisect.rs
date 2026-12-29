@@ -69,20 +69,21 @@ fn render_setup(app: &mut App, ui: &mut Ui, room: f32) {
             .show_rows(ui, wide_row_height(ui), listed.len(), |ui, rows| {
                 for id in &listed[rows] {
                     let on = keep.contains(*id);
+                    let mut ticked = false;
                     let row = wide_row(
                         ui,
                         on,
                         egui::Sense::click(),
                         |_| {},
                         |ui| {
-                            ui.checkbox(&mut on.clone(), "");
+                            ticked = ui.checkbox(&mut on.clone(), "").changed();
                             if let Some(m) = app.find_mod(id) {
                                 mod_icon(app, ui, m, &mut icons);
                             }
                             row_name(ui, &app.mod_display_name(id), THEME.text_primary);
                         },
                     );
-                    if row.clicked() && !keep.remove(*id) {
+                    if (row.clicked() || ticked) && !keep.remove(*id) {
                         keep.insert(id.to_string());
                     }
                 }

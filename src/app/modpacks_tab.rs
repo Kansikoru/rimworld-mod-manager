@@ -60,6 +60,12 @@ impl App {
             .modlists_folder()
             .map(|dir| crate::modlists::list_modlists(&dir))
             .unwrap_or_default();
+        let linked = self.linked_collection_ids();
+        if !linked.is_empty() {
+            for list in &mut self.modpacks.lists {
+                list.remove(&linked);
+            }
+        }
         if let Some(cur) = &self.modpacks.current {
             if !self.modpacks.lists.iter().any(|l| &l.name == cur) {
                 self.modpacks.current = None;
@@ -768,6 +774,14 @@ impl App {
                         missing
                     ));
                 }
+                if col.linked > 0 {
+                    msg.push_str(&tr!(
+                        " | Ссылок на другие коллекции: {}, их моды не взяты",
+                        " | Links to other collections: {}, their mods are not included",
+                        " | 指向其他合集的链接：{}，未包含其模组",
+                        col.linked
+                    ));
+                }
                 self.status_message = msg;
             }
             Err(e) => self.status_message = fmt(t.get(TranslationKey::SetsWriteError), &[&e.to_string()]),
@@ -938,6 +952,7 @@ mod tests {
         }];
         app.rebuild_mod_index();
         app.finish_collection_import(Ok(crate::mod_updates::RemoteCollection {
+            linked: 0,
             id: Some("3863731024".into()),
             title: "From the Workshop".into(),
             items: vec![
@@ -1017,6 +1032,58 @@ mod tests {
         }
         app.rename_save("Colony", "New").unwrap();
         assert_eq!((text("New").as_deref(), text("Colony")), (Some("Colony"), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_linked_collection_leaves_the_modpacks_and_the_active_mods() {
+        let dir = std::env::temp_dir().join(format!("rwmm_linked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Config")).unwrap();
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        app.mods_config_path = Some(dir.join("Config").join("ModsConfig.xml"));
+        app.workshop.downloaded.clear();
+        // As 2.2.9 saved it: 66 is a collection, 77 a mod that isn't on disk.
+        let entry = |id: &str, name: &str| crate::modlists::ModListEntry {
+            id: id.into(),
+            name: name.into(),
+            steam_id: None,
+        };
+        let entries = [
+            entry("ludeon.rimworld", "Core"),
+            entry("workshop.66", "Other collection"),
+            entry("workshop.77", "Good mod"),
+        ];
+        std::fs::create_dir_all(dir.join("ModLists")).unwrap();
+        let file = crate::modlists::path_for(&dir.join("ModLists"), "Pack");
+        crate::modlists::write_rml(&file, "1.6.4871", &entries).unwrap();
+        let saved = std::fs::read(&file).unwrap();
+        app.refresh_modlists();
+        assert_eq!(app.modpacks.lists[0].ids.len(), 3);
+        app.active_mods = app.modpacks.lists[0].ids.clone();
+        assert_eq!(app.mod_display_name("workshop.77"), "Good mod", "not a number");
+
+        let item = |id: &str, children: &[&str], is_collection| crate::workshop_browse::WorkshopItem {
+            id: id.into(),
+            children: children.iter().map(|c| c.to_string()).collect(),
+            is_collection,
+            ..Default::default()
+        };
+        app.workshop.downloaded = vec![item("5", &["66", "77"], true)];
+        app.workshop.items = app.workshop.downloaded.clone();
+        app.keep_collection_mods(("5".into(), Ok(vec![item("66", &[], true), item("77", &[], false)])));
+        for known in [&app.workshop.items[0], &app.workshop.downloaded[0]] {
+            assert_eq!(
+                (known.children.as_slice(), known.linked.as_slice()),
+                (&["77".to_string()][..], &["66".to_string()][..])
+            );
+        }
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "workshop.77"]);
+        let list = &app.modpacks.lists[0];
+        assert_eq!(list.names, ["Core", "Good mod"], "the names still belong to their mods");
+        assert_eq!(std::fs::read(&file).unwrap(), saved, "the file is the player's");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -89,6 +89,7 @@ impl App {
                     crate::ui::view_search::open(ctx);
                     ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
                 }
+                self.accept_drops(ui.ctx());
                 egui::CentralPanel::default()
                     .frame(super::page_frame())
                     .show(ui, |ui| self.render_tab(tab, ui));

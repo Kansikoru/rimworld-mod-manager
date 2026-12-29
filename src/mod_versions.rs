@@ -14,7 +14,7 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::fs_util::{present, Stage};
+use crate::fs_util::Stage;
 
 /// So many versions of a mod are remembered.
 const REMEMBERED: usize = 20;
@@ -149,20 +149,7 @@ impl Restore {
         let fresh = stage.new_dir();
         crate::fs_util::copy_dir(downloaded, &fresh).map_err(|e| e.to_string())?;
         crate::freeze::mark_frozen(&fresh, Some(self.workshop_id.clone()), self.since, copy)?;
-        stage.swap().map_err(|e| fail(&dest, &e))?;
-
-        let old = stage.old_dir();
-        if present(&old) {
-            if let Err(e) = trash(&old) {
-                // A link that is gone from the Mods folder only left its files where they are.
-                if present(&old) {
-                    std::fs::rename(&dest, &fresh)
-                        .and_then(|()| stage.put_back())
-                        .map_err(|undo| fail(&old, &format!("{e}; {undo}")))?;
-                    return Err(e);
-                }
-            }
-        }
+        stage.swap_and_trash(trash)?;
         Ok(dest)
     }
 }

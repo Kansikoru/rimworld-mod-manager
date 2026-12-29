@@ -10,6 +10,8 @@ pub enum TranslationsSection {
     Mods,
     /// A Workshop search by text.
     Search,
+    /// Translating on this computer.
+    Machine,
     /// Translation mods on disk for the chosen language.
     Installed,
 }

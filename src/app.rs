@@ -34,6 +34,8 @@ pub mod backups_tab;
 mod bisect_tab;
 pub mod collection_export;
 pub mod content_check;
+pub mod drop_install;
+mod machine_translation;
 mod modpacks_tab;
 mod mods;
 mod optimizer_tab;
@@ -50,6 +52,7 @@ mod workshop_tab;
 
 pub use analyzer_tab::AnalyzerState;
 pub use bisect_tab::BisectUiState;
+pub use machine_translation::{MachineTranslation, Made};
 pub use modpacks_tab::{MissingMods, ModpacksState};
 pub use mods::ActiveHistory;
 pub use optimizer_tab::OptimizerState;
@@ -348,6 +351,12 @@ pub enum PendingQuestion {
     RestoreVersion(String, crate::mod_versions::Version),
     /// An edit turned off mods the newest save is made with (F9 of the plan, item 24).
     RemovedFromSave { save: String, names: Vec<String> },
+    /// A mod the log points at (the first) and what goes off with it.
+    TurnOff(Vec<String>),
+    /// Machine translations of several mods, by the mods' IDs.
+    RemoveTranslations(Vec<String>),
+    /// Mods dropped on the window, some of them installed already.
+    InstallDropped(Vec<drop_install::Incoming>),
     /// Settings were loaded from a file: restart now or later (item 22).
     RestartAfterImport,
     /// The first start: turn the seasonal look on or not (asked once).
@@ -544,8 +553,13 @@ pub struct App {
     pub selected_mod_id: Option<String>,
     pub selected_mod_ids: std::collections::HashSet<String>,
     pub last_clicked_mod_id: Option<String>,
+    /// The search above both lists; each list has its own as well.
     pub mod_search_query: String,
+    pub available_search_query: String,
     pub active_search_query: String,
+    /// "Keep them off" was chosen for mods the last save needs: no more asking until the order
+    /// is saved.
+    pub(crate) keep_off_until_saved: bool,
     pub dependency_report: DependencyReport,
     /// Problems the player hid with "Ignore" on the dependency alert. The alert stays hidden
     /// while it has no other problems, until the next sort or the end of the session.
@@ -569,6 +583,7 @@ pub struct App {
 
     // Translations tab: the manual Workshop search and the modpack-wide one.
     pub translations: TranslationsState,
+    pub machine: MachineTranslation,
 
     // Start views for screenshots (RWMM_TAB).
     /// RWMM_TAB=saves-findname: "find by name" for the selected save once the mods and the
@@ -733,6 +748,7 @@ pub struct App {
     /// The next change replaces the whole list on purpose (a modpack, a save, a backup):
     /// no "used by the last save" warning (item 24).
     skip_save_check: bool,
+    dropped: drop_install::DropInstall,
     /// Settings were imported from a file (item 22): they apply after a restart.
     pub settings_imported: bool,
     /// Narrow window: the Mods tab shows one list; this says which one.
@@ -869,6 +885,11 @@ impl App {
         };
         let last_check_updates = s.check_updates;
         let workshop_via_steam_client = s.workshop_via_steam_client;
+        let translate_into = s.translate_into.unwrap_or(match s.language {
+            crate::i18n::Language::Russian => TranslationTargetLang::Ru,
+            crate::i18n::Language::English => TranslationTargetLang::En,
+            _ => TranslationTargetLang::Zh,
+        });
         let watch_mod_updates = s.watch_mod_updates;
         let custom_steamcmd_dir = s.steamcmd_dir.clone();
         let use_steamcmd_set = s.use_steamcmd.is_some();
@@ -942,7 +963,9 @@ impl App {
             selected_mod_ids: std::collections::HashSet::new(),
             last_clicked_mod_id: None,
             mod_search_query: String::new(),
+            available_search_query: String::new(),
             active_search_query: String::new(),
+            keep_off_until_saved: false,
             dependency_report: DependencyReport::default(),
             dep_alert_ignored: Vec::new(),
             ignored_order: crate::dependency_ignore::load(&crate::dependency_ignore::path()),
@@ -956,7 +979,11 @@ impl App {
             icon_tx,
             icon_rx,
 
-            translations: TranslationsState::default(),
+            translations: TranslationsState {
+                target_lang: translate_into,
+                ..Default::default()
+            },
+            machine: MachineTranslation::default(),
             bisect: BisectUiState {
                 open_after_scan: false,
                 // An unfinished search opens again where it stopped.
@@ -994,6 +1021,7 @@ impl App {
 
             optimizer: OptimizerState {
                 scope: OptimizeScope::AllInstalled,
+                picker: Default::default(),
                 max_size: s.opt_max_size.unwrap_or_default(),
                 force: false,
                 delete_source: false,
@@ -1131,6 +1159,7 @@ impl App {
             updated: Default::default(),
             active_history: ActiveHistory::default(),
             skip_save_check: false,
+            dropped: Default::default(),
             settings_imported: false,
             mods_show_active: true,
             show_filter_chips: false,
@@ -1145,6 +1174,7 @@ impl App {
                 kill: crate::steamcmd::KillSwitch::default(),
                 window: false,
                 fresh_install: false,
+                left_frozen: Vec::new(),
                 console: false,
                 console_input: String::new(),
             },
@@ -1243,6 +1273,10 @@ impl App {
         let screenshot = taking_picture();
         app.updates_after_scan =
             start_view == "mods-updates" || (app.watch_mod_updates && !screenshot && cfg!(not(test)));
+        // And for what the authors changed in the downloaded collections.
+        if app.watch_mod_updates && !screenshot {
+            app.ask_downloaded_collections();
+        }
         app.updated.open_when_found = start_view == "mods-updated";
         // The tests keep their own histories.
         if cfg!(not(test)) {
@@ -1467,7 +1501,7 @@ impl App {
             match result {
                 Ok(report) => {
                     if !silent {
-                        self.status_message = self.crash_summary_text(&report);
+                        self.status_message = crate::analyzer::summary_for(&report, self.i18n.language());
                     }
                     self.analyzer.report = Some(report);
                     self.analyzer.reload_companion_files(self.mods_config_path.as_deref());
@@ -1479,7 +1513,7 @@ impl App {
         match take_finished(&mut self.launch_watch_rx) {
             Some(Ok(Some(report))) => {
                 self.handle_verified_launch_report(&report);
-                self.status_message = self.crash_summary_text(&report);
+                self.status_message = crate::analyzer::summary_for(&report, self.i18n.language());
                 self.analyzer.report = Some(report);
                 self.analyzer.reload_companion_files(self.mods_config_path.as_deref());
             }
@@ -1801,21 +1835,7 @@ impl App {
         self.is_russian = lang == Language::Russian;
         self.i18n = I18n::new(lang);
         if let Some(ref report) = self.analyzer.report {
-            self.status_message = if report.has_hard_crash {
-                self.i18n
-                    .get(TranslationKey::CrashSummaryHardCrash)
-                    .replace("{}", &report.culprits.len().to_string())
-            } else if !report.culprits.is_empty() {
-                self.i18n
-                    .get(TranslationKey::CrashSummaryCulprits)
-                    .replace("{}", &report.culprits.len().to_string())
-            } else if report.total_errors > 0 {
-                self.i18n
-                    .get(TranslationKey::CrashSummaryErrorsOnly)
-                    .replace("{}", &report.total_errors.to_string())
-            } else {
-                self.i18n.get(TranslationKey::CrashSummaryClean).to_string()
-            };
+            self.status_message = crate::analyzer::summary_for(report, self.i18n.language());
         } else {
             self.status_message = self.mods_count_status();
         }
@@ -1951,6 +1971,7 @@ impl App {
             backup_save_before_launch: self.backup_save_before_launch,
             save_backups_to_keep: self.save_backups_to_keep,
             workshop_via_steam_client: self.workshop_via_steam_client,
+            translate_into: Some(self.translations.target_lang),
             watch_mod_updates: self.watch_mod_updates,
         }
     }
@@ -2034,7 +2055,6 @@ impl App {
         let data = self.steam_paths.game_data_path.clone();
         let overrides = self.category_overrides.clone();
         let game_mm = self.steam_paths.game_major_minor();
-        let want_flipped = crate::optimizer::engine_wants_flipped(self.steam_paths.engine);
         self.rescan_rx = Some(self.spawn_task(move || {
             let scanned = scan_mods(workshop.as_deref(), local.as_deref(), data.as_deref());
             // Two copies with the same packageId show up twice in the game's mod list: keep one, warn about it.
@@ -2043,8 +2063,10 @@ impl App {
             crate::scanner::resolve_versioned_fields(&mut unique, game_mm.as_deref());
             classify_and_link_translations(&mut unique);
             crate::categories::assign_categories(&mut unique, &overrides);
-            let optimizer_dds =
-                crate::optimizer::count_wrong_orientation(&crate::optimizer::manifest_path(), want_flipped);
+            let optimizer_dds = crate::optimizer::count_wrong_orientation(
+                &crate::optimizer::manifest_path(),
+                crate::optimizer::GAME_READS_FLIPPED,
+            );
             RescanResult {
                 mods: unique,
                 duplicates,
@@ -2196,6 +2218,11 @@ impl App {
         }
         self.duplicate_mods = res.duplicates;
         self.optimizer.wrong_orientation = res.optimizer_dds;
+        self.optimizer.picker.stale = true;
+        self.machine.made = None;
+        if let Some(root) = self.game_mods_dir().filter(|_| !cfg!(test)) {
+            crate::translator::pack::bring_up_to_date(&crate::translator::pack::root(&root));
+        }
         // Sets can be added or changed in the game itself: re-read them with the mods.
         self.refresh_modlists();
         self.rebuild_mod_index();
@@ -2213,6 +2240,11 @@ impl App {
         self.content_after_rescan();
 
         self.update_companion_if_outdated();
+        // Steam may have answered about the collections before the mods were read.
+        let linked = self.linked_collection_ids();
+        if self.active_mods.iter().any(|id| linked.contains(&id.to_lowercase())) {
+            self.drop_linked_collections();
+        }
         self.validate_deps();
         if std::mem::take(&mut self.translations.batch_search_after_scan) {
             self.start_batch_translation_search();
@@ -2238,9 +2270,10 @@ impl App {
                 .clone()
                 .or_else(|| detect_rimworld_log_paths().into_iter().next().map(|(_, p)| p));
             if let Some(path) = log_target {
-                let mods = self.all_mods.clone();
+                let (mods, active) = (self.all_mods.clone(), self.active_mods.clone());
                 self.analyzer.silent = true;
-                self.analyzer.rx = Some(self.spawn_task(move || analyze_rimworld_log(&path, &mods)));
+                let job = move || analyzer_tab::analyze_log(&path, &mods, &active, false);
+                self.analyzer.rx = Some(self.spawn_task(job));
             }
         }
         self.name_search_when_ready();
@@ -2997,6 +3030,7 @@ impl App {
                 .or_else(|| detect_rimworld_log_paths().into_iter().next().map(|(_, p)| p))
         };
         let mods = self.all_mods.clone();
+        let active = self.active_mods.clone();
         let launched_at = std::time::SystemTime::now()
             .checked_sub(std::time::Duration::from_secs(2))
             .unwrap_or(std::time::UNIX_EPOCH);
@@ -3077,7 +3111,7 @@ impl App {
             if !fresh {
                 return None;
             }
-            let mut report = analyze_rimworld_log(&path, &mods);
+            let mut report = analyzer_tab::analyze_log(&path, &mods, &active, true);
             // The companion mod's own time (from the log) beats the guess from outside.
             report.load_time_secs = report.load_time_secs.or(probe.result());
             Some(report)
@@ -3102,7 +3136,19 @@ impl App {
     pub fn mod_display_name(&self, id: &str) -> String {
         self.find_mod(id)
             .map(|m| m.name.clone())
+            .or_else(|| self.name_in_modpacks(id).map(str::to_string))
             .unwrap_or_else(|| id.to_string())
+    }
+
+    /// What a modpack calls a mod that isn't on disk.
+    pub fn name_in_modpacks(&self, id: &str) -> Option<&str> {
+        self.modpacks.lists.iter().find_map(|list| {
+            let place = list.ids.iter().position(|known| known.eq_ignore_ascii_case(id))?;
+            list.names
+                .get(place)
+                .map(|name| name.trim())
+                .filter(|name| !name.is_empty())
+        })
     }
 
     /// Whether a Steam request (subscribe, check) is running now.
@@ -3741,6 +3787,9 @@ impl eframe::App for App {
         self.poll_background_tasks();
         self.poll_optimizer_tasks();
         self.poll_optimizer_run();
+        self.poll_dropped();
+        self.poll_machine_translation(ctx);
+        self.accept_drops(ctx);
         if self.optimizer.scan_rx.is_some() || self.optimizer.rollback_rx.is_some() || self.optimizer.vram_rx.is_some()
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -4245,7 +4294,7 @@ impl App {
         let Some(question) = self.pending_question.clone() else {
             return;
         };
-        let vram_waylith = crate::optimizer::engine_wants_flipped(self.steam_paths.engine);
+        let vram_waylith = self.steam_paths.engine == crate::game_install::GameEngine::Waylith;
         #[derive(PartialEq)]
         enum Answer {
             None,
@@ -4320,6 +4369,61 @@ impl App {
                 self.i18n.get(TranslationKey::SaveModsOffUndo),
                 self.i18n.get(TranslationKey::SaveModsOffKeep),
             ),
+            PendingQuestion::TurnOff(ids) => (
+                tr!("Отключить мод?", "Turn the mod off?", "关闭该模组？"),
+                if ids.len() > 1 {
+                    tr!(
+                        "«{}» отключится вместе с модами, которым он нужен ({}). Файлы останутся на диске, включить всё обратно можно кнопкой «Отменить» или Ctrl+Z.",
+                        "\"{}\" goes off together with the mods that need it ({}). The files stay on disk; Undo or Ctrl+Z turns everything back on.",
+                        "「{}」将与依赖它的模组（{}）一起关闭。文件仍保留在磁盘上，可用撤销或 Ctrl+Z 恢复。",
+                        self.mod_display_name(&ids[0]),
+                        ids.len() - 1
+                    )
+                } else {
+                    tr!(
+                        "«{}» отключится, другим включённым модам он не нужен. Файлы останутся на диске.",
+                        "\"{}\" goes off; no other active mod needs it. Its files stay on disk.",
+                        "「{}」将被关闭，没有其他已启用的模组需要它。文件仍保留在磁盘上。",
+                        self.mod_display_name(&ids[0])
+                    )
+                },
+                tr!("Отключить", "Turn off", "关闭"),
+                self.i18n.get(TranslationKey::BtnCancel),
+            ),
+            PendingQuestion::RemoveTranslations(ids) => (
+                tr!("Удалить переводы?", "Delete the translations?", "删除这些翻译？"),
+                tr!(
+                    "Машинные переводы модов ({}) отправятся в Корзину вместе с вашими правками в них. Сами моды останутся.",
+                    "The machine translations of {} mods go to the Recycle Bin, with your changes in them. The mods themselves stay.",
+                    "{} 个模组的机器翻译（包括您的修改）将移至回收站。模组本身会保留。",
+                    ids.len()
+                ),
+                tr!("Удалить", "Delete", "删除"),
+                self.i18n.get(TranslationKey::BtnCancel),
+            ),
+            PendingQuestion::InstallDropped(incoming) => {
+                let known = incoming.iter().filter(|i| i.known).count();
+                if known > 0 {
+                    (
+                        tr!("Моды уже установлены", "Mods already installed", "模组已安装"),
+                        tr!(
+                            "Из перетащенного уже установлено: {}. Старая папка из Mods уйдёт в Корзину. Подписка Steam останется, но игра возьмёт новую копию.",
+                            "Installed already: {}. The old folder in Mods goes to the Recycle Bin. A Steam subscription stays, but the game takes the new copy.",
+                            "已安装：{}。Mods 中的旧文件夹将移至回收站。Steam 订阅会保留，但游戏会使用新副本。",
+                            known
+                        ),
+                        tr!("Заменить", "Replace", "替换"),
+                        tr!("Только новые", "Only the new ones", "仅安装新的"),
+                    )
+                } else {
+                    (
+                        tr!("Установить моды?", "Install the mods?", "安装这些模组？"),
+                        tr!("Найдено модов: {}", "Mods found: {}", "找到的模组：{}", incoming.len()),
+                        tr!("Установить", "Install", "安装"),
+                        self.i18n.get(TranslationKey::BtnCancel),
+                    )
+                }
+            }
             PendingQuestion::Seasons => (
                 tr!("Сезонное оформление", "Seasonal look", "季节装饰"),
                 tr!(
@@ -4389,6 +4493,31 @@ impl App {
                         }
                     });
                 }
+                PendingQuestion::TurnOff(ids) if ids.len() > 1 => {
+                    ui.add_space(8.0);
+                    windows::list_above(ui, room, 48.0, |ui| {
+                        for id in &ids[1..] {
+                            small(ui, &self.mod_display_name(id));
+                        }
+                    });
+                }
+                PendingQuestion::RemoveTranslations(ids) => {
+                    ui.add_space(8.0);
+                    windows::list_above(ui, room, 48.0, |ui| {
+                        for id in ids {
+                            small(ui, &self.mod_display_name(id));
+                        }
+                    });
+                }
+                PendingQuestion::InstallDropped(incoming) => {
+                    ui.add_space(8.0);
+                    let any_known = incoming.iter().any(|i| i.known);
+                    windows::list_above(ui, room, 48.0, |ui| {
+                        for i in incoming.iter().filter(|i| i.known || !any_known) {
+                            small(ui, &i.found.name);
+                        }
+                    });
+                }
                 PendingQuestion::RemovedFromSave { names, .. } => {
                     ui.add_space(8.0);
                     windows::list_above(ui, room, 48.0, |ui| {
@@ -4417,13 +4546,20 @@ impl App {
                 if primary_button(ui, primary).clicked() {
                     answer = Answer::Primary;
                 }
-                if secondary_button(ui, secondary).clicked() {
+                // Without a new one among the dropped mods there is nothing for it to do.
+                let all_known = matches!(&question, PendingQuestion::InstallDropped(i) if i.iter().all(|i| i.known));
+                if !all_known && secondary_button(ui, secondary).clicked() {
                     answer = Answer::Secondary;
                 }
                 let own_cancel = matches!(
                     question,
                     PendingQuestion::LegacyDds(_) | PendingQuestion::RestoreVersion(..) | PendingQuestion::Seasons
-                ) || (vram_waylith && matches!(question, PendingQuestion::VramWarning { .. }));
+                ) || (vram_waylith && matches!(question, PendingQuestion::VramWarning { .. }))
+                    || matches!(&question, PendingQuestion::InstallDropped(i) if !i.iter().any(|i| i.known))
+                    || matches!(
+                        question,
+                        PendingQuestion::TurnOff(_) | PendingQuestion::RemoveTranslations(_)
+                    );
                 if !own_cancel && secondary_button(ui, self.i18n.get(TranslationKey::BtnCancel)).clicked() {
                     answer = Answer::Cancel;
                 }
@@ -4457,6 +4593,17 @@ impl App {
             (PendingQuestion::LegacyDds(paths), Answer::Secondary) => self.delete_unlogged_dds(paths),
             (PendingQuestion::RestoreVersion(id, version), Answer::Primary) => self.restore_version(&id, version),
             (PendingQuestion::RemovedFromSave { .. }, Answer::Primary) => self.undo_active(),
+            (PendingQuestion::RemovedFromSave { .. }, Answer::Secondary) => self.keep_off_until_saved = true,
+            (PendingQuestion::TurnOff(ids), Answer::Primary) => self.turn_off_asked(&ids),
+            (PendingQuestion::RemoveTranslations(ids), Answer::Primary) => self.remove_translations_asked(&ids),
+            (PendingQuestion::InstallDropped(incoming), Answer::Primary) => self.install_dropped(incoming),
+            (PendingQuestion::InstallDropped(mut incoming), Answer::Secondary) => {
+                // The second button is "Cancel" when all of them are new.
+                if incoming.iter().any(|i| i.known) {
+                    incoming.retain(|i| !i.known);
+                    self.install_dropped(incoming);
+                }
+            }
             (PendingQuestion::RestartAfterImport, Answer::Primary) => self.restart(ctx),
             // Escape keeps the look as it is (on): the question isn't asked again either way.
             (PendingQuestion::Seasons, answer) => {
@@ -4524,6 +4671,7 @@ pub(crate) fn history_diff_label(ui: &mut egui::Ui, diff: crate::mods_config::Li
 /// failure, no broken Prepatcher / Harmony patch. Ordinary errors are allowed.
 pub fn is_working_run(report: &LogReport) -> bool {
     !report.has_hard_crash
+        && report.failure.is_none()
         && report.system_issue.is_none()
         && report
             .culprits
@@ -5271,7 +5419,7 @@ mod tests {
         app.rebuild_mod_index();
         app.active_mods = ids(&[core, active_copy]);
 
-        app.mod_search_query = " MATCH ".into();
+        app.available_search_query = " MATCH ".into();
         assert!(app.available_mods_filtered());
         assert!(!app.active_mods_filtered());
         app.activate_all_mods();
@@ -5286,7 +5434,7 @@ mod tests {
         app.active_mods.retain(|id| id != workshop);
         app.activate_all_mods();
         assert_eq!(app.active_mods, ids(&[core, active_copy]));
-        app.mod_search_query.clear();
+        app.available_search_query.clear();
         app.activate_all_mods();
         assert_eq!(app.active_mods, ids(&[core, active_copy, workshop]));
 
@@ -5298,6 +5446,46 @@ mod tests {
         assert_eq!(app.active_mods, ids(&[core, active_copy, local, workshop]));
         app.deactivate_all_mods();
         assert_eq!(app.active_mods, ids(&[core]));
+        let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn mods_the_last_save_needs_are_asked_about_until_kept_off() {
+        let (mut app, config) = app_in("keep_off");
+        app.reload_active_from_disk = false;
+        std::fs::write(&config, config_text(&["ludeon.rimworld"])).unwrap();
+        app.saves.list = vec![crate::saves::SaveInfo {
+            name: "Colony".into(),
+            path: config.with_file_name("Colony.rws"),
+            ids: ids(&["ludeon.rimworld", "a.mod", "b.mod", "c.mod", "d.mod"]),
+            ..Default::default()
+        }];
+        app.active_mods = app.saves.list[0].ids.clone();
+        app.track_active_changes();
+        let mut screen = crate::ui::test_screen::Screen::new(900.0, 700.0, 1.0);
+        let mut turn_off = |app: &mut App, id: &str, answer: Option<TranslationKey>| {
+            app.active_mods.retain(|m| m != id);
+            app.track_active_changes();
+            let asked = matches!(app.pending_question, Some(PendingQuestion::RemovedFromSave { .. }));
+            if let Some(answer) = answer {
+                let label = app.i18n.get(answer);
+                screen.draw(|ui| app.render_question(ui.ctx()));
+                screen.draw(|ui| app.render_question(ui.ctx()));
+                let at = screen.text(label).center();
+                screen.click(at, |ui| app.render_question(ui.ctx()));
+                assert!(app.pending_question.is_none());
+                app.track_active_changes();
+            }
+            asked
+        };
+        // Turned back on: a slip, so the next one is asked about too.
+        assert!(turn_off(&mut app, "a.mod", Some(TranslationKey::SaveModsOffUndo)));
+        assert!(app.active_mods.contains(&"a.mod".to_string()));
+        assert!(turn_off(&mut app, "a.mod", Some(TranslationKey::SaveModsOffKeep)));
+        assert!(!turn_off(&mut app, "b.mod", None), "already answered");
+        assert!(app.save_config());
+        assert!(turn_off(&mut app, "c.mod", Some(TranslationKey::SaveModsOffKeep)));
+        assert!(!turn_off(&mut app, "d.mod", None));
         let _ = std::fs::remove_dir_all(config.parent().unwrap().parent().unwrap());
     }
 

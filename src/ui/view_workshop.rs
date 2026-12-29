@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use super::components::*;
 use super::icons::*;
 use super::theme::THEME;
-use crate::app::App;
+use crate::app::{workshop_id_of, App};
 use crate::i18n::{fmt, I18n, TranslationKey};
 use crate::workshop_browse::{human_size, short_count, BrowseSort, Section, WorkshopItem, PER_PAGE};
 
@@ -43,6 +43,7 @@ enum WsAction {
     DownloadCollection(String, Vec<String>),
     RememberCollection(String),
     ForgetCollection(String),
+    AcceptChanges(String),
     DeleteCollection(String),
     DownloadWorkshopDb,
     Console,
@@ -214,6 +215,7 @@ fn apply(app: &mut App, actions: Vec<WsAction>) {
             WsAction::DownloadCollection(id, missing) => app.download_collection(&id, missing),
             WsAction::RememberCollection(id) => app.remember_collection(&id),
             WsAction::ForgetCollection(id) => app.forget_downloaded_collection(&id),
+            WsAction::AcceptChanges(id) => app.accept_collection_changes(&id),
             WsAction::DeleteCollection(id) => {
                 app.request_pack_delete(crate::app::pack_delete::Pack::Collection(id));
             }
@@ -661,8 +663,17 @@ fn card(
             }
             _ => {}
         }
+        let (added, gone) = item.changes();
+        if !added.is_empty() || !gone.is_empty() {
+            let counts = [('+', added.len()), ('-', gone.len())];
+            let shown = counts
+                .iter()
+                .filter(|(_, n)| *n > 0)
+                .map(|(sign, n)| format!("{sign}{n}"));
+            tag(ui, &shown.collect::<Vec<_>>().join(" "), THEME.accent_amber);
+        }
         for v in sorted_versions(&item.versions).iter().rev().take(2) {
-            tag(ui, v, THEME.accent_purple);
+            tag_if_fits(ui, v, THEME.accent_purple);
         }
     });
     response.on_hover_text(&item.title)
@@ -997,6 +1008,15 @@ fn render_collection_details(
                     &[&have_count.to_string(), &total.to_string()],
                 ),
             );
+            if !item.linked.is_empty() {
+                let text = crate::i18n::tr!(
+                    "ссылок на другие коллекции: {}",
+                    "links to other collections: {}",
+                    "指向其他合集的链接：{}",
+                    item.linked.len()
+                );
+                muted(ui, text);
+            }
             if item.favorited > 0 {
                 muted(
                     ui,
@@ -1012,6 +1032,7 @@ fn render_collection_details(
         });
         details_tail(ui, item);
 
+        collection_changes(app, ui, item, actions);
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(4.0);
@@ -1065,10 +1086,136 @@ fn render_collection_details(
     });
 }
 
+/// What the author has added to a downloaded collection and taken out of it since last time.
+fn collection_changes(app: &App, ui: &mut Ui, item: &WorkshopItem, actions: &mut Vec<WsAction>) {
+    let (added, gone) = item.changes();
+    if added.is_empty() && gone.is_empty() {
+        return;
+    }
+    let loaded = app.workshop.collection.as_ref().filter(|(id, _)| id == &item.id);
+    let title = |id: &str| {
+        let listed = loaded.and_then(|(_, mods)| mods.as_ref().ok()?.iter().find(|m| m.id == id));
+        let on_disk = || app.all_mods.iter().find(|m| workshop_id_of(m).as_deref() == Some(id));
+        let index = || app.workshop_index.as_ref()?.name_for_id(id);
+        (listed.map(|m| m.title.as_str()))
+            .or_else(|| on_disk().map(|m| m.name.as_str()))
+            .or_else(index)
+            .map_or_else(|| format!("#{id}"), str::to_string)
+    };
+    let new = (crate::i18n::tr!("добавлен", "added", "已添加"), THEME.accent_emerald);
+    let out = (crate::i18n::tr!("убран", "removed", "已移除"), THEME.accent_rose);
+    let rows: Vec<_> = (added.iter().map(|id| (*id, new)))
+        .chain(gone.iter().map(|id| (*id, out)))
+        .collect();
+    ui.add_space(8.0);
+    sunken(ui, |ui| {
+        let text = crate::i18n::tr!(
+            "Автор изменил коллекцию",
+            "The author has changed the collection",
+            "作者修改了该合集"
+        );
+        ui.label(egui::RichText::new(text).color(THEME.text_primary).strong());
+        few_rows(ui, &format!("changes_{}", item.id), 8, rows.len(), |ui, i| {
+            let (id, (word, color)) = rows[i];
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                tag(ui, word, color);
+                let name = title(id);
+                let label = egui::RichText::new(&name).color(THEME.text_secondary).size(13.0);
+                if ui
+                    .add(egui::Label::new(label).truncate().sense(Sense::click()))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{name} (#{id})"))
+                    .clicked()
+                {
+                    open_in_workshop_tab(ui.ctx(), id);
+                }
+            });
+        });
+        if !gone.is_empty() {
+            hint(
+                ui,
+                crate::i18n::tr!(
+                    "Убранные автором моды остаются на диске и в ваших сборках.",
+                    "Mods taken out by the author stay on disk and in your modpacks.",
+                    "被作者移除的模组仍保留在磁盘和您的模组列表中。"
+                ),
+            );
+        }
+        ui.add_space(4.0);
+        if small_button(
+            ui,
+            crate::i18n::tr!("Понятно", "Got it", "知道了"),
+            ButtonStyle::Secondary,
+        )
+        .clicked()
+        {
+            actions.push(WsAction::AcceptChanges(item.id.clone()));
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ui::test_screen::Screen;
+
+    #[test]
+    fn what_changed_in_a_downloaded_collection_is_shown_until_seen() {
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let of = |children: &[&str]| WorkshopItem {
+            id: "5".into(),
+            title: "Pack".into(),
+            is_collection: true,
+            children: ids(children),
+            ..Default::default()
+        };
+        // Kept by 2.2.9, with a linked collection (9) among the mods.
+        let mut item = of(&["1", "2", "9"]);
+        let now = WorkshopItem {
+            linked: ids(&["9"]),
+            ..of(&["1", "3", "4"])
+        };
+        item.renew(now.clone());
+        let changes = |item: &WorkshopItem| {
+            let (added, gone) = item.changes();
+            (
+                added.into_iter().cloned().collect::<Vec<_>>(),
+                gone.into_iter().cloned().collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(changes(&item), (ids(&["3", "4"]), ids(&["2"])));
+        item.renew(now);
+        assert_eq!(changes(&item).0.len(), 2, "still not seen");
+        item.renew(of(&[]));
+        assert_eq!(item.children.len(), 3, "a private collection loses nothing");
+        let mut fresh = of(&[]);
+        fresh.renew(of(&["1"]));
+        assert_eq!(changes(&fresh), Default::default(), "only the link was known");
+
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        app.workshop.query.section = Section::Downloaded;
+        app.workshop.downloaded = vec![item.clone()];
+        app.workshop.items = vec![item];
+        app.workshop.selected = Some("5".into());
+        app.workshop.collection = Some(("5".into(), Ok(Vec::new())));
+        for width in [700.0, 1300.0] {
+            let mut screen = Screen::new(width, 900.0, 1.0);
+            screen.draw(|ui| render_workshop_view(&mut app, ui));
+            assert_eq!(screen.unreadable(), Vec::<String>::new(), "{width}");
+            screen.text("#3");
+            screen.text("#2");
+        }
+        let mut screen = Screen::new(1300.0, 900.0, 1.0);
+        screen.draw(|ui| render_workshop_view(&mut app, ui));
+        assert!(screen.shows("+2 -1"), "on its card");
+        let seen = screen.text(crate::i18n::tr!("Понятно", "Got it", "知道了")).center();
+        screen.click(seen, |ui| render_workshop_view(&mut app, ui));
+        assert_eq!(changes(&app.workshop.downloaded[0]), Default::default());
+        assert!(!screen.shows("+2 -1"));
+    }
 
     #[test]
     fn a_card_is_as_tall_as_its_text() {

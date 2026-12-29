@@ -245,9 +245,10 @@ impl App {
     }
 
     /// Mods of `before` that are off now and that the newest save is made with
-    /// (Core stays on anyway): asks whether to turn them back on.
+    /// (Core stays on anyway): asks whether to turn them back on. Once the player has chosen to
+    /// keep them off, not again until the order is saved.
     pub(super) fn warn_removed_from_save(&mut self, before: &[String]) {
-        if self.pending_question.is_some() {
+        if self.pending_question.is_some() || self.keep_off_until_saved {
             return;
         }
         let Some(save) = self.newest_save() else { return };

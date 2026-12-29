@@ -16,6 +16,8 @@ pub struct SteamCmdState {
     pub window: bool,
     /// The running job installs SteamCMD: once it's in place, downloads go through it.
     pub(super) fresh_install: bool,
+    /// Names of the frozen mods the running job was asked for, too.
+    pub(super) left_frozen: Vec<String>,
     /// The SteamCMD window shows the console (own commands) instead of the last download.
     pub console: bool,
     pub console_input: String,
@@ -45,7 +47,8 @@ impl App {
     }
 
     /// Downloads Workshop items with SteamCMD in the background (installing it first if
-    /// needed) and opens its window; the mods get links in the game's Mods folder.
+    /// needed) and opens its window; the mods get links in the game's Mods folder. Frozen mods
+    /// are left out: SteamCMD would put the new version in the place of theirs.
     pub fn start_steamcmd_job(&mut self, mut ids: Vec<String>) {
         if self.steamcmd_busy() {
             self.steamcmd.window = true;
@@ -53,6 +56,16 @@ impl App {
         }
         ids.sort();
         ids.dedup();
+        let asked = ids.clone();
+        let frozen = self.take_out_frozen(&mut ids);
+        for left in asked.iter().filter(|id| !ids.contains(id)) {
+            self.workshop.requested.remove(left);
+            self.translations.batch_subscribed.remove(left);
+        }
+        if !frozen.is_empty() && ids.is_empty() {
+            self.status_message = frozen_left_text(&frozen);
+            return;
+        }
         let t = self.i18n;
         let mods_dir = self.game_mods_dir();
         if !ids.is_empty() && mods_dir.is_none() {
@@ -66,9 +79,27 @@ impl App {
         } else {
             fmt(t.get(TranslationKey::SteamCmdDownloading), &[&ids.len().to_string()])
         };
+        if !frozen.is_empty() {
+            self.status_message = format!("{} | {}", self.status_message, frozen_left_text(&frozen));
+        }
+        self.steamcmd.left_frozen = frozen;
         self.run_steamcmd(crate::steamcmd::Job::new(&ids), move |dir, kill, tx, repaint| {
             crate::steamcmd::run_job(dir, &ids, mods_dir.as_deref(), kill, tx, repaint)
         });
+    }
+
+    /// Takes the frozen mods out of the Workshop items to download; returns their names.
+    fn take_out_frozen(&self, ids: &mut Vec<String>) -> Vec<String> {
+        let mut names = Vec::new();
+        for m in self.all_mods.iter().filter(|m| m.frozen) {
+            let id = changelog_id_of(m);
+            let before = ids.len();
+            ids.retain(|wanted| Some(wanted) != id.as_ref());
+            if ids.len() < before {
+                names.push(m.name.clone());
+            }
+        }
+        names
     }
 
     /// Runs `work` on a thread of its own; `job` in the window shows what it sends.
@@ -166,6 +197,10 @@ impl App {
         // What failed may be asked for again.
         self.workshop.requested.clear();
         self.status_message = status;
+        let frozen = std::mem::take(&mut self.steamcmd.left_frozen);
+        if !frozen.is_empty() {
+            self.status_message = format!("{} | {}", self.status_message, frozen_left_text(&frozen));
+        }
         // Just installed: from now on every "Download" goes through SteamCMD (Settings can
         // turn it off again).
         if std::mem::take(&mut self.steamcmd.fresh_install)
@@ -211,6 +246,15 @@ impl App {
     }
 }
 
+fn frozen_left_text(names: &[String]) -> String {
+    tr!(
+        "Заморожены и не скачаны: {}. Чтобы обновить, сначала разморозьте",
+        "Frozen, so not downloaded: {}. Unfreeze first to update",
+        "已冻结，未下载：{}。要更新请先解冻",
+        names.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +268,41 @@ mod tests {
         app.poll_steamcmd();
         assert!(!app.steamcmd_busy());
         assert!(matches!(app.steamcmd.job.unwrap().phase, Phase::Failed(_)));
+    }
+
+    #[test]
+    fn a_frozen_mod_is_never_downloaded_over() {
+        let root = std::env::temp_dir().join(format!("rwmm_frozen_job_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut app = App::build(None);
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        // One marked in the folder SteamCMD keeps it in, one a copy with a name of its own.
+        for (folder, id) in [("111", "111"), ("Mod (frozen)", "222"), ("333", "333")] {
+            let dir = root.join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let frozen = id != "333";
+            if frozen {
+                crate::freeze::mark_frozen(&dir, Some(id.into()), 1, false).unwrap();
+            }
+            app.all_mods.push(ModInfo {
+                package_id: format!("mod.{id}"),
+                name: format!("Mod {id}"),
+                dir_path: dir,
+                frozen,
+                ..Default::default()
+            });
+        }
+        app.rebuild_mod_index();
+        let ids = |list: &[&str]| list.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let mut wanted = ids(&["111", "222", "333", "444"]);
+        assert_eq!(app.take_out_frozen(&mut wanted), ["Mod 111", "Mod 222"]);
+        assert_eq!(wanted, ids(&["333", "444"]));
+
+        app.start_steamcmd_job(ids(&["222", "111"]));
+        assert!(!app.steamcmd_busy() && app.steamcmd.job.is_none(), "nothing starts");
+        assert!(app.status_message.contains("Mod 111, Mod 222"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

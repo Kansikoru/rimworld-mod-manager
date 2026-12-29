@@ -5,6 +5,7 @@ use super::icons::*;
 use super::pack_view::{fold_row, mod_icon, row_end, row_name, wide_row, Icons, ModsAction};
 use super::theme::THEME;
 use super::view_content::lines;
+use crate::analyzer::suspect::{Failed, Suspect};
 use crate::analyzer::{generate_ai_diagnostic_prompt, ErrorSeverity, LogLevelFilter, LogReport, SystemCrashIssue};
 use crate::app::App;
 use crate::companion_report::CompanionReport;
@@ -161,9 +162,19 @@ pub fn render_analyzer_view(app: &mut App, ui: &mut Ui) {
                         if render_summary(app, ui) {
                             switch_to_optimizer = true;
                         }
+                        let mut turn_off = None;
                         if let Some(report) = app.analyzer.report.as_ref() {
                             ui.add_space(8.0);
-                            render_culprits(ui, t, report);
+                            if let Some(suspect) = &report.suspect {
+                                turn_off = suspect_card(app, ui, suspect);
+                                ui.add_space(8.0);
+                            }
+                            turn_off = render_culprits(app, ui, report).or(turn_off);
+                            ui.add_space(8.0);
+                            error_list(ui, t, report);
+                        }
+                        if let Some(id) = turn_off {
+                            app.ask_to_turn_off(&id);
                         }
                     }
                     Section::FullLog => {}
@@ -242,6 +253,8 @@ fn render_summary(app: &mut App, ui: &mut Ui) -> bool {
         ui.horizontal(|ui| {
             let (icon, color) = if report.has_hard_crash {
                 (ICON_STATUS_CRASH, THEME.accent_rose)
+            } else if report.only_warnings() {
+                (ICON_STATUS_OK, THEME.accent_emerald)
             } else if !report.culprits.is_empty() {
                 (ICON_STATUS_WARNING, THEME.accent_amber)
             } else if report.total_errors > 0 {
@@ -249,31 +262,12 @@ fn render_summary(app: &mut App, ui: &mut Ui) -> bool {
             } else {
                 (ICON_STATUS_OK, THEME.accent_emerald)
             };
-            let summary_text = if let Some(issue) = report.system_issue {
-                match issue {
-                    SystemCrashIssue::GpuReset => t.get(TranslationKey::CrashGpuResetTitle).to_string(),
-                    SystemCrashIssue::OutOfMemory => t.get(TranslationKey::CrashOomTitle).to_string(),
-                }
-            } else if report.has_hard_crash {
-                t.get(TranslationKey::CrashSummaryHardCrash)
-                    .replace("{}", &report.culprits.len().to_string())
-            } else if !report.culprits.is_empty() {
-                t.get(TranslationKey::CrashSummaryCulprits)
-                    .replace("{}", &report.culprits.len().to_string())
-            } else if report.total_errors > 0 {
-                t.get(TranslationKey::CrashSummaryErrorsOnly)
-                    .replace("{}", &report.total_errors.to_string())
-            } else {
-                t.get(TranslationKey::CrashSummaryClean).to_string()
-            };
+            let summary_text = crate::analyzer::summary_for(report, t.language());
             let mut file_stats = fmt(
                 t.get(TranslationKey::CrashFileStats),
-                &[
-                    &report.log_file_name,
-                    &report.total_lines.to_string(),
-                    &report.total_errors.to_string(),
-                ],
+                &[&report.log_file_name, &report.total_lines.to_string()],
             );
+            file_stats.push_str(&format!(" | {}", crate::analyzer::counts_text(report)));
             if let Some(load_time) = report.load_time_secs {
                 let dur_str = crate::load_time::format_duration(load_time);
                 file_stats.push_str(&format!(" • {}: {}", t.get(TranslationKey::LoadTimeTitle), dur_str));
@@ -293,8 +287,9 @@ fn render_summary(app: &mut App, ui: &mut Ui) -> bool {
             if (!report.culprits.is_empty() || report.total_errors > 0 || report.has_hard_crash)
                 && secondary_button_icon(ui, ICON_COPY, t.get(TranslationKey::CrashBtnCopyPrompt)).clicked()
             {
-                let prompt = generate_ai_diagnostic_prompt(report, t.language());
-                ui.ctx().copy_text(prompt);
+                if let Some(report) = app.report_to_share() {
+                    ui.ctx().copy_text(generate_ai_diagnostic_prompt(&report, t.language()));
+                }
             }
             save = secondary_button_icon(ui, ICON_SAVE, t.get(TranslationKey::AnalyzerSaveReport)).clicked();
             browse = secondary_button_icon(ui, ICON_FOLDER, t.get(TranslationKey::AnalyzerBrowseLog)).clicked();
@@ -326,8 +321,89 @@ fn render_summary(app: &mut App, ui: &mut Ui) -> bool {
     to_optimizer
 }
 
-/// The mods the log points at, then performance tips.
-fn render_culprits(ui: &mut Ui, t: I18n, report: &LogReport) {
+/// "Turn the mod off" for a mod that is on; for one that is off already, just that.
+fn turn_off_button(app: &App, ui: &mut Ui, id: &str, style: ButtonStyle) -> bool {
+    if !app.is_on(id) {
+        tag(ui, tr!("уже выключен", "off already", "已关闭"), THEME.text_muted);
+        return false;
+    }
+    styled_button(ui, None, tr!("Отключить мод", "Turn the mod off", "关闭该模组"), style)
+        .on_hover_text(tr!(
+            "Вместе с модами, которым он нужен. Сначала программа покажет, с какими",
+            "Together with the mods that need it. The app shows which ones first",
+            "连同依赖它的模组一起关闭。程序会先列出这些模组"
+        ))
+        .clicked()
+}
+
+/// The mod most likely behind the failure, first on the page. Returns it when it is to be
+/// turned off.
+fn suspect_card(app: &App, ui: &mut Ui, suspect: &Suspect) -> Option<String> {
+    let mut turn_off = false;
+    full_card(ui, |ui| {
+        ui.horizontal(|ui| {
+            let serious = suspect.failed != Failed::Nothing;
+            let (icon, color) = if serious {
+                (ICON_STATUS_CRASH, THEME.accent_rose)
+            } else {
+                (ICON_STATUS_WARNING, THEME.accent_amber)
+            };
+            ui.add(svg_icon(icon, Vec2::splat(22.0), color));
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(suspect.failed.text())
+                        .color(color)
+                        .size(16.0)
+                        .strong(),
+                )
+                .wrap(),
+            );
+        });
+        ui.add_space(4.0);
+        wrapped(ui, &suspect.text(), THEME.text_primary);
+        for reason in &suspect.reasons {
+            wrapped(ui, &format!("• {reason}"), THEME.text_secondary);
+        }
+        ui.add_space(8.0);
+        turn_off = turn_off_button(app, ui, &suspect.package_id, ButtonStyle::Primary);
+        ui.add_space(4.0);
+        hint(
+            ui,
+            tr!(
+                "Это предположение по логу, программа может ошибаться. Если не помогло, включите мод обратно и попробуйте «Поиск сломанного мода».",
+                "This is a guess from the log and may be wrong. If it didn't help, turn the mod back on and try the broken mod search.",
+                "这是根据日志的推测，可能有误。如果没有帮助，请重新启用该模组并尝试查找损坏的模组。"
+            ),
+        );
+    });
+    turn_off.then(|| suspect.package_id.clone())
+}
+
+/// Every different error of the log, folded away: the cards above tell only of what the app knows.
+fn error_list(ui: &mut Ui, t: I18n, report: &LogReport) {
+    if report.errors.is_empty() {
+        return;
+    }
+    full_card(ui, |ui| {
+        let title = format!("{}: {}", t.get(TranslationKey::ReportErrorList), report.errors.len());
+        fold(ui, "analyzer_all_errors", &title, false, |ui| {
+            few_rows(ui, "analyzer_errors", 20, report.errors.len(), |ui, i| {
+                let error = &report.errors[i];
+                sunken(ui, |ui| {
+                    hint(ui, &error.label(t.language()));
+                    let text = egui::RichText::new(&error.text).color(THEME.text_secondary);
+                    ui.add(egui::Label::new(text.monospace().size(12.0)).wrap());
+                });
+                ui.add_space(4.0);
+            });
+        });
+    });
+}
+
+/// The mods the log points at, then performance tips. Returns the one to be turned off.
+fn render_culprits(app: &App, ui: &mut Ui, report: &LogReport) -> Option<String> {
+    let t = app.i18n;
+    let mut turn_off = None;
     for culprit in &report.culprits {
         full_card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -352,6 +428,25 @@ fn render_culprits(ui: &mut Ui, t: I18n, report: &LogReport) {
                     ui.add(egui::Label::new(text.monospace().size(12.0)).wrap());
                 });
             }
+            // Not for the game itself, nor for Harmony, which half of the mods stand on.
+            let id = culprit.package_id.as_deref();
+            let own = |id: &&str| !crate::models::is_protected_package_id(id) && *id != "brrainz.harmony";
+            if culprit.harmless() {
+                ui.add_space(6.0);
+                hint(
+                    ui,
+                    tr!(
+                        "Игра обошлась своей заменой. Это не мешает, мод отключать не нужно.",
+                        "The game used a replacement of its own. It does no harm; the mod can stay on.",
+                        "游戏已使用自带的替代项。这不影响游戏，无需关闭该模组。"
+                    ),
+                );
+            } else if let Some(id) = id.filter(own) {
+                ui.add_space(6.0);
+                if turn_off_button(app, ui, id, ButtonStyle::Secondary) {
+                    turn_off = Some(id.to_string());
+                }
+            }
         });
         ui.add_space(8.0);
     }
@@ -359,6 +454,7 @@ fn render_culprits(ui: &mut Ui, t: I18n, report: &LogReport) {
         group_title(ui, t.get(TranslationKey::AnalyzerPerfTitle));
         wrapped(ui, t.get(TranslationKey::AnalyzerPerfBody), THEME.text_secondary);
     });
+    turn_off
 }
 
 fn render_system_issue_card(ui: &mut Ui, t: I18n, issue: SystemCrashIssue, optimizer_available: bool) -> bool {
@@ -1180,9 +1276,64 @@ mod tests {
             ..Default::default()
         };
         let mut screen = Screen::new(420.0, 900.0, 1.5);
-        screen.draw(|ui| render_culprits(ui, App::default().i18n, &report));
+        screen.draw(|ui| {
+            render_culprits(&App::default(), ui, &report);
+        });
         assert_eq!(screen.unreadable(), [""; 0]);
         assert!(screen.shows("at Verse.Something"));
+    }
+
+    #[test]
+    fn the_suspect_goes_off_with_the_mods_that_need_it() {
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        let needs = |id: &str, needs: &[&str]| crate::models::ModInfo {
+            package_id: id.into(),
+            name: format!("Mod {id}"),
+            dependencies: needs.iter().map(|n| n.to_string()).collect(),
+            ..Default::default()
+        };
+        app.all_mods = vec![
+            needs("bad.mod", &[]),
+            needs("needs.bad", &["Bad.Mod"]),
+            needs("needs.both", &["needs.bad"]),
+            needs("other.mod", &[]),
+        ];
+        app.rebuild_mod_index();
+        let all = ["ludeon.rimworld", "bad.mod", "needs.bad", "needs.both", "other.mod"];
+        app.active_mods = all.map(String::from).to_vec();
+        let suspect = Suspect {
+            package_id: "Bad.Mod".into(),
+            name: "A bad mod with quite a long name of its own".into(),
+            failed: Failed::NewGame,
+            reasons: vec!["its objects were loaded broken: Some_Long_Name_Of_A_Gun, Another_Long_One +5".into()],
+        };
+        app.analyzer.report = Some(LogReport {
+            suspect: Some(suspect.clone()),
+            ..Default::default()
+        });
+        let button = tr!("Отключить мод", "Turn the mod off", "关闭该模组");
+        let mut asked = None;
+        for (width, scale) in [(420.0, 1.5), (1000.0, 1.0)] {
+            let mut screen = Screen::new(width, 700.0, scale);
+            screen.draw(|ui| asked = suspect_card(&app, ui, &suspect));
+            assert_eq!(screen.unreadable(), [""; 0], "{width}");
+            let at = screen.text(button).center();
+            screen.click(at, |ui| asked = suspect_card(&app, ui, &suspect).or(asked.take()));
+        }
+        assert_eq!(asked.as_deref(), Some("Bad.Mod"));
+        app.ask_to_turn_off("Bad.Mod");
+        let Some(crate::app::PendingQuestion::TurnOff(ids)) = app.pending_question.take() else {
+            panic!("no question");
+        };
+        assert_eq!(ids, ["bad.mod", "needs.bad", "needs.both"]);
+        assert_eq!(app.active_mods.len(), 5, "nothing before the answer");
+        app.turn_off(&ids);
+        assert_eq!(app.active_mods, ["ludeon.rimworld", "other.mod"]);
+        let mut screen = Screen::new(600.0, 700.0, 1.0);
+        screen.draw(|ui| asked = suspect_card(&app, ui, &suspect));
+        assert!(!screen.shows(button), "it is off already");
     }
 
     #[test]

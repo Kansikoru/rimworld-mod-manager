@@ -4,6 +4,7 @@ use eframe::egui::{self, ProgressBar, Ui, Vec2};
 
 use super::components::*;
 use super::icons::*;
+use super::pack_view::{mod_icon, row_name, wide_row, wide_row_height, Icons, ModsAction};
 use super::theme::{tint, THEME};
 use crate::app::App;
 use crate::game_install::GameEngine;
@@ -41,8 +42,7 @@ pub fn render_optimizer_view(app: &mut App, ui: &mut Ui) {
     });
 }
 
-/// Optimizer DDS stored the wrong way up for this game version (1.6 and 1.7 read DDS
-/// differently): flip them or roll them back.
+/// Optimizer DDS stored the wrong way up for the game: flip them or roll them back.
 fn orientation_card(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
     let version = app.steam_paths.game_major_minor().unwrap_or_else(|| "?".into());
@@ -104,10 +104,12 @@ fn options_card(app: &mut App, ui: &mut Ui) {
             (OptimizeScope::ActiveOnly, t.get(TranslationKey::OptScopeActive)),
             (OptimizeScope::SelectedOnly, t.get(TranslationKey::OptScopeSelected)),
         ];
-        let size = segmented_size(ui, &scopes);
-        control_row(ui, t.get(TranslationKey::OptScope), None, size, |ui| {
-            segmented(ui, &mut app.optimizer.scope, &scopes);
-        });
+        segmented(ui, &mut app.optimizer.scope, &scopes);
+        ui.add_space(8.0);
+        if app.optimizer.scope == OptimizeScope::SelectedOnly {
+            mods_to_pick(app, ui);
+            ui.add_space(12.0);
+        }
 
         let sizes = [
             (MaxTextureSize::NoLimit, t.get(TranslationKey::OptMaxSizeNoLimit)),
@@ -154,6 +156,138 @@ fn options_card(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// The mods with textures to compress, or the ones compressed already, to tick some of them.
+fn mods_to_pick(app: &mut App, ui: &mut Ui) {
+    app.refresh_texture_picker();
+    let of_list = |ready: bool| {
+        let mods = app.optimizer.picker.mods.iter().flatten();
+        mods.filter(|m| if ready { m.ready } else { m.to_convert } > 0).count()
+    };
+    let plain = tr!("Не сжаты: {}", "Not compressed: {}", "未压缩：{}", of_list(false));
+    let ready = tr!("Сжаты: {}", "Compressed: {}", "已压缩：{}", of_list(true));
+    let lists = [(false, plain.as_str()), (true, ready.as_str())];
+    let search_hint = tr!("Поиск модов", "Search mods", "搜索模组");
+    let beside = ui.available_width() - segmented_size(ui, &lists).x - 8.0;
+    let mut head = |ui: &mut Ui| {
+        let picker = &mut app.optimizer.picker;
+        if segmented(ui, &mut picker.show_ready, &lists) {
+            picker.picked.clear();
+        }
+        let width = if beside >= 160.0 { beside } else { ui.available_width() };
+        search_input_width(ui, &mut picker.query, search_hint, width.min(260.0));
+    };
+    if beside >= 160.0 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            head(ui);
+        });
+    } else {
+        ui.scope(head);
+    }
+    ui.add_space(4.0);
+
+    let picker = &app.optimizer.picker;
+    let query = picker.query.trim().to_lowercase();
+    let name = |id: &str| app.mod_display_name(id);
+    // The heaviest first: compressing them does the most.
+    let mut listed: Vec<(String, usize)> = (picker.mods.iter().flatten())
+        .map(|m| (m.id.clone(), picker.count(m)))
+        .filter(|(id, count)| *count > 0 && (id.contains(&query) || name(id).to_lowercase().contains(&query)))
+        .collect();
+    listed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut clicked = None;
+    let mut icons = Icons::new();
+    // The list scrolls inside the page: never so tall that it fills a low window.
+    let height = (ui.ctx().content_rect().height() * 0.45).clamp(120.0, 420.0);
+    sunken(ui, |ui| {
+        if listed.is_empty() {
+            let text = match &picker.mods {
+                None => tr!("Считаю текстуры...", "Counting textures...", "正在统计纹理..."),
+                Some(_) if !query.is_empty() => tr!("Ничего не найдено", "Nothing found", "未找到"),
+                Some(_) if picker.show_ready => tr!(
+                    "Сжатых модов пока нет",
+                    "No mods are compressed yet",
+                    "还没有已压缩的模组"
+                ),
+                Some(_) => tr!(
+                    "Сжимать больше нечего",
+                    "Nothing left to compress",
+                    "没有需要压缩的模组"
+                ),
+            };
+            return hint(ui, text);
+        }
+        ui.spacing_mut().item_spacing.y = 2.0;
+        egui::ScrollArea::vertical()
+            .id_salt("optimizer_pick_scroll")
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show_rows(ui, wide_row_height(ui), listed.len(), |ui, rows| {
+                for (id, count) in &listed[rows] {
+                    let mut on = picker.picked.contains(id);
+                    let mut ticked = false;
+                    let row = wide_row(
+                        ui,
+                        on,
+                        egui::Sense::click(),
+                        |ui| {
+                            let text = tr!("{} шт.", "{} files", "{} 个", count);
+                            ui.label(egui::RichText::new(text).color(THEME.text_muted).size(12.0))
+                                .on_hover_text(tr!("Текстур", "Textures", "纹理"));
+                        },
+                        |ui| {
+                            ticked = ui.checkbox(&mut on, "").changed();
+                            if let Some(m) = app.find_mod(id) {
+                                mod_icon(app, ui, m, &mut icons);
+                            }
+                            row_name(ui, &name(id), THEME.text_primary);
+                        },
+                    );
+                    if row.clicked() || ticked {
+                        clicked = Some(id.clone());
+                    }
+                }
+            });
+    });
+    ModsAction::LoadIcons(icons).run(app);
+
+    let picker = &mut app.optimizer.picker;
+    if let Some(id) = clicked {
+        if !picker.picked.remove(&id) {
+            picker.picked.insert(id);
+        }
+    }
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        let (mods, textures) = picker.picked_count();
+        let text = tr!(
+            "Выбрано модов: {}, текстур: {}",
+            "Mods picked: {}, textures: {}",
+            "已选模组：{}，纹理：{}",
+            mods,
+            textures
+        );
+        // Only what is in the list now: a search picks a whole series of mods at once.
+        let all_on = listed.iter().all(|(id, _)| picker.picked.contains(id));
+        let all = tr!("Выбрать все", "Pick all", "全选");
+        if small_button_if(ui, !all_on, all, ButtonStyle::Secondary).clicked() {
+            picker.picked.extend(listed.into_iter().map(|(id, _)| id));
+        }
+        let none = tr!("Снять выбор", "Clear", "清除选择");
+        if small_button_if(ui, mods > 0, none, ButtonStyle::Secondary).clicked() {
+            picker.picked.clear();
+        }
+        // After the buttons: a line of text drawn first would stand above their middle.
+        let text = egui::RichText::new(text).color(THEME.text_secondary).size(12.0);
+        ui.add(egui::Label::new(text).extend());
+        if picker.counting() {
+            ui.spinner();
+        }
+    });
+}
+
 fn buttons(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
     ui.horizontal_wrapped(|ui| {
@@ -166,25 +300,28 @@ fn buttons(app: &mut App, ui: &mut Ui) {
         }
         // Buttons are disabled while a scan/rollback runs in the background.
         let idle = !app.optimizer_busy();
-        let start = t.get(TranslationKey::OptBtnStart);
-        if button_if(ui, idle, Some(ICON_ROCKET), start, ButtonStyle::Primary).clicked() {
-            app.start_texture_optimization();
+        let picking = app.optimizer.scope == OptimizeScope::SelectedOnly;
+        let any = !picking || !app.optimizer.picker.picked.is_empty();
+        let ready_shown = picking && app.optimizer.picker.show_ready;
+        // Mods compressed already are only made again when that is asked for.
+        if !ready_shown || app.optimizer.force {
+            let start = t.get(TranslationKey::OptBtnStart);
+            if button_if(ui, idle && any, Some(ICON_ROCKET), start, ButtonStyle::Primary).clicked() {
+                app.start_texture_optimization();
+            }
         }
         let style = ButtonStyle::Secondary;
-        let scan = t.get(TranslationKey::OptBtnScan);
-        if button_if(ui, idle, Some(ICON_SEARCH), scan, style).clicked() {
-            app.scan_texture_counts();
-        }
-        // With "Selected mod" chosen, rollback undoes only that mod (O1).
-        if app.optimizer.scope == OptimizeScope::SelectedOnly {
+        if picking {
+            // The list has the numbers of a scan; its other half is what can be rolled back.
             let rollback = t.get(TranslationKey::OptBtnRollbackSelected);
-            if button_if(ui, idle, Some(ICON_UNDO), rollback, style)
-                .on_hover_text(t.get(TranslationKey::OptBtnRollbackSelectedHint))
-                .clicked()
-            {
-                app.rollback_selected_mod_textures();
+            if ready_shown && button_if(ui, idle && any, Some(ICON_UNDO), rollback, style).clicked() {
+                app.rollback_picked_textures();
             }
         } else {
+            let scan = t.get(TranslationKey::OptBtnScan);
+            if button_if(ui, idle, Some(ICON_SEARCH), scan, style).clicked() {
+                app.scan_texture_counts();
+            }
             let rollback = t.get(TranslationKey::OptBtnRollback);
             if button_if(ui, idle, Some(ICON_UNDO), rollback, style).clicked() {
                 app.rollback_textures();
@@ -264,10 +401,8 @@ mod tests {
             assert_eq!(screen.unreadable(), Vec::<String>::new(), "{width} {text_scale}");
             screen.text(app.i18n.get(TranslationKey::OptBtnCancel));
             // Next to a wide control the text would be a thin column: it stands under it then.
-            for text in [TranslationKey::OptScope, TranslationKey::OptMaxSizeHint] {
-                let size = screen.text(app.i18n.get(text)).size();
-                assert!(size.x > size.y * 3.0, "{width} {text_scale} {size:?}");
-            }
+            let size = screen.text(app.i18n.get(TranslationKey::OptMaxSizeHint)).size();
+            assert!(size.x > size.y * 3.0, "{width} {text_scale} {size:?}");
 
             let scope = screen.text(app.i18n.get(TranslationKey::OptScopeActive)).center();
             screen.click(scope, |ui| render_optimizer_view(&mut app, ui));
@@ -279,5 +414,113 @@ mod tests {
             app.optimizer.max_size = MaxTextureSize::NoLimit;
         }
         assert!(app.optimizer.is_running && app.optimizer.wrong_orientation == 3);
+    }
+
+    #[test]
+    fn mods_are_picked_on_the_tab_itself() {
+        let dir = std::env::temp_dir().join(format!("rwmm_picker_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        // Two textures, one, and only one too small to be compressed.
+        for (id, sides) in [
+            ("pick.two", vec![64, 128]),
+            ("Pick.One", vec![64]),
+            ("pick.small", vec![16]),
+        ] {
+            let textures = dir.join(id).join("Textures").join("Things");
+            std::fs::create_dir_all(&textures).unwrap();
+            for side in sides {
+                let file = textures.join(format!("{side}.png"));
+                image::RgbaImage::new(side, side).save(file).unwrap();
+            }
+            app.all_mods.push(crate::models::ModInfo {
+                package_id: id.into(),
+                name: format!("Name of {id}, {}", "a long one ".repeat(8)),
+                dir_path: dir.join(id),
+                ..Default::default()
+            });
+        }
+        app.rebuild_mod_index();
+        app.selected_mod_id = Some("pick.two".into());
+        app.optimizer.scope = OptimizeScope::SelectedOnly;
+        let page = render_optimizer_view;
+        Screen::new(800.0, 900.0, 1.0).draw(|ui| page(&mut app, ui));
+        while app.optimizer.picker.mods.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.poll_texture_picker();
+        }
+        for (width, height, text_scale) in [
+            (576.0, 500.0, 1.0),
+            (576.0, 900.0, 1.5),
+            (800.0, 600.0, 1.0),
+            (2560.0, 1440.0, 1.0),
+        ] {
+            app.optimizer.picker.picked.clear();
+            let mut screen = Screen::new(width, height, text_scale);
+            screen.draw(|ui| page(&mut app, ui));
+            assert_eq!(screen.unreadable(), Vec::<String>::new(), "{width} {text_scale}");
+            assert!(!screen.shows("Name of pick.small"));
+            let (two, one) = (screen.text("Name of pick.two"), screen.text("Name of Pick.One"));
+            assert!(two.top() < one.top(), "the heavier one first");
+            // By the name, then by the box itself.
+            screen.click(one.left_center() + Vec2::new(8.0, 0.0), |ui| page(&mut app, ui));
+            assert_eq!(app.optimizer.picker.picked_count(), (1, 1), "{width}");
+            screen.click(two.left_center() - Vec2::new(48.0, 0.0), |ui| page(&mut app, ui));
+            assert_eq!(app.optimizer.picker.picked_count(), (2, 3), "{width}");
+        }
+        // Not the mod selected on the Mods tab.
+        app.optimizer.picker.picked = ["pick.one".to_string()].into();
+        assert_eq!(app.optimizer_target_dirs(), [dir.join("Pick.One")]);
+        // A search keeps what is picked and "Pick all" adds what it finds.
+        app.optimizer.picker.query = "PICK.TWO".into();
+        let mut screen = Screen::new(1000.0, 900.0, 1.0);
+        screen.draw(|ui| page(&mut app, ui));
+        assert!(!screen.shows("Name of Pick.One"));
+        let all = screen.text(tr!("Выбрать все", "Pick all", "全选")).center();
+        screen.click(all, |ui| page(&mut app, ui));
+        assert_eq!(app.optimizer.picker.picked_count(), (2, 3));
+        // Nothing is compressed yet, so there is nothing to roll back.
+        let ready = screen
+            .text(&tr!("Сжаты: {}", "Compressed: {}", "已压缩：{}", 0))
+            .center();
+        screen.click(ready, |ui| page(&mut app, ui));
+        assert!(app.optimizer.picker.picked.is_empty());
+        assert!(screen.shows(app.i18n.get(TranslationKey::OptBtnRollbackSelected)));
+        assert!(!screen.shows(app.i18n.get(TranslationKey::OptBtnStart)));
+
+        // One of the two is compressed: it goes over to the other list, and back with a rollback.
+        let picker = &mut app.optimizer.picker;
+        (picker.show_ready, picker.picked) = (false, ["pick.one".to_string()].into());
+        picker.query.clear();
+        let counts = |app: &mut App, screen: &mut Screen| {
+            screen.draw(|ui| render_optimizer_view(app, ui));
+            while app.optimizer.picker.counting() {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                app.poll_texture_picker();
+            }
+            let mods = app.optimizer.picker.mods.iter().flatten();
+            let mut counts: Vec<_> = mods.map(|m| (m.id.clone(), m.to_convert, m.ready)).collect();
+            counts.sort();
+            counts
+        };
+        app.start_texture_optimization();
+        while app.optimizer.is_running {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            app.poll_optimizer_run();
+        }
+        let two = ("pick.two".to_string(), 2, 0);
+        assert_eq!(counts(&mut app, &mut screen), [("pick.one".into(), 0, 1), two.clone()]);
+        assert!(app.optimizer.picker.picked.is_empty(), "nothing left to compress in it");
+        app.optimizer.picker.show_ready = true;
+        app.optimizer.picker.picked = ["pick.one".to_string()].into();
+        app.rollback_picked_textures();
+        let rx = app.optimizer.rollback_rx.take().unwrap();
+        assert_eq!(rx.recv().unwrap().removed, 1);
+        app.toggle_optimizer_ignore("pick.two");
+        assert_eq!(counts(&mut app, &mut screen), [("pick.one".into(), 1, 0)]);
+        app.toggle_optimizer_ignore("pick.two");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

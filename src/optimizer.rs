@@ -162,8 +162,7 @@ fn walk_mod_textures(mod_dir: &Path) -> impl Iterator<Item = PathBuf> {
 /// Options for converting one texture.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConvertOptions {
-    /// Store the picture flipped vertically: needed on RimWorld 1.7, which draws DDS upside
-    /// down; not on 1.6 (like ToDDS). Chosen from the game version, see `engine_wants_flipped`.
+    /// Store the picture flipped vertically, see `GAME_READS_FLIPPED`.
     pub flip_vertical: bool,
     /// Maximum texture side (width or height). Larger textures are downscaled preserving
     /// aspect ratio (and rounded to multiples of 4 for block compression).
@@ -357,11 +356,10 @@ impl ManifestEntry {
     }
 }
 
-/// RimWorld 1.6 reads DDS the same way up as the PNG; 1.7 (Waylith) draws them upside down,
-/// so on 1.7 the picture has to be stored flipped.
-pub fn engine_wants_flipped(engine: crate::game_install::GameEngine) -> bool {
-    engine == crate::game_install::GameEngine::Waylith
-}
+/// Every RimWorld shows a DDS bottom row first, so the picture has to be stored flipped:
+/// 1.6 hands the data to Unity as it is (`ModDdsLoader`), 1.7 does the same, ToDDS (`-vf`)
+/// and the mod authors' own DDS are stored this way too.
+pub const GAME_READS_FLIPPED: bool = true;
 
 /// "size:hash" of what a file has in it (FNV-1a), whenever it was written.
 fn content_fingerprint(path: &Path) -> Option<String> {
@@ -479,7 +477,7 @@ pub struct TexturePlan {
     pub same_name: usize,
 }
 
-/// `want_flipped`: the way up the installed game needs (see `engine_wants_flipped`); our DDS
+/// `want_flipped`: the way up the installed game needs (see `GAME_READS_FLIPPED`); our DDS
 /// stored the other way up are re-encoded like stale ones.
 pub fn plan_textures(
     mod_dirs: &[PathBuf],
@@ -534,7 +532,7 @@ pub fn plan_textures(
 }
 
 /// How many DDS files from the manifest are on disk and stored the wrong way up for the
-/// installed game (e.g. made for 1.6, now played on 1.7).
+/// game (made by a version up to 2.2.9 for RimWorld 1.6).
 pub fn count_wrong_orientation(manifest: &Path, want_flipped: bool) -> usize {
     manifest_index(read_manifest(manifest))
         .values()
@@ -1341,6 +1339,47 @@ pub fn texture_summary_async(
     });
 }
 
+/// The textures of one mod, for picking mods on the Optimizer tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModTextures {
+    /// Lowercase package ID.
+    pub id: String,
+    /// A run would compress these: the ones that stay PNG for their size are not among them.
+    pub to_convert: usize,
+    /// Compressed by the program already.
+    pub ready: usize,
+}
+
+/// Counts the textures of each mod (`id`, folder), leaving out the mods with nothing to
+/// compress or roll back. Reads the header of every picture still to be compressed.
+pub fn textures_by_mod(mods: &[(String, PathBuf)], want_max_size: Option<u32>) -> Vec<ModTextures> {
+    let manifest = manifest_index(read_manifest(&manifest_path()));
+    // Any DDS of ours can be rolled back, one that is out of date, too.
+    let mut ours: Vec<String> = manifest
+        .par_iter()
+        .filter(|(_, entry)| entry.dds.is_file())
+        .map(|(key, _)| key.replace('/', "\\"))
+        .collect();
+    ours.par_sort_unstable();
+    mods.par_iter()
+        .map(|(id, dir)| {
+            let dirs = std::slice::from_ref(dir);
+            let plan = plan_textures(dirs, false, GAME_READS_FLIPPED, want_max_size, &manifest);
+            let compressed = |p: &&PathBuf| compressed_pixels_with_limit(p, want_max_size).0 > 0;
+            ModTextures {
+                id: id.clone(),
+                to_convert: plan.to_convert.par_iter().filter(compressed).count(),
+                ready: {
+                    let folder = dir_prefix(dir);
+                    let first = ours.partition_point(|key| *key < folder);
+                    ours[first..].iter().take_while(|key| key.starts_with(&folder)).count()
+                },
+            }
+        })
+        .filter(|m| m.to_convert + m.ready > 0)
+        .collect()
+}
+
 // V2: VRAM Detection & Memory Check
 /// Report on active mod texture VRAM usage vs GPU capacity (V2).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -2044,7 +2083,7 @@ mod tests {
             ],
         )
         .unwrap();
-        // On 1.7 the old (unflipped) one is wrong, on 1.6 the flipped one; missing files don't count.
+        // Only the ones stored the other way up count, and not the missing files.
         assert_eq!(count_wrong_orientation(&manifest, true), 1);
         assert_eq!(count_wrong_orientation(&manifest, false), 1);
         assert_eq!(count_wrong_orientation(&dir.join("missing.tsv"), true), 0);
@@ -2807,14 +2846,14 @@ mod tests {
             "force re-encodes ours, never the author's DDS"
         );
 
-        // On 1.7 the fresh but unflipped DDS is the wrong way up: re-encoded too.
-        let on_waylith = plan_textures(&[dir.join("Mod")], false, true, None, &manifest);
+        // The fresh but unflipped DDS is the wrong way up for the game: re-encoded too.
+        let for_game = plan_textures(&[dir.join("Mod")], false, GAME_READS_FLIPPED, None, &manifest);
         assert_eq!(
-            on_waylith.to_convert.len(),
+            for_game.to_convert.len(),
             3,
             "wrong-way-up ours are redone, the author's DDS still never"
         );
-        assert_eq!(on_waylith.up_to_date, 0);
+        assert_eq!(for_game.up_to_date, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

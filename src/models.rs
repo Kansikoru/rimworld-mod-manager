@@ -283,6 +283,15 @@ impl TranslationTargetLang {
         }
     }
 
+    /// The name of the game's language folder.
+    pub fn game_folder(&self) -> &'static str {
+        match self {
+            Self::Zh => "ChineseSimplified",
+            Self::PtBr => "PortugueseBrazilian",
+            _ => self.search_suffix(),
+        }
+    }
+
     /// English name, added to Workshop searches ("Dubs Bad Hygiene Japanese").
     pub fn search_suffix(&self) -> &'static str {
         match self {

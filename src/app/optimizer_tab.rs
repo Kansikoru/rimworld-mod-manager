@@ -2,9 +2,48 @@
 
 use super::*;
 
+/// The mods to pick from when only some are to be compressed.
+#[derive(Default)]
+pub struct TexturePicker {
+    /// Mods with textures to compress or to roll back; `None` before the first count.
+    pub mods: Option<Vec<crate::optimizer::ModTextures>>,
+    /// Lowercase package IDs of the ticked ones.
+    pub picked: std::collections::HashSet<String>,
+    /// The mods compressed already are shown, to roll them back.
+    pub show_ready: bool,
+    pub query: String,
+    /// The mods or their textures have changed since the count.
+    pub(super) stale: bool,
+    /// The size limit of the count: another one changes which textures are compressed.
+    counted_for: crate::optimizer::MaxTextureSize,
+    rx: Option<Receiver<Vec<crate::optimizer::ModTextures>>>,
+}
+
+impl TexturePicker {
+    pub fn counting(&self) -> bool {
+        self.rx.is_some()
+    }
+
+    /// Textures of `m` in the list shown now.
+    pub fn count(&self, m: &crate::optimizer::ModTextures) -> usize {
+        if self.show_ready {
+            m.ready
+        } else {
+            m.to_convert
+        }
+    }
+
+    /// The ticked mods and their textures.
+    pub fn picked_count(&self) -> (usize, usize) {
+        let mods = self.mods.iter().flatten().filter(|m| self.picked.contains(&m.id));
+        mods.fold((0, 0), |(n, textures), m| (n + 1, textures + self.count(m)))
+    }
+}
+
 /// State of the Optimizer tab and the VRAM check.
 pub struct OptimizerState {
     pub scope: OptimizeScope,
+    pub picker: TexturePicker,
     pub max_size: crate::optimizer::MaxTextureSize,
     pub force: bool,
     pub delete_source: bool,
@@ -58,6 +97,7 @@ impl App {
         } else {
             self.optimizer.ignore_list.insert(lower);
         }
+        self.optimizer.picker.stale = true;
 
         {
             let ignore_path = crate::game_install::manager_data_dir().join("optimizer_ignore.txt");
@@ -73,11 +113,10 @@ impl App {
         }
     }
 
-    /// Mod folders for the chosen scope (All / Active / Selected), without Core/DLC,
+    /// Mod folders for the chosen scope (all, active or the ticked ones), without Core/DLC,
     /// the blacklist and the user's ignore list. Used by both "Start" and "Scan" (R7).
-    pub(super) fn optimizer_target_dirs(&self) -> Vec<PathBuf> {
+    pub(crate) fn optimizer_target_dirs(&self) -> Vec<PathBuf> {
         let active: std::collections::HashSet<String> = self.active_mods.iter().map(|s| s.to_lowercase()).collect();
-        let selected = self.selected_mod_id.as_deref().map(str::to_lowercase);
         let mods: Vec<ModInfo> = self
             .optimizable_mods()
             .into_iter()
@@ -86,7 +125,7 @@ impl App {
                 match self.optimizer.scope {
                     OptimizeScope::AllInstalled => true,
                     OptimizeScope::ActiveOnly => active.contains(&id),
-                    OptimizeScope::SelectedOnly => selected.as_deref() == Some(id.as_str()),
+                    OptimizeScope::SelectedOnly => self.optimizer.picker.picked.contains(&id),
                 }
             })
             .collect();
@@ -121,9 +160,8 @@ impl App {
             dirs,
             self.optimizer.force,
             self.optimizer.delete_source,
-            // The side the installed game needs: flipped on 1.7, as the PNG on 1.6.
             ConvertOptions {
-                flip_vertical: crate::optimizer::engine_wants_flipped(self.steam_paths.engine),
+                flip_vertical: crate::optimizer::GAME_READS_FLIPPED,
                 max_size: self.optimizer.max_size.pixels(),
             },
             self.optimizer.threads,
@@ -178,12 +216,11 @@ impl App {
     }
 
     /// "Flip textures": compares every optimizer DDS that may be the wrong way up for the
-    /// installed game with its source and re-encodes the ones that are. Background, cancellable.
+    /// game with its source and re-encodes the ones that are. Background, cancellable.
     pub fn fix_texture_orientation(&mut self) {
         if self.optimizer_busy() {
             return;
         }
-        let want_flipped = crate::optimizer::engine_wants_flipped(self.steam_paths.engine);
         let (tx, rx) = channel();
         self.optimizer.orient_rx = Some(rx);
         self.optimizer.is_running = true;
@@ -193,7 +230,7 @@ impl App {
         self.optimizer.errors = 0;
         self.optimizer.current_file.clear();
         crate::optimizer::fix_orientation_async(
-            want_flipped,
+            crate::optimizer::GAME_READS_FLIPPED,
             self.optimizer.threads,
             tx,
             self.optimizer.stop_flag.clone(),
@@ -243,7 +280,7 @@ impl App {
     }
 
     /// Messages of a conversion run.
-    pub(super) fn poll_optimizer_run(&mut self) {
+    pub(crate) fn poll_optimizer_run(&mut self) {
         let Some(rx) = &self.optimizer.rx else { return };
         let (messages, lost) = drain(rx);
         let mut ended = false;
@@ -306,6 +343,7 @@ impl App {
         if ended {
             self.optimizer.rx = None;
             self.optimizer.is_running = false;
+            self.optimizer.picker.stale = true;
         }
     }
 
@@ -334,7 +372,7 @@ impl App {
         texture_summary_async(
             dirs,
             self.optimizer.force,
-            crate::optimizer::engine_wants_flipped(self.steam_paths.engine),
+            crate::optimizer::GAME_READS_FLIPPED,
             self.optimizer.max_size.pixels(),
             tx,
         );
@@ -357,23 +395,52 @@ impl App {
         self.status_message = tr!("Откат текстур...", "Rolling back textures...", "正在回滚纹理...").to_string();
     }
 
-    /// O1: rolls back only the mod selected on the Mods tab; other mods' DDS stay.
-    pub fn rollback_selected_mod_textures(&mut self) {
-        let t = self.i18n;
-        let Some(m) = self
-            .selected_mod_id
-            .as_deref()
-            .and_then(|id| self.find_mod(id))
-            .filter(|m| !self.is_official_mod(m))
-            .cloned()
-        else {
-            self.status_message = t.get(TranslationKey::OptRollbackPickMod).to_string();
-            return;
-        };
+    /// O1: rolls back only the mods ticked on the tab; other mods' DDS stay.
+    pub fn rollback_picked_textures(&mut self) {
         let (tx, rx) = channel();
-        rollback_dds_async(dirs_from_mods(std::slice::from_ref(&m)), true, tx);
+        rollback_dds_async(self.optimizer_target_dirs(), true, tx);
         self.optimizer.rollback_rx = Some(rx);
-        self.status_message = fmt(t.get(TranslationKey::OptRollbackOneRunning), &[&m.name]);
+        self.status_message = tr!("Откат текстур...", "Rolling back textures...", "正在回滚纹理...").to_string();
+    }
+
+    /// Counts the textures of every mod in the background when the list to pick from is on
+    /// screen and there is no count yet, or it is out of date.
+    pub fn refresh_texture_picker(&mut self) {
+        let max_size = self.optimizer.max_size;
+        let picker = &self.optimizer.picker;
+        let fresh = picker.mods.is_some() && !picker.stale && picker.counted_for == max_size;
+        if fresh || picker.counting() || self.optimizer_busy() || self.is_rescanning() {
+            return;
+        }
+        let mods: Vec<(String, PathBuf)> = self
+            .optimizable_mods()
+            .into_iter()
+            .map(|m| (m.package_id.to_lowercase(), m.dir_path))
+            .collect();
+        let rx = self.spawn_task(move || crate::optimizer::textures_by_mod(&mods, max_size.pixels()));
+        let picker = &mut self.optimizer.picker;
+        picker.rx = Some(rx);
+        picker.stale = false;
+        picker.counted_for = max_size;
+    }
+
+    pub(crate) fn poll_texture_picker(&mut self) {
+        let picker = &mut self.optimizer.picker;
+        match take_finished(&mut picker.rx) {
+            Some(Ok(mods)) => {
+                // Done in the meantime, or gone: nothing to tick any more.
+                let show_ready = picker.show_ready;
+                let left = |m: &&crate::optimizer::ModTextures| if show_ready { m.ready } else { m.to_convert } > 0;
+                let ids: std::collections::HashSet<_> = mods.iter().filter(left).map(|m| m.id.as_str()).collect();
+                picker.picked.retain(|id| ids.contains(id.as_str()));
+                picker.mods = Some(mods);
+            }
+            Some(Err(TaskLost)) => {
+                picker.mods.get_or_insert_default();
+                self.status_message = task_lost();
+            }
+            None => {}
+        }
     }
 
     /// Whether a background optimizer task (scan, rollback, conversion) is running.
@@ -387,6 +454,7 @@ impl App {
 
     pub(super) fn poll_optimizer_tasks(&mut self) {
         self.poll_orientation_fix();
+        self.poll_texture_picker();
         match take_finished(&mut self.optimizer.scan_rx) {
             Some(Ok(s)) => {
                 self.status_message = tr!(
@@ -407,7 +475,7 @@ impl App {
                 // itself there, so DDS only speed up loading.
                 if s.pixels > 0 {
                     let mb = |b: u64| (b as f64 / 1_048_576.0).round().to_string();
-                    if !crate::optimizer::engine_wants_flipped(self.steam_paths.engine) {
+                    if self.steam_paths.engine != crate::game_install::GameEngine::Waylith {
                         let (plain, dds) = s.vram_estimate();
                         self.status_message.push_str(&fmt(
                             self.i18n.get(TranslationKey::OptVramEstimate),

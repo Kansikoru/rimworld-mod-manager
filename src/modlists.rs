@@ -31,6 +31,18 @@ impl ModList {
     pub fn mods(&self) -> impl Iterator<Item = ListedMod<'_>> {
         listed_mods(&self.ids, &self.names, &self.steam_ids)
     }
+
+    /// Takes the mods `ids` (lower case) out of the list in memory; the file stays as it is.
+    pub fn remove(&mut self, ids: &std::collections::HashSet<String>) {
+        for i in (0..self.ids.len()).rev() {
+            if ids.contains(&self.ids[i].to_lowercase()) {
+                self.ids.remove(i);
+                if i < self.names.len() {
+                    self.names.remove(i);
+                }
+            }
+        }
+    }
 }
 
 /// A mod as the file of a modpack or a save names it.

@@ -246,6 +246,13 @@ pub fn classes_of(m: &ModInfo, active: &HashSet<String>, game_version: Option<&s
     out
 }
 
+/// The def files the game loads from a mod.
+pub fn def_files(m: &ModInfo, active: &HashSet<String>, game_version: Option<&str>) -> Vec<PathBuf> {
+    let folders = crate::optimizer::mod_load_folders(&m.dir_path, game_version, Some(active));
+    let files = folders.iter().flat_map(|folder| files_of(folder, 1));
+    files.map(|(path, _)| path).collect()
+}
+
 /// Forgets the files of mods that aren't installed any more.
 pub fn forget_gone(cache: &mut ContentCache, mods: &[ModInfo]) -> bool {
     let dirs: HashSet<&Path> = mods.iter().map(|m| m.dir_path.as_path()).collect();

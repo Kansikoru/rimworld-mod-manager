@@ -23,6 +23,8 @@ pub struct Overlap {
     /// One of the two names the other in its `About.xml` (a dependency, load after or before
     /// it): most likely it is made to change that mod.
     pub intended: bool,
+    /// A translation for another version of the game covers the mod it translates.
+    pub outdated: bool,
 }
 
 impl Overlap {
@@ -40,7 +42,7 @@ impl Overlap {
 /// `mods`: the active mods in load order; `contents[i]` is what the game loads from `mods[i]`.
 /// What is the same in both mods isn't a difference and is left out. Changes of the game's own
 /// defs aren't listed: that is what mods are for. The biggest overlaps come first.
-pub fn find(mods: &[&ModInfo], contents: &[Arc<ModContent>]) -> Vec<Overlap> {
+pub fn find(mods: &[&ModInfo], contents: &[Arc<ModContent>], version: Option<&str>) -> Vec<Overlap> {
     let active: HashSet<String> = mods.iter().map(|m| plain_id(&m.package_id)).collect();
     let names: HashSet<String> = mods.iter().map(|m| m.name.clone()).collect();
     let ours = |m: &ModInfo| !plain_id(&m.package_id).starts_with("ludeon.rimworld");
@@ -98,6 +100,11 @@ pub fn find(mods: &[&ModInfo], contents: &[Arc<ModContent>]) -> Vec<Overlap> {
             .parent_package_id
             .as_deref()
             .is_some_and(|p| p.eq_ignore_ascii_case(&l.package_id));
+        // A translation has no business changing objects. One made for an older version of the
+        // game brings that version's objects back over the mod's new ones.
+        o.outdated = (w.is_translation_mod || w.translation_of.is_some())
+            && crate::version_check::supports_version(w, version) == Some(false);
+        o.intended &= !o.outdated;
     }
     out.sort_by_key(|o| (o.intended, std::cmp::Reverse(o.count()), o.winner, o.loser));
     out
@@ -141,7 +148,7 @@ mod tests {
             let star = if o.intended { "*" } else { "" };
             format!("{w}>{l}{star} {}", o.lines().join("; "))
         };
-        find(&infos, &contents).iter().map(line).collect()
+        find(&infos, &contents, Some("1.6")).iter().map(line).collect()
     }
 
     #[test]
@@ -184,6 +191,36 @@ mod tests {
         assert_eq!(found(&[upper, a_mod("b", &[], "", &find("A"))]), ["b>a p"]);
     }
 
+    #[test]
+    fn an_old_translation_over_its_mod_is_not_on_purpose() {
+        let content = |text: &str| {
+            Arc::new(ModContent {
+                defs: parse_defs(&format!(
+                    "<Defs><ThingDef><defName>A</defName><x>{text}</x></ThingDef></Defs>"
+                )),
+                ..Default::default()
+            })
+        };
+        let original = ModInfo {
+            package_id: "race".into(),
+            ..Default::default()
+        };
+        let words = |version: &str| ModInfo {
+            package_id: "race.ru".into(),
+            is_translation_mod: true,
+            parent_package_id: Some("race".into()),
+            supported_versions: vec![version.into()],
+            ..Default::default()
+        };
+        let contents = [content("new"), content("old")];
+        let over = |version: &str| {
+            let o = find(&[&original, &words(version)], &contents, Some("1.6")).remove(0);
+            (o.intended, o.outdated)
+        };
+        assert_eq!(over("1.6"), (true, false));
+        assert_eq!(over("1.4"), (false, true));
+    }
+
     /// The mods of this computer, all on (run by hand:
     /// `RWMM_REAL_DATA=1 cargo test --release live_overrides -- --ignored --nocapture`).
     #[test]
@@ -206,7 +243,7 @@ mod tests {
         let (contents, _) = crate::mod_content::read_mods(&mods, &active, version, &mut cache);
         let infos: Vec<&ModInfo> = mods.iter().collect();
         let started = std::time::Instant::now();
-        let all = find(&infos, &contents);
+        let all = find(&infos, &contents, Some("1.6"));
         let intended = all.iter().filter(|o| o.intended).count();
         println!(
             "{} overlaps, {intended} intended, in {:?}",

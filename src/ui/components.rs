@@ -234,6 +234,11 @@ pub fn small_button_if(ui: &mut Ui, enabled: bool, text: &str, style: ButtonStyl
     styled_button_sized(ui, None, text, style, 24.0, 8.0, enabled)
 }
 
+/// A button in a row of chips, as tall as they are.
+pub fn chip_button(ui: &mut Ui, enabled: bool, text: &str) -> Response {
+    styled_button_sized(ui, None, text, ButtonStyle::Secondary, 28.0, 10.0, enabled)
+}
+
 /// Width a `styled_button` takes (icon-only when `text` is empty).
 pub fn styled_button_width(ui: &Ui, has_icon: bool, text: &str) -> f32 {
     let text_w = if text.is_empty() {

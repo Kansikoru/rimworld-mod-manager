@@ -1,0 +1,7 @@
+# The fast code of `fxtranslate` (translating mods) with Microsoft's compiler: see
+# third_party/gemmology/gemmology.h. Without it the translator is several times slower.
+[env]
+GEMMOLOGY_DIR = { value = "third_party/gemmology", relative = true }
+CXXFLAGS_x86_64_pc_windows_msvc = "/arch:AVX2"
+# macOS: what the program asks for anyway (Info.plist). The library needs 10.15.
+MACOSX_DEPLOYMENT_TARGET = "11.0"

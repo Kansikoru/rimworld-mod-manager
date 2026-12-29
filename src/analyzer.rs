@@ -7,11 +7,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+pub mod suspect;
+
 /// Severity level of a detected crash or issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorSeverity {
     Warning,
-    MissingDependency,
     /// ERROR entry whose stack trace points into a mod (RimWorld 1.7 log format).
     ModError,
     BrokenTexture,
@@ -32,7 +33,6 @@ impl ErrorSeverity {
             ErrorSeverity::InstantiationError => TranslationKey::SevInstantiation,
             ErrorSeverity::CrossReferenceError => TranslationKey::SevCrossReference,
             ErrorSeverity::BrokenTexture => TranslationKey::SevBrokenTexture,
-            ErrorSeverity::MissingDependency => TranslationKey::SevMissingDependency,
             ErrorSeverity::ModError => TranslationKey::SevModError,
             ErrorSeverity::Warning => TranslationKey::SevWarning,
         };
@@ -47,7 +47,6 @@ impl ErrorSeverity {
             ErrorSeverity::InstantiationError => ([185, 105, 35], [255, 255, 255]),
             ErrorSeverity::CrossReferenceError => ([175, 120, 25], [255, 255, 255]),
             ErrorSeverity::BrokenTexture => ([165, 80, 50], [255, 255, 255]),
-            ErrorSeverity::MissingDependency => ([155, 125, 20], [255, 255, 255]),
             ErrorSeverity::ModError => ([170, 100, 30], [255, 255, 255]),
             ErrorSeverity::Warning => ([80, 85, 95], [230, 230, 235]),
         }
@@ -64,6 +63,13 @@ pub struct CrashCulprit {
     pub explanation: String,
     pub stack_trace_excerpt: String,
     pub occurrences: usize,
+}
+
+impl CrashCulprit {
+    /// The game put something of its own in place of what is missing: nothing is broken by it.
+    pub fn harmless(&self) -> bool {
+        self.stack_trace_excerpt.contains("(using undefined")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,17 +109,112 @@ pub struct LogReport {
     /// The log's last lines before the crash (empty without a crash): for "Copy for AI",
     /// which needs the log itself when no mod could be blamed.
     pub crash_excerpt: String,
-    /// The last different errors in the log, each with a few lines after it.
-    pub recent_errors: Vec<String>,
+    /// Of them, what the game got over by itself.
+    pub warnings: usize,
+    /// Remarks on mods' `About.xml` (no link to download a dependency from). They are about every
+    /// mod on disk and break nothing.
+    pub about_notes: usize,
+    /// For a report to be read elsewhere: the game's version, how many mods are on, who overrides
+    /// whom.
+    pub notes: Vec<String>,
+    /// Every different error in the log, the ones that matter most first.
+    pub errors: Vec<LogError>,
     /// Loading time of each mod, when the game ran with verbose logging (`load_profile`).
     pub load_profile: Option<crate::load_profile::LoadProfile>,
+    /// What the game could not do, when the log tells.
+    pub failure: Option<suspect::Failure>,
+    /// The mod most likely behind it (`suspect::find`).
+    pub suspect: Option<suspect::Suspect>,
+}
+
+impl LogReport {
+    /// The game ran, and got over all it complained about by itself.
+    pub fn only_warnings(&self) -> bool {
+        let failed = self.has_hard_crash || self.system_issue.is_some() || self.failure.is_some();
+        !failed && self.warnings > 0 && self.warnings == self.total_errors
+    }
 }
 
 /// Lines in a log excerpt at most, and characters per line.
 const EXCERPT_LINES: usize = 40;
 const EXCERPT_LINE_CHARS: usize = 300;
-/// Errors kept for "Copy for AI".
-const RECENT_ERRORS: usize = 5;
+/// Lines of one error at most, and errors in "Copy for AI" and in a saved report.
+const ERROR_LINES: usize = 20;
+const SHOWN_ERRORS: usize = 25;
+
+/// How much an error matters: the first ones are causes, the last ones are noise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ErrorKind {
+    /// Code that isn't there: a mod made for another version of the game or of a library.
+    MissingCode,
+    Harmony,
+    Exception,
+    /// A file or an object the game could not read or put together.
+    BrokenFile,
+    MissingObject,
+    /// The game went on with something of its own, or only remarks on a file.
+    Warning,
+}
+
+impl ErrorKind {
+    fn of(text: &str) -> Self {
+        let has = |names: &[&str]| names.iter().any(|name| text.contains(name));
+        if has(&["Prepatcher Error", "HarmonyLib"]) {
+            Self::Harmony
+        } else if has(&[
+            "MissingMethodException",
+            "TypeLoadException",
+            "MissingFieldException",
+            "Method not found",
+        ]) {
+            Self::MissingCode
+        } else if has(&[
+            "Exception loading def",
+            "Could not find parent node",
+            "has null thingClass",
+        ]) {
+            Self::BrokenFile
+        } else if has(&["(using undefined", "Failed to resolve text"])
+            || text.starts_with("Config error in ")
+            || text.starts_with("XML error")
+        {
+            Self::Warning
+        } else if has(&[
+            "Could not resolve cross-reference",
+            "Could not load ",
+            "Failed to load texture",
+        ]) {
+            Self::MissingObject
+        } else {
+            Self::Exception
+        }
+    }
+}
+
+/// An error of the log and how many times it is there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogError {
+    pub text: String,
+    pub count: usize,
+    pub kind: ErrorKind,
+    /// The mod it is from, or the game itself (`suspect::name_who_asks`).
+    pub of: Option<String>,
+}
+
+impl LogError {
+    /// "times: 61", and what else there is to say in a line.
+    pub fn label(&self, lang: Language) -> String {
+        let mut out = crate::i18n::fmt(
+            TranslationKey::ReportOccurrences.translate(lang),
+            &[&self.count.to_string()],
+        );
+        if let Some(of) = &self.of {
+            out.push_str(" | ");
+            out.push_str(of);
+        }
+        out
+    }
+}
 
 /// `lines[start..end]` without empty lines, long lines cut, at most the last `EXCERPT_LINES`.
 fn log_excerpt(lines: &[&str], start: usize, end: usize) -> String {
@@ -126,8 +227,31 @@ fn log_excerpt(lines: &[&str], start: usize, end: usize) -> String {
     kept[kept.len().saturating_sub(EXCERPT_LINES)..].join("\n")
 }
 
-/// The last `RECENT_ERRORS` different errors (newest last), each with up to 5 lines after it.
-fn recent_errors(lines: &[&str], is_waylith: bool) -> Vec<String> {
+/// What the lines of the game's errors begin with, but for those with "Exception:" in them (1.6).
+const ERROR_STARTS: &[&str] = &[
+    "Could not ",
+    "Config error in ",
+    "Error ",
+    "Exception ",
+    "Failed to ",
+    "Method not found",
+    "Prepatcher Error",
+    "XML error",
+];
+
+/// A line of a text's rules without its arrow (`name->text`).
+const BAD_RULE: &str = "Bad string pass when reading rule ";
+
+fn is_error_line(line: &str) -> bool {
+    // An inner exception and the lines of a stack belong to the error above them.
+    if line.starts_with([' ', '\t', '[']) {
+        return false;
+    }
+    line.contains("Exception:") || line.contains("Error in ") || ERROR_STARTS.iter().any(|s| line.starts_with(s))
+}
+
+/// Every different error of the log, in the order they came, each with a few lines after it.
+fn all_errors(lines: &[&str], is_waylith: bool) -> Vec<LogError> {
     let starts: Vec<(usize, usize)> = if is_waylith {
         parse_waylith_entries(lines)
             .into_iter()
@@ -135,23 +259,80 @@ fn recent_errors(lines: &[&str], is_waylith: bool) -> Vec<String> {
             .map(|e| (e.first_line, e.end_line.max(e.first_line + 1)))
             .collect()
     } else {
-        lines
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.contains("Exception:") || l.contains("Error in ") || l.starts_with("Error "))
-            .map(|(i, _)| (i, i + 6))
+        let starts = lines.iter().enumerate().filter(|(_, line)| is_error_line(line));
+        starts
+            .map(|(i, _)| {
+                // An exception goes on to the empty line after it; anything else is one line and
+                // the stack under it.
+                let whole = lines[i].contains("Exception");
+                let mut in_stack = false;
+                let goes_on = |line: &&str| {
+                    let of_stack = line.starts_with([' ', '[', '(']) || line.ends_with(')') && !line.contains(' ');
+                    let more = !line.trim().is_empty() && (of_stack || (whole && !in_stack));
+                    in_stack |= line.starts_with("  at ");
+                    more
+                };
+                (i, i + 1 + lines[i + 1..].iter().copied().take_while(goes_on).count())
+            })
+            // Threads are aborted whenever the game is closed.
+            .filter(|(start, end)| {
+                !lines[*start..*end]
+                    .iter()
+                    .any(|line| line.contains("ThreadAbortException"))
+            })
             .collect()
     };
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<String> = starts
-        .into_iter()
-        .rev()
-        .filter(|(start, _)| seen.insert(lines[*start].trim().to_string()))
-        .take(RECENT_ERRORS)
-        .map(|(start, end)| log_excerpt(lines, start, end.min(start + 6)))
-        .collect();
-    out.reverse();
+    let mut out: Vec<LogError> = Vec::new();
+    let mut known: HashMap<String, usize> = HashMap::new();
+    for (start, end) in starts {
+        // The time and the numbers in it don't make it another error.
+        let message = WAYLITH_ENTRY_RE.captures(lines[start]);
+        let message = message.and_then(|c| c.get(3)).map_or(lines[start], |m| m.as_str());
+        let key: String = message.chars().filter(|c| !c.is_ascii_digit()).take(200).collect();
+        match known.entry(key) {
+            Entry::Occupied(at) => out[*at.get()].count += 1,
+            Entry::Vacant(slot) => {
+                slot.insert(out.len());
+                // To the next error, when no empty line is between them.
+                let next = (start + 1..end).find(|&i| !is_waylith && is_error_line(lines[i]));
+                let mut text = log_excerpt(lines, start, next.unwrap_or(end).min(start + ERROR_LINES));
+                let kind = ErrorKind::of(&text);
+                // What it stumbled over is said right before it.
+                if let Some(before) = start
+                    .checked_sub(1)
+                    .map(|i| lines[i])
+                    .filter(|l| l.starts_with(BAD_RULE))
+                {
+                    text = format!("{before}\n{text}");
+                }
+                if let Some(stack) = first_stack(lines, &text) {
+                    text = format!("{text}\n{stack}");
+                }
+                out.push(LogError {
+                    text,
+                    count: 1,
+                    kind,
+                    of: None,
+                });
+            }
+        }
+    }
+    // Causes first; of one kind, the one that came first.
+    out.sort_by_key(|e| e.kind);
     out
+}
+
+/// "[Ref 85C7EC58] Duplicate stacktrace, see ref for original": that original.
+fn first_stack(lines: &[&str], text: &str) -> Option<String> {
+    let at = text.lines().find(|line| line.contains("Duplicate stacktrace"))?;
+    let mark = &at[at.find("[Ref ")?..];
+    let mark = &mark[..=mark.find(']')?];
+    let first = lines
+        .iter()
+        .position(|line| line.contains(mark) && !line.contains("Duplicate stacktrace"))?;
+    let stack = lines[first..].iter().take(ERROR_LINES);
+    let end = stack.take_while(|line| !line.trim().is_empty()).count();
+    Some(log_excerpt(lines, first, first + end))
 }
 
 #[derive(Default)]
@@ -242,6 +423,7 @@ pub fn summary_for(report: &LogReport, lang: Language) -> String {
         Some(SystemCrashIssue::GpuReset) => TranslationKey::SummaryGpuReset,
         Some(SystemCrashIssue::OutOfMemory) => TranslationKey::SummaryOutOfMemory,
         None if report.has_hard_crash => TranslationKey::SummaryHardCrash,
+        None if report.only_warnings() => TranslationKey::SummaryOnlyWarnings,
         None if !report.culprits.is_empty() => TranslationKey::SummaryCulprits,
         None if report.total_errors > 0 => {
             let e = report.total_errors.to_string();
@@ -459,7 +641,6 @@ fn analyze_waylith_entries<'a>(
             continue;
         }
 
-        report.total_errors += 1;
         if is_fatal {
             report.has_hard_crash = true;
             if report.crash_excerpt.is_empty() {
@@ -513,7 +694,6 @@ static RE_MONO_AT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*at\s+([A-Za-z0-9_\.]+)\.([A-Za-z0-9_<>]+)").unwrap());
 static RE_PREPATCHER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Prepatcher Error:.*?static\s+.*?\s+([A-Za-z0-9_\.]+)::").unwrap());
-static RE_DEPENDENCY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"Mod\s+(.*?)\s+dependency\s+\((.*?)\)").unwrap());
 static RE_CONFIG_ERROR: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"Exception in ConfigErrors\(\) of ([A-Za-z0-9_]+):").unwrap());
 static RE_INSTANTIATE: LazyLock<Regex> = LazyLock::new(|| {
@@ -607,8 +787,6 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
     let mut culprits_map: HashMap<String, CrashCulprit> = HashMap::new();
 
     report.is_waylith = is_waylith_log(&lines);
-    // In the 1.7 format errors are counted per log entry, not by keywords in lines.
-    let count_keyword_errors = !report.is_waylith;
     if report.is_waylith {
         analyze_waylith_entries(&lines, &matcher, &mut report, &mut culprits_map);
     }
@@ -763,9 +941,6 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
         let line = lines[i];
 
         if line.contains("Prepatcher Error:") {
-            if count_keyword_errors {
-                report.total_errors += 1;
-            }
             let mut excerpt_lines = vec![line];
             for k in 1..=6 {
                 if i + k < lines.len() {
@@ -805,55 +980,7 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
             }
         }
 
-        if line.contains("dependency (") && line.contains("needs to have") {
-            if count_keyword_errors {
-                report.total_errors += 1;
-            }
-            {
-                let re = &*RE_DEPENDENCY;
-                if let Some(caps) = re.captures(line) {
-                    let mod_name = caps.get(1).map(|m| m.as_str()).unwrap_or("");
-                    let dep_id = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-
-                    let matched_mod = matcher.find_mod(mod_name);
-                    let target_name = matched_mod
-                        .map(|m| m.name.clone())
-                        .unwrap_or_else(|| mod_name.to_string());
-                    let key = matched_mod
-                        .map(|m| m.package_id.to_lowercase())
-                        .unwrap_or_else(|| mod_name.to_lowercase());
-
-                    blame(&mut culprits_map, key, ErrorSeverity::MissingDependency, || {
-                        CrashCulprit {
-                            mod_name: target_name.clone(),
-                            package_id: matched_mod.map(|m| m.package_id.clone()),
-                            mod_dir: matched_mod.map(|m| m.dir_path.clone()),
-                            severity: ErrorSeverity::MissingDependency,
-                            headline: tr!(
-                                "Нет или не загружена зависимость `{}`",
-                                "Dependency `{}` is missing or not loaded",
-                                "前置 `{}` 缺失或未加载",
-                                dep_id
-                            ),
-                            explanation: tr!(
-                                "Мод `{}` требует включённый мод с Package ID `{}`.",
-                                "Mod `{}` needs an enabled mod with Package ID `{}`.",
-                                "模组 `{}` 需要启用 Package ID 为 `{}` 的模组。",
-                                target_name,
-                                dep_id
-                            ),
-                            stack_trace_excerpt: line.to_string(),
-                            occurrences: 0,
-                        }
-                    });
-                }
-            }
-        }
-
         if line.contains("Exception in ConfigErrors()") {
-            if count_keyword_errors {
-                report.total_errors += 1;
-            }
             let mut excerpt_lines = vec![line];
             for k in 1..=6 {
                 if i + k < lines.len() {
@@ -896,9 +1023,6 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
         }
 
         if line.contains("Error while instantiating") || line.contains("Exception creating instance of") {
-            if count_keyword_errors {
-                report.total_errors += 1;
-            }
             {
                 let re = &*RE_INSTANTIATE;
                 if let Some(caps) = re.captures(line) {
@@ -931,9 +1055,6 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
         }
 
         if line.contains("Could not resolve cross-reference") {
-            if count_keyword_errors {
-                report.total_errors += 1;
-            }
             {
                 let re = &*RE_CROSS_REF;
                 if let Some(caps) = re.captures(line) {
@@ -974,9 +1095,6 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
             || line.contains("Failed to load texture at")
             || line.contains("Could not find a texture named")
         {
-            if count_keyword_errors {
-                report.total_errors += 1;
-            }
             {
                 let re = &*RE_TEXTURE_ERR;
                 if let Some(caps) = re.captures(line) {
@@ -1016,9 +1134,6 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
         }
 
         if RE_HARMONY_CONFLICT.is_match(line) {
-            if count_keyword_errors {
-                report.total_errors += 1;
-            }
             let key = "brrainz.harmony".to_string();
             blame(&mut culprits_map, key, ErrorSeverity::PrepatcherHarmonyError, || {
                 CrashCulprit {
@@ -1038,10 +1153,6 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
             });
         }
 
-        if count_keyword_errors && (line.contains("Exception:") || line.contains("Error in ")) {
-            report.total_errors += 1;
-        }
-
         i += 1;
     }
 
@@ -1053,7 +1164,13 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
     });
 
     report.culprits = culprits;
-    report.recent_errors = recent_errors(&lines, report.is_waylith);
+    report.failure = suspect::failure(&lines, &matcher);
+    report.errors = all_errors(&lines, report.is_waylith);
+    report.total_errors = report.errors.iter().map(|e| e.count).sum();
+    let warnings = report.errors.iter().filter(|e| e.kind == ErrorKind::Warning);
+    report.warnings = warnings.map(|e| e.count).sum();
+    let about = |line: &&&str| line.contains("dependency (") && line.contains("needs to have");
+    report.about_notes = lines.iter().filter(about).count();
 
     report.summary_text = summary_for(&report, crate::i18n::current_language());
     report
@@ -1064,11 +1181,11 @@ pub fn analyze_rimworld_log(log_path: &Path, mods: &[ModInfo]) -> LogReport {
 fn push_log_data(out: &mut String, report: &LogReport, lang: crate::i18n::Language) {
     use crate::i18n::TranslationKey;
     let text = |key: TranslationKey| key.translate(lang);
-    out.push_str(&crate::i18n::fmt(
-        text(TranslationKey::AiErrorsInLog),
-        &[&report.total_errors.to_string()],
-    ));
+    out.push_str(&counts_text(report));
     out.push('\n');
+    for note in &report.notes {
+        out.push_str(&format!("{note}\n"));
+    }
     // Well-known causes, named outright.
     let excerpt = report.crash_excerpt.to_lowercase();
     if excerpt.contains("887a0005") || excerpt.contains("device_removed") {
@@ -1086,17 +1203,57 @@ fn push_log_data(out: &mut String, report: &LogReport, lang: crate::i18n::Langua
         out.push_str(&report.crash_excerpt);
         out.push_str("\n```\n");
     }
-    if report.culprits.is_empty() && !report.recent_errors.is_empty() {
+    if !report.errors.is_empty() {
         out.push('\n');
-        out.push_str(text(TranslationKey::AiRecentErrors));
-        out.push('\n');
-        for e in &report.recent_errors {
+        out.push_str(text(TranslationKey::ReportErrorList));
+        out.push_str(":\n");
+        for block in error_blocks(report, lang) {
             out.push_str("```text\n");
-            out.push_str(e);
+            out.push_str(&block);
             out.push_str("\n```\n");
         }
     }
     out.push('\n');
+}
+
+/// "Errors: 122 | warnings: 10 | remarks on About.xml: 25".
+pub fn counts_text(report: &LogReport) -> String {
+    let mut out = tr!(
+        "Ошибок: {} | Предупреждений: {}",
+        "Errors: {} | Warnings: {}",
+        "错误：{} | 警告：{}",
+        report.total_errors.saturating_sub(report.warnings),
+        report.warnings
+    );
+    if report.about_notes > 0 {
+        out.push_str(&tr!(
+            " | Мелочей в About.xml: {}",
+            " | Remarks on About.xml: {}",
+            " | About.xml 小问题：{}",
+            report.about_notes
+        ));
+    }
+    out
+}
+
+/// The different errors for a report: how many times each, and its text.
+fn error_blocks(report: &LogReport, lang: Language) -> Vec<String> {
+    let shown = report.errors.iter().take(SHOWN_ERRORS);
+    let mut out: Vec<String> = shown.map(|e| format!("[{}]\n{}", e.label(lang), e.text)).collect();
+    if report.errors.len() > SHOWN_ERRORS {
+        out.push(format!("... +{}", report.errors.len() - SHOWN_ERRORS));
+    }
+    out
+}
+
+/// What failed and the mod most likely behind it, for a report.
+fn suspect_text(report: &LogReport) -> Option<String> {
+    let suspect = report.suspect.as_ref()?;
+    let mut out = format!("{}. {}\n", suspect.failed.text(), suspect.text());
+    for reason in &suspect.reasons {
+        out.push_str(&format!("- {reason}\n"));
+    }
+    Some(out)
 }
 
 /// "Copy for AI": the request to an AI assistant in the interface language.
@@ -1108,11 +1265,20 @@ pub fn generate_ai_diagnostic_prompt(report: &LogReport, lang: Language) -> Stri
     };
     let mut out = String::new();
 
-    out.push_str(s(
-        "Помоги разобраться с ошибкой или вылетом RimWorld. Ниже данные из Player.log.\n\n",
-        "Help me find the cause of a RimWorld error or crash. Data from Player.log is below.\n\n",
-        "请帮我找出 RimWorld 报错或崩溃的原因。以下是 Player.log 中的数据。\n\n",
-    ));
+    let mild = report.only_warnings();
+    out.push_str(if mild {
+        s(
+            "RimWorld запускается, но в логе есть предупреждения. Подскажи, стоит ли что-то с ними делать. Ниже данные из Player.log.\n\n",
+            "RimWorld starts, but its log has warnings. Tell me whether anything should be done about them. Data from Player.log is below.\n\n",
+            "RimWorld 可以启动，但日志中有警告。请告诉我是否需要处理。以下是 Player.log 中的数据。\n\n",
+        )
+    } else {
+        s(
+            "Помоги разобраться с ошибкой или вылетом RimWorld. Ниже данные из Player.log.\n\n",
+            "Help me find the cause of a RimWorld error or crash. Data from Player.log is below.\n\n",
+            "请帮我找出 RimWorld 报错或崩溃的原因。以下是 Player.log 中的数据。\n\n",
+        )
+    });
     out.push_str(&format!(
         "{}: {}\n",
         s("Файл лога", "Log file", "日志文件"),
@@ -1154,6 +1320,10 @@ pub fn generate_ai_diagnostic_prompt(report: &LogReport, lang: Language) -> Stri
         });
     }
 
+    if let Some(text) = suspect_text(report) {
+        out.push_str(&format!("\n{text}"));
+    }
+
     if !report.culprits.is_empty() {
         out.push_str(s(
             "\nМоды, на которые указывает лог:\n\n",
@@ -1162,10 +1332,14 @@ pub fn generate_ai_diagnostic_prompt(report: &LogReport, lang: Language) -> Stri
         ));
         for (idx, c) in report.culprits.iter().enumerate() {
             out.push_str(&format!(
-                "{}. {} ({})\n",
+                "{}. {} ({}) - {}\n",
                 idx + 1,
                 c.mod_name,
-                c.package_id.as_deref().unwrap_or(s("неизвестен", "unknown", "未知"))
+                c.package_id.as_deref().unwrap_or(s("неизвестен", "unknown", "未知")),
+                crate::i18n::fmt(
+                    TranslationKey::ReportOccurrences.translate(lang),
+                    &[&c.occurrences.to_string()]
+                )
             ));
             out.push_str(&format!(
                 "   {}: {}\n",
@@ -1195,6 +1369,9 @@ pub fn generate_ai_diagnostic_prompt(report: &LogReport, lang: Language) -> Stri
     }
 
     push_log_data(&mut out, report, lang);
+    if mild {
+        return out;
+    }
     out.push_str(s("Вопросы:\n", "Questions:\n", "问题：\n"));
     out.push_str(s(
         "1. В чём причина сбоя?\n",
@@ -1293,9 +1470,16 @@ pub fn generate_text_report(report: &LogReport) -> String {
     out.push_str(&sep);
     out.push_str("\n\n");
 
-    out.push_str(&format!("[{}]\n", t(TranslationKey::ReportSummary)));
+    for note in std::iter::once(&counts_text(report)).chain(&report.notes) {
+        out.push_str(&format!("{note}\n"));
+    }
+    out.push_str(&format!("\n[{}]\n", t(TranslationKey::ReportSummary)));
     out.push_str(&summary_for(report, lang));
     out.push_str("\n\n");
+
+    if let Some(text) = suspect_text(report) {
+        out.push_str(&format!("{text}\n"));
+    }
 
     if let Some(issue) = report.system_issue {
         let (title, desc, advice) = system_issue_texts(issue, lang);
@@ -1341,12 +1525,12 @@ pub fn generate_text_report(report: &LogReport) -> String {
         }
     }
 
-    if !report.recent_errors.is_empty() {
+    if !report.errors.is_empty() {
         out.push_str(&subsep);
         out.push('\n');
-        out.push_str(&format!("{}:\n\n", t(TranslationKey::ReportRecentErrors)));
-        for (idx, err) in report.recent_errors.iter().enumerate() {
-            out.push_str(&format!("--- [#{}] ---\n{}\n\n", idx + 1, err));
+        out.push_str(&format!("{}:\n\n", t(TranslationKey::ReportErrorList)));
+        for block in error_blocks(report, lang) {
+            out.push_str(&format!("{block}\n\n"));
         }
     }
 
@@ -1396,11 +1580,14 @@ pub fn generate_html_report(report: &LogReport) -> String {
         ));
     }
 
-    let mut system_html = String::new();
+    let mut system_html = suspect_text(report).map_or_else(String::new, |text| {
+        let text = html_escape(text.trim_end()).replace('\n', "<br>");
+        format!("<div class=\"card system-issue\">{text}</div>")
+    });
     if let Some(issue) = report.system_issue {
         let (issue_title, issue_desc, advice) = system_issue_texts(issue, lang);
         let items: String = advice.iter().map(|a| format!("<li>{}</li>", html_escape(a))).collect();
-        system_html = format!(
+        system_html += &format!(
             "<div class=\"card system-issue\">\
                 <h3>⚠️ {}</h3>\
                 <p>{}</p>\
@@ -1413,8 +1600,8 @@ pub fn generate_html_report(report: &LogReport) -> String {
     }
 
     let mut errors_html = String::new();
-    for err in &report.recent_errors {
-        errors_html.push_str(&format!("<pre class=\"log-block\">{}</pre>", html_escape(err)));
+    for block in error_blocks(report, lang) {
+        errors_html.push_str(&format!("<pre class=\"log-block\">{}</pre>", html_escape(&block)));
     }
 
     let load_time_meta = match report.load_time_secs {
@@ -1469,6 +1656,7 @@ pub fn generate_html_report(report: &LogReport) -> String {
                 <div class=\"meta\">{}: {} | {} | {}: {}{}</div>\n\
                 <div class=\"card\">\n\
                     <div class=\"summary\">{}</div>\n\
+                    <div class=\"explanation\">{}</div>\n\
                 </div>\n\
                 {}\
                 {}\
@@ -1486,9 +1674,14 @@ pub fn generate_html_report(report: &LogReport) -> String {
         report.total_lines,
         load_time_meta,
         html_escape(&summary),
+        std::iter::once(&counts_text(report))
+            .chain(&report.notes)
+            .map(|note| html_escape(note))
+            .collect::<Vec<_>>()
+            .join("<br>"),
         system_html,
         section(TranslationKey::ReportCulprits, &culprits_html),
-        section(TranslationKey::ReportRecentErrors, &errors_html)
+        section(TranslationKey::ReportErrorList, &errors_html)
     )
 }
 
@@ -1613,7 +1806,7 @@ Runtime:   .NET 10.0.13-waylithclr.dev
             "what led to the crash, not the DLL list"
         );
         assert!(!report.crash_excerpt.contains("lib299.dll"));
-        assert_eq!(report.recent_errors.len(), 1);
+        assert_eq!(report.errors.len(), 1);
 
         let prompt = generate_ai_diagnostic_prompt(&report, Language::Russian);
         assert!(prompt.contains("DXGI_ERROR_DEVICE_REMOVED"), "{prompt}");
@@ -1792,6 +1985,44 @@ Runtime:   .NET 10.0.13-waylithclr.dev
         // Chinese gets a Chinese request, not the English one.
         let zh = generate_ai_diagnostic_prompt(&report, Language::Chinese);
         assert!(zh.contains("日志文件") && !zh.contains("Log file") && !zh.contains("русский"));
+    }
+
+    #[test]
+    fn every_error_is_kept_once_with_its_count_and_its_stack() {
+        let bad = "Exception loading def from file A.xml: System.ArgumentNullException: Value cannot be null.\nParameter name: s\n";
+        let log = format!(
+            "XML error: <x>1</x> doesn't correspond to any field in type P.\nMod X dependency (y) needs to have <downloadUrl> and/or <steamWorkshopUrl> specified.\n\
+             {bad}[Ref 8A]\n  at Verse.First.Place () [0x0] in <6>:0 \n\n\
+             {bad}[Ref 8A] Duplicate stacktrace, see ref for original\n\n\
+             Config error in B: [Ref 8A] Duplicate stacktrace, see ref for original\n\
+             Exception thrown from thread=2.\nSystem.Threading.ThreadAbortException: Thread was being aborted.\n\n"
+        );
+        let errors = all_errors(&log.lines().collect::<Vec<_>>(), false);
+        let counts: Vec<usize> = errors.iter().map(|e| e.count).collect();
+        // What the game could not read first, remarks on files after it.
+        assert_eq!(counts, [2, 1, 1], "{errors:?}");
+        let kinds: Vec<ErrorKind> = errors.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, [ErrorKind::BrokenFile, ErrorKind::Warning, ErrorKind::Warning]);
+        assert!(errors[0].text.contains("Verse.First.Place"));
+        assert!(
+            !errors[1].text.contains("downloadUrl"),
+            "the line after it is not its own"
+        );
+        assert!(errors[2].text.contains("Verse.First.Place"), "the stack it refers to");
+
+        // The same in the request to an AI and in the saved report.
+        let report = LogReport {
+            total_errors: 4,
+            errors,
+            ..Default::default()
+        };
+        for text in [
+            generate_ai_diagnostic_prompt(&report, Language::English),
+            generate_text_report(&report),
+            generate_html_report(&report),
+        ] {
+            assert!(text.contains("Verse.First.Place") && !text.contains("ThreadAbort"));
+        }
     }
 
     #[test]

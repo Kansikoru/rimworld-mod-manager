@@ -156,7 +156,7 @@ fn sweep_row_at(rows: &[(usize, egui::Rect)], y: f32) -> Option<usize> {
 
 /// Sweep selection while the button is held: the visible rows from the one the sweep started
 /// on to the one under the cursor are selected, and the list scrolls near its edges.
-fn update_sweep(
+pub(super) fn update_sweep(
     ui: &Ui,
     sweep: &mut Option<crate::app::ModSweep>,
     selected: &mut HashSet<String>,
@@ -1632,7 +1632,7 @@ fn render_version_issues(app: &mut App, ui: &mut Ui) {
         .filter(|m| crate::version_check::supports_version(m, game_mm.as_deref()) == Some(false))
         .count();
 
-    // Optimizer DDS stored the wrong way up for this game version: upside down in the game
+    // Optimizer DDS stored the wrong way up: upside down in the game
     // until flipped or rolled back on the Optimizer tab.
     let leftover = app.optimizer.wrong_orientation;
     if leftover > 0 {
@@ -2457,7 +2457,11 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                         .as_ref()
                         .is_some_and(|d| d.from_active && d.ids.iter().any(|id| id.eq_ignore_ascii_case(pkg_id)));
                     let mod_info_opt = lookup_mod(&app.mod_index, &app.all_mods, pkg_id);
-                    let display_name = mod_info_opt.map(|m| m.name.as_str()).unwrap_or(pkg_id.as_str());
+                    let display_name = mod_info_opt
+                        .map(|m| m.name.as_str())
+                        .or_else(|| app.name_in_modpacks(pkg_id))
+                        .unwrap_or(pkg_id.as_str())
+                        .to_string();
 
                     let is_selected = app.selected_mod_ids.iter().any(|s| s.eq_ignore_ascii_case(pkg_id))
                         || app
@@ -2514,7 +2518,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                 color_dot(ui, app.mod_colors.get(&pkg_id.to_lowercase()).copied(), &app.notes, t);
 
                                 // Mod Name (selectable)
-                                let name_text = egui::RichText::new(display_name)
+                                let name_text = egui::RichText::new(&display_name)
                                     .color(if is_protected {
                                         THEME.accent_amber
                                     } else if incompatible {
@@ -2943,7 +2947,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                             vec![pkg_id.clone()]
                         };
                         start_drag = Some(ModDrag {
-                            label: drag_label(display_name, ids.len()),
+                            label: drag_label(&display_name, ids.len()),
                             ids,
                             from_active: true,
                         });
@@ -3111,26 +3115,34 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
     let (available_count, visible_rows) = app.visible_available_rows();
     let mut visible_mods: Vec<_> = visible_rows.into_iter().map(|i| &app.all_mods[i]).collect();
 
-    let total_text = app
-        .i18n
-        .get(TranslationKey::ModsTotal)
-        .replace("{}", &app.all_mods.len().to_string());
     // Order of the list (F9 of the plan): chosen here, applied at the end of the frame.
     let current_sort = app.inactive_sort;
     let sort_loading = app.inactive_sort_loading();
     let mut new_sort: Option<crate::app::InactiveSort> = None;
     panel_header(ui, t.get(TranslationKey::AvailableModsTitle), available_count, |ui| {
-        // "Total: N" only while it fits next to the order list: a header wider than the
-        // column would push the next column past the window.
-        let text_w = |text: &str, size: f32| {
-            ui.painter()
-                .layout_no_wrap(text.to_string(), egui::FontId::proportional(size), Color32::WHITE)
-                .size()
-                .x
-        };
-        let combo_w = text_w(t.get(current_sort.key()), 12.0) + 40.0;
-        if ui.available_width() >= combo_w + text_w(&total_text, 12.0) + 16.0 {
-            ui.label(egui::RichText::new(total_text).color(THEME.text_muted).size(12.0));
+        // The search only while it fits next to the order list (the one above both lists is
+        // always there): a header wider than the column would push the next column past the
+        // window. With something typed in it stays, and the order list goes.
+        let combo_w = ui
+            .painter()
+            .layout_no_wrap(
+                t.get(current_sort.key()).to_string(),
+                egui::FontId::proportional(12.0),
+                Color32::WHITE,
+            )
+            .size()
+            .x
+            + 40.0;
+        let spinner_w = if sort_loading { 24.0 } else { 0.0 };
+        let room = ui.available_width() - combo_w - spinner_w - 8.0;
+        let both_fit = room >= 90.0;
+        if both_fit || !app.available_search_query.is_empty() {
+            let width = if both_fit { room } else { ui.available_width() };
+            let hint = t.get(TranslationKey::ModsSearchAvailable);
+            search_input_width(ui, &mut app.available_search_query, hint, width.min(192.0));
+            if !both_fit {
+                return;
+            }
         }
         if sort_loading {
             ui.spinner().on_hover_text(t.get(TranslationKey::SortLoading));
@@ -3593,7 +3605,7 @@ mod mark_tests {
         );
 
         app.active_search_query = "кирин".into();
-        app.mod_search_query = "Кирин".into();
+        app.available_search_query = "Кирин".into();
         assert_eq!(app.visible_active_rows(), [0]);
         assert_eq!(app.visible_available_rows(), (1, vec![1]));
         app.active_search_query = "проверить".into();
@@ -3762,6 +3774,63 @@ mod list_mouse_tests {
         app.selected_mod_ids = ["drag.one", "drag.two"].map(String::from).into();
         screen.key(egui::Key::Escape, |ui| page(&mut app, ui));
         assert!(app.selected_mod_ids.is_empty());
+    }
+
+    #[test]
+    fn one_search_for_both_lists_and_one_for_each() {
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        app.all_mods = ["gun.on", "bed.on", "gun.off", "bed.off"]
+            .map(|id| ModInfo {
+                package_id: id.into(),
+                name: format!("Name {id}"),
+                name_lower: format!("name {id}"),
+                author: "Smith".into(),
+                ..Default::default()
+            })
+            .to_vec();
+        app.rebuild_mod_index();
+        app.active_mods = vec!["gun.on".into(), "bed.on".into()];
+        app.mod_search_query = " Gun".into();
+        assert_eq!(
+            (app.visible_active_rows(), app.visible_available_rows().1),
+            (vec![0], vec![2])
+        );
+        assert!(app.active_mods_filtered() && app.available_mods_filtered());
+        // The search of one list narrows it further and leaves the other alone.
+        app.available_search_query = "bed".into();
+        assert_eq!(
+            (app.visible_active_rows(), app.visible_available_rows().1),
+            (vec![0], vec![])
+        );
+        app.mod_search_query.clear();
+        assert_eq!(
+            (app.visible_active_rows(), app.visible_available_rows().1),
+            (vec![0, 1], vec![3])
+        );
+        app.available_search_query.clear();
+        app.mod_search_query = "smith".into();
+        assert_eq!(
+            (app.visible_active_rows(), app.visible_available_rows().1),
+            (vec![0, 1], vec![2, 3])
+        );
+
+        let hints = [
+            TranslationKey::SearchPlaceholder,
+            TranslationKey::ModsSearchAvailable,
+            TranslationKey::ModsSearchActive,
+        ]
+        .map(|key| app.i18n.get(key));
+        app.mod_search_query.clear();
+        let mut screen = Screen::new(1500.0, 700.0, 1.0);
+        screen.draw(|ui| page(&mut app, ui));
+        assert!(hints.iter().all(|hint| screen.shows(hint)));
+        let at = screen.text(hints[1]).center();
+        screen.click(at, |ui| page(&mut app, ui));
+        screen.write("gun", |ui| page(&mut app, ui));
+        assert_eq!(app.available_search_query, "gun");
+        assert!(screen.shows("Name gun.off") && !screen.shows("Name bed.off") && screen.shows("Name bed.on"));
     }
 
     #[test]

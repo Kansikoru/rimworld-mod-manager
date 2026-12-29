@@ -9,6 +9,9 @@ pub struct Screen {
     rect: Rect,
     /// The texts of the last frame, and where each one can be seen.
     texts: Vec<(String, Rect, Rect)>,
+    /// Keys held, and the mouse button: the left one unless said otherwise.
+    pub held: egui::Modifiers,
+    pub button: egui::PointerButton,
 }
 
 impl Screen {
@@ -25,6 +28,8 @@ impl Screen {
             ctx,
             rect: Rect::from_min_size(Pos2::ZERO, vec2(width, height)),
             texts: Vec::new(),
+            held: egui::Modifiers::NONE,
+            button: egui::PointerButton::Primary,
         }
     }
 
@@ -55,12 +60,12 @@ impl Screen {
 
     /// Moves the mouse here; `pressed`: its button goes down or up there.
     pub fn mouse(&mut self, at: Pos2, pressed: Option<bool>, page: impl FnMut(&mut Ui)) {
-        let mut events = vec![egui::Event::PointerMoved(at)];
+        let mut events = vec![egui::Event::ModifiersChanged(self.held), egui::Event::PointerMoved(at)];
         events.extend(pressed.map(|pressed| egui::Event::PointerButton {
             pos: at,
-            button: egui::PointerButton::Primary,
+            button: self.button,
             pressed,
-            modifiers: Default::default(),
+            modifiers: self.held,
         }));
         self.frames(events, page);
     }

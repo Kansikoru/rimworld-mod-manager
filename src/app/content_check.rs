@@ -22,6 +22,8 @@ pub struct OverlapRow {
     pub lines: Vec<String>,
     /// About.xml of one of them names the other.
     pub intended: bool,
+    /// A translation for another version of the game (`overrides::Overlap`).
+    pub outdated: bool,
 }
 
 /// The mods that can't get the same library, for one line of the alert.
@@ -135,12 +137,13 @@ fn check(
     let in_order: Vec<&ModInfo> = order.iter().map(|i| &mods[*i]).collect();
     let their: Vec<_> = order.iter().map(|i| contents[*i].clone()).collect();
     let named = |i: usize| (in_order[i].package_id.clone(), in_order[i].name.clone());
-    let overlaps = crate::overrides::find(&in_order, &their).into_iter();
+    let overlaps = crate::overrides::find(&in_order, &their, version).into_iter();
     let overlaps = overlaps.map(|o| OverlapRow {
         winner: named(o.winner),
         loser: named(o.loser),
         lines: o.lines(),
         intended: o.intended,
+        outdated: o.outdated,
     });
     ContentDone {
         overlaps: overlaps.collect(),
@@ -785,6 +788,7 @@ mod tests {
             loser: named("a"),
             lines: vec!["ThingDef X".into()],
             intended: false,
+            outdated: false,
         }];
         let replacement = Replacement {
             new_workshop_id: "2".into(),

@@ -28,6 +28,9 @@ pub enum Place {
     Languages,
     SteamCmdSwitch,
     SteamCmdInstall,
+    /// Where the translator's languages are downloaded.
+    Translator,
+    MachineTranslation,
 }
 
 /// Where the player is in the tour.
@@ -73,7 +76,7 @@ pub fn mark(ui: &Ui, place: Place, rect: Rect) {
 
 /// The tab and the section of the settings a step is shown on.
 fn page_of(place: Place) -> (AppTab, Option<Section>) {
-    use AppTab::{Mods, Settings, Workshop};
+    use AppTab::{Mods, Settings, Translations, Workshop};
     match place {
         Place::Lists | Place::SaveOrder | Place::Tab(_) => (Mods, None),
         Place::Page => (Workshop, None),
@@ -85,6 +88,8 @@ fn page_of(place: Place) -> (AppTab, Option<Section>) {
         Place::Companion => (Settings, Some(Section::Companion)),
         Place::Copies => (Settings, Some(Section::Mods)),
         Place::SteamCmdSwitch | Place::SteamCmdInstall => (Settings, Some(Section::Steam)),
+        Place::Translator => (Settings, Some(Section::Translator)),
+        Place::MachineTranslation => (Translations, None),
     }
 }
 
@@ -202,6 +207,22 @@ fn words(place: Place) -> (&'static str, &'static str) {
                 "这是 Valve 的程序，无需账号和 Steam 客户端即可从创意工坊下载模组。游戏来自 Steam？请保持关闭，由 Steam 下载模组。游戏来自其他商店时请开启。"
             ),
         ),
+        Place::Translator => (
+            tr!("Переводчик модов", "Mod translator", "模组翻译器"),
+            tr!(
+                "Если у мода нет перевода, программа переведёт его сама. Скачайте здесь язык, с которого переводить, чаще всего это английский. Ошибки в таком переводе будут, поэтому готовый перевод из Мастерской лучше.",
+                "If a mod has no translation, the app can translate it for you. Download the language to translate from here, mostly it is English. Such a translation has mistakes, so a ready one from the Workshop is better.",
+                "如果模组没有翻译，程序可以为您翻译。请在这里下载源语言，通常是英语。这种翻译会有错误，因此创意工坊的现成翻译更好。"
+            ),
+        ),
+        Place::MachineTranslation => (
+            tr!("Машинный перевод", "Machine translation", "机器翻译"),
+            tr!(
+                "Когда язык скачан, здесь список модов: отметьте нужные и нажмите «Перевести». Сами моды не меняются: перевод складывается в отдельный мод, программа включит его сама. Потом нажмите «Сохранить порядок» на вкладке «Моды».",
+                "Once a language is downloaded, your mods are listed here: tick some and press Translate. The mods themselves don't change: the translation goes into a mod of its own, and the app turns it on. Then press Save Order on the Mods tab.",
+                "下载语言后，这里会列出模组：勾选需要的并点击“翻译”。模组本身不会改变：翻译存放在单独的模组中，程序会自动启用它。然后在“模组”页点击“保存排序”。"
+            ),
+        ),
         Place::SteamCmdInstall => (
             tr!("Как пользоваться SteamCMD", "How to use SteamCMD", "如何使用 SteamCMD"),
             tr!(
@@ -247,7 +268,11 @@ impl App {
             Place::Languages,
             Place::SteamCmdSwitch,
             Place::SteamCmdInstall,
+            Place::Translator,
         ]);
+        if self.tab_visible(AppTab::Translations) {
+            steps.push(Place::MachineTranslation);
+        }
         self.guide = Guide::Tour(steps, 0);
         self.enter_step(ctx);
     }
@@ -260,6 +285,9 @@ impl App {
         self.current_tab = tab;
         if let Some(section) = section {
             open_section_named(ctx, section);
+        }
+        if place == Place::MachineTranslation {
+            self.translations.section = crate::app::TranslationsSection::Machine;
         }
         ctx.data_mut(|d| {
             d.insert_temp(wanted_id(), (place, true));

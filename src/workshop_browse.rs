@@ -4,6 +4,7 @@
 //! When the website refuses (see `steam::ugc_query_pages`), the same lists come through the
 //! Steam client.
 
+use crate::mod_updates::CollectionChildren;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -107,8 +108,55 @@ pub struct WorkshopItem {
     /// How many people added it to favorites (collections have no subscriber count).
     pub favorited: u64,
     pub is_collection: bool,
-    /// A collection's items in its order.
+    /// A collection's mods in its order.
     pub children: Vec<String>,
+    /// The other collections it links to.
+    pub linked: Vec<String>,
+    /// A downloaded collection's mods as the player last saw them; empty: nothing to compare with.
+    pub known: Vec<String>,
+}
+
+impl WorkshopItem {
+    /// The mods the author has added to and taken out of a downloaded collection since.
+    pub fn changes(&self) -> (Vec<&String>, Vec<&String>) {
+        if self.known.is_empty() {
+            return Default::default();
+        }
+        let added = self.children.iter().filter(|id| !self.known.contains(id)).collect();
+        let gone = self.known.iter().filter(|id| !self.children.contains(id)).collect();
+        (added, gone)
+    }
+
+    /// What Steam says now of this downloaded collection; what the player knew of it stays, for
+    /// `changes`.
+    pub fn renew(&mut self, mut now: WorkshopItem) {
+        // Without its mods (made private, say) there is nothing to compare.
+        if now.children.is_empty() && now.linked.is_empty() && !self.children.is_empty() {
+            return;
+        }
+        let known = if self.known.is_empty() {
+            &self.children
+        } else {
+            &self.known
+        };
+        now.known = known.iter().filter(|id| !now.linked.contains(id)).cloned().collect();
+        if now.known.is_empty() {
+            now.known.clone_from(&now.children);
+        }
+        *self = now;
+    }
+
+    /// Takes `collections` out of the mods of this one. Returns whether there were any.
+    pub fn move_linked(&mut self, collections: &[String]) -> bool {
+        let before = self.children.len();
+        let (linked, mods) = std::mem::take(&mut self.children)
+            .into_iter()
+            .partition(|id| collections.contains(id));
+        self.children = mods;
+        self.known.retain(|id| !collections.contains(id));
+        self.linked.extend::<Vec<String>>(linked);
+        self.children.len() < before
+    }
 }
 
 pub fn browse_url(q: &BrowseQuery) -> String {
@@ -185,8 +233,8 @@ pub fn parse_collection_ids(html: &str) -> Vec<String> {
     ids
 }
 
-/// Every collection of a `GetCollectionDetails` answer: its items by `sortorder`, each once.
-pub fn parse_collections(json: &str) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+/// Every collection of a `GetCollectionDetails` answer, by its ID.
+pub fn parse_collections(json: &str) -> Result<std::collections::HashMap<String, CollectionChildren>, String> {
     let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
     let list = value["response"]["collectiondetails"]
         .as_array()
@@ -199,26 +247,7 @@ pub fn parse_collections(json: &str) -> Result<std::collections::HashMap<String,
         if col["result"].as_i64() != Some(1) {
             continue;
         }
-        let mut children: Vec<(i64, usize, String)> = col["children"]
-            .as_array()
-            .map(|c| {
-                c.iter()
-                    .enumerate()
-                    .filter_map(|(i, c)| {
-                        let child = c["publishedfileid"].as_str()?;
-                        Some((c["sortorder"].as_i64().unwrap_or(i as i64), i, child.to_string()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        children.sort();
-        let mut seen = std::collections::HashSet::new();
-        let children = children
-            .into_iter()
-            .map(|(_, _, c)| c)
-            .filter(|c| seen.insert(c.clone()))
-            .collect();
-        out.insert(id.to_string(), children);
+        out.insert(id.to_string(), CollectionChildren::read(col));
     }
     Ok(out)
 }
@@ -284,8 +313,11 @@ pub fn parse_items(json: &str, ids: &[String]) -> Result<Vec<WorkshopItem>, Stri
                 versions,
                 tags,
                 favorited: number("favorited"),
-                is_collection: false,
+                // Collections are made with Steam's own Workshop tool, not with the game.
+                is_collection: number("creator_app_id") == WORKSHOP_TOOL_APP_ID,
                 children: Vec::new(),
+                linked: Vec::new(),
+                known: Vec::new(),
             },
         );
     }
@@ -511,7 +543,10 @@ fn item_from_steam(item: steam::UgcItem) -> WorkshopItem {
         tags,
         favorited: item.favorited,
         is_collection: item.is_collection,
+        // Collections among them are told apart when their details come (`move_linked`).
         children: item.children.iter().map(u64::to_string).collect(),
+        linked: Vec::new(),
+        known: Vec::new(),
     }
 }
 
@@ -573,7 +608,7 @@ pub fn fetch_page(q: &BrowseQuery) -> Result<Vec<WorkshopItem>, String> {
 }
 
 /// `GetCollectionDetails` for the given collections.
-fn fetch_children(ids: &[String]) -> Result<std::collections::HashMap<String, Vec<String>>, String> {
+fn fetch_children(ids: &[String]) -> Result<std::collections::HashMap<String, CollectionChildren>, String> {
     if ids.is_empty() {
         return Ok(Default::default());
     }
@@ -584,6 +619,9 @@ fn fetch_children(ids: &[String]) -> Result<std::collections::HashMap<String, Ve
 }
 
 // ----- Collections downloaded with the manager -----
+
+/// `creator_app_id` of a collection.
+const WORKSHOP_TOOL_APP_ID: u64 = 766;
 
 /// How many are remembered, the newest first.
 const DOWNLOADED_MAX: usize = 100;
@@ -658,7 +696,8 @@ pub fn fetch_collections(ids: &[String]) -> Result<Vec<WorkshopItem>, String> {
     let mut children = fetch_children(ids)?;
     for item in &mut items {
         item.is_collection = true;
-        item.children = children.remove(&item.id).unwrap_or_default();
+        let found = children.remove(&item.id).unwrap_or_default();
+        (item.children, item.linked) = (found.mods, found.linked);
     }
     Ok(items)
 }
@@ -672,7 +711,15 @@ pub fn remember_downloaded(list: &mut Vec<WorkshopItem>, item: &WorkshopItem) {
 
 /// Given items by their IDs (a mod opened from another tab).
 pub fn fetch_items(ids: &[String]) -> Result<Vec<WorkshopItem>, String> {
-    fetch_details(ids, DETAILS_TIMEOUT)
+    let mut items = fetch_details(ids, DETAILS_TIMEOUT)?;
+    let collections: Vec<String> = items.iter().filter(|i| i.is_collection).map(|i| i.id.clone()).collect();
+    let mut children = fetch_children(&collections)?;
+    for item in &mut items {
+        if let Some(found) = children.remove(&item.id) {
+            (item.children, item.linked) = (found.mods, found.linked);
+        }
+    }
+    Ok(items)
 }
 
 /// A collection's mods in its order (hidden or removed ones left out), 100 per request.
@@ -1322,11 +1369,13 @@ mod tests {
         let json = r#"{"response":{"collectiondetails":[
             {"publishedfileid":"10","result":1,"children":[
                 {"publishedfileid":"3","sortorder":2},{"publishedfileid":"1","sortorder":0},
-                {"publishedfileid":"2","sortorder":1},{"publishedfileid":"1","sortorder":3}]},
+                {"publishedfileid":"2","sortorder":1},{"publishedfileid":"1","sortorder":3},
+                {"publishedfileid":"4","sortorder":4,"filetype":2}]},
             {"publishedfileid":"11","result":9}
         ]}}"#;
         let cols = parse_collections(json).unwrap();
-        assert_eq!(cols["10"], ["1", "2", "3"]);
+        assert_eq!(cols["10"].mods, ["1", "2", "3"]);
+        assert_eq!(cols["10"].linked, ["4"]);
         assert!(!cols.contains_key("11"));
     }
 
@@ -1334,13 +1383,14 @@ mod tests {
     fn details_in_page_order() {
         let json = r#"{"response":{"publishedfiledetails":[
             {"publishedfileid":"2","result":1,"title":"Two","description":"[h1]Hi[/h1]\r\n[url=https://x]link[/url]","preview_url":"https://img/2.png","subscriptions":1500,"file_size":"2048","time_updated":100,"tags":[{"tag":"Mod"},{"tag":"1.6"}]},
-            {"publishedfileid":"1","result":1,"title":" One ","subscriptions":3},
+            {"publishedfileid":"1","result":1,"title":" One ","subscriptions":3,"creator_app_id":766},
             {"publishedfileid":"3","result":9}
         ]}}"#;
         let ids = ["1".to_string(), "2".to_string(), "3".to_string()];
         let items = parse_items(json, &ids).unwrap();
         assert_eq!(items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(), ["1", "2"]);
         assert_eq!(items[0].title, "One");
+        assert!(items[0].is_collection && !items[1].is_collection);
         assert_eq!(items[1].description, "Hi\nlink");
         assert_eq!((items[1].file_size, items[1].subscriptions), (2048, 1500));
         assert_eq!(items[1].versions, ["1.6"]);

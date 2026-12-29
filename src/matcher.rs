@@ -17,7 +17,9 @@ pub fn classify_and_link_translations(mods: &mut [ModInfo]) {
 
     // 2. Identify translation mods
     for m in mods.iter_mut() {
-        if is_protected_package_id(&m.package_id) {
+        // The one for all mods goes with none of them.
+        let ours = m.package_id.eq_ignore_ascii_case(crate::translator::pack::PACKAGE_ID);
+        if is_protected_package_id(&m.package_id) || ours {
             m.is_translation_mod = false;
             m.translation_of = None;
             m.parent_package_id = None;

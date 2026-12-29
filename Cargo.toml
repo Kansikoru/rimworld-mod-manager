@@ -31,6 +31,11 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 flate2 = "1"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+# Mods dropped on the window as a .7z.
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["bzip2", "deflate"] }
+
+# Translating mods on this computer: the engine of Firefox. The models are downloaded apart.
+fxtranslate = "0.5.1"
 
 # Linux: the window through X11 and Wayland both (eframe's default features are off above).
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -45,8 +50,16 @@ winreg = "0.52"
 # The window handle, to paint the title bar in the theme's colors (eframe uses the same 0.6).
 raw-window-handle = "0.6"
 
+[dev-dependencies]
+# Its tests make the archives themselves.
+sevenz-rust2 = { version = "0.30", default-features = false, features = ["compress", "util"] }
+
 [build-dependencies]
 winres = "0.1"
+
+# Translating is far too slow without it.
+[profile.dev.package.fxtranslate]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

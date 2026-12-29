@@ -54,7 +54,7 @@ fn write_marker(dir: &Path, frozen: &Frozen) -> Result<(), String> {
 }
 
 /// A folder name Windows accepts, from a mod's name.
-fn folder_name(name: &str) -> String {
+pub(crate) fn folder_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| {

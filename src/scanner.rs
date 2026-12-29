@@ -457,6 +457,18 @@ pub fn parse_about_xml(xml: &str) -> Option<ParsedAboutMeta> {
     parse_about_meta(xml).filter(|meta| !meta.package_id.is_empty())
 }
 
+/// The ID and the name of the mod an About.xml is of; `None` when it is no mod's. `folder`: the
+/// name of the mod's folder.
+pub fn about_identity(xml: &str, folder: &str) -> Option<(String, String)> {
+    let meta = parse_about_meta(xml)?;
+    let id = Some(meta.package_id).filter(|id| !id.is_empty());
+    let name = Some(meta.name).filter(|name| !name.is_empty());
+    Some((
+        id.or_else(|| made_up_package_id(xml, folder, false))?,
+        name.unwrap_or_else(|| folder.to_string()),
+    ))
+}
+
 /// The name the game gives a mod whose About.xml has none.
 fn game_name_for_folder(folder: &str, workshop: bool) -> String {
     if workshop {

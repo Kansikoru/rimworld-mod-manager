@@ -276,6 +276,9 @@ fn render_list_panel(app: &mut App, ui: &mut Ui, actions: &mut Vec<SetAction>) {
             filter.is_empty() || filter.iter().any(has)
         })
         .collect();
+    if shown.is_empty() {
+        hint(ui, tr!("Таких сборок нет.", "No such modpacks.", "没有这样的模组包。"));
+    }
     list_rows(ui, "sets_list_scroll", &shown, |ui, list| {
         if set_row(app, ui, list).clicked() {
             actions.push(SetAction::Select(list.name.clone()));

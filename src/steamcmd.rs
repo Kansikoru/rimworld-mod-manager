@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use crate::i18n::tr;
 
-mod unpack;
+pub(crate) mod unpack;
 
 /// Valve's SteamCMD for this OS: `steamcmd.zip` on Windows, `steamcmd_linux.tar.gz` on Linux.
 pub const INSTALLER_URL: &str = crate::platform::STEAMCMD_INSTALLER_URL;
