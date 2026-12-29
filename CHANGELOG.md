@@ -1,5 +1,25 @@
 # Release history / История версий
 
+## [v2.3.0](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.3.0)
+
+If a mod has no translation, the app can now translate it for you. Open **Settings > Translator** and download the language to translate from, mostly it is English. Then go to **Translations > Machine translation**, tick your mods and press **Translate**.
+
+It is a machine translation, so expect mistakes, above all in short labels. If the Workshop has a ready translation, take that one. Names like AK-47 stay as they are, and the mods themselves are not changed.
+
+Drop a mod's folder, a .zip or a .7z on the window to install it. The Log Analyzer names the mod that most likely broke the game and can turn it off together with the mods that need it. The Mods tab has one search for both lists. The Optimizer lets you pick mods from its own list. Frozen mods are no longer updated through SteamCMD, and the app shows what has changed in a collection since you downloaded it.
+
+Fixed: compressed textures were upside down in RimWorld 1.6. If you see such textures, open the Optimizer and flip them there. The warning about mods a save needs no longer comes up again and again.
+
+Если у мода нет перевода, программа теперь может перевести его сама. Откройте «Настройки → Переводчик» и скачайте язык, с которого переводить, чаще всего это английский. Потом зайдите в «Переводы → Машинный перевод», отметьте моды и нажмите **Перевести**.
+
+Перевод машинный, поэтому ошибки будут, особенно в коротких надписях. Если в Мастерской есть готовый перевод, берите его. Названия вроде AK-47 остаются как есть, а сами моды не меняются.
+
+Перетащите на окно папку мода, .zip или .7z, и мод установится. Анализатор логов называет мод, который скорее всего сломал игру, и может отключить его вместе с теми, кому он нужен. На вкладке «Моды» один поиск по обоим спискам. В «Оптимизации» моды выбирают в её собственном списке. Замороженные моды больше не обновляются через SteamCMD, а у скачанной коллекции видно, что в ней изменилось.
+
+Исправили: сжатые текстуры в RimWorld 1.6 были вверх ногами. Если у вас такие есть, откройте «Оптимизацию» и переверните их там. Предупреждение о модах, которые нужны сейву, больше не появляется снова и снова.
+
+[Full changelog / Все изменения](https://github.com/Kansikoru/rimworld-mod-manager/compare/v2.2.9...v2.3.0)
+
 ## [v2.2.9](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.2.9)
 
 Translations now go with their mods. Turn a mod off and its translation goes off too. Turn a mod on and a translation you already have, in the game's language, comes on with it. Auto-fix no longer brings back a mod that conflicts with an active one.
