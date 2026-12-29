@@ -13,13 +13,9 @@ use crate::i18n::tr;
 const REGISTRY: &str =
     "https://storage.googleapis.com/moz-fx-translations-data--303e-prod-translations-data/db/models.json";
 
-/// Next to the game's own data, like the downloaded collections: still there with another version of
-/// the program, or when its folder is deleted.
+/// In the program's own folder, like SteamCMD: the game's data may be anywhere.
 pub fn folder() -> PathBuf {
-    let game = crate::game_install::user_data_dir().filter(|dir| dir.is_dir());
-    let own = || crate::game_install::manager_data_dir();
-    game.map_or_else(own, |dir| dir.join("RimWorldModManager"))
-        .join("translator")
+    crate::game_install::manager_data_dir().join("translator")
 }
 
 /// The models from one language to another: Mozilla's all go to English or from it.
