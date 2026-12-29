@@ -41,7 +41,7 @@ On the first start the program offers a short tour. You can open it again in **S
 | [Modpacks](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Modpacks) | Keep a mod list for each colony, compare two lists, send a modpack to a Steam collection. |
 | [Saves](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Saves) | Turn on the mods a save was made with. |
 | [Workshop and SteamCMD](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Workshop-and-SteamCMD) | Find and download mods through Steam. If the game isn't from Steam, through SteamCMD, without an account. |
-| [Translations](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Translations) | Find translations for all active mods at once. |
+| [Translations](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Translations) | Find translations for all active mods at once. If there is none, the program translates the mod itself, on your computer. |
 | [Log Analyzer and Broken Mod Search](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Log-Analyzer-and-Broken-Mod-Search) | Find out which mod crashes the game. |
 | [Texture Optimizer](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Texture-Optimizer) | Compress textures so the game uses less video memory. |
 | [Companion Mod](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Companion-Mod) | Measure how long the game loads. |
@@ -90,3 +90,5 @@ cargo test -- --ignored --nocapture
 ## Authors
 
 [Kansikoru](https://github.com/Kansikoru) and [Anry2323](https://github.com/Anry2323). [MIT](LICENSE) license.
+
+Mods are translated by [fxtranslate](https://crates.io/crates/fxtranslate) with the models of Firefox by Mozilla, both under MPL-2.0.

@@ -55,6 +55,7 @@ RimWorld Mod Manager: a Rust program (window on egui/eframe) that manages mods f
 | "Updated since the last save" | [mod_updates.rs](src/mod_updates.rs), [app/updated_mods.rs](src/app/updated_mods.rs), [ui/view_updated.rs](src/ui/view_updated.rs) |
 | The Workshop tab and "Downloaded" | [workshop_browse.rs](src/workshop_browse.rs), [app/workshop_tab.rs](src/app/workshop_tab.rs), [ui/view_workshop.rs](src/ui/view_workshop.rs) |
 | Finding translations | [matcher.rs](src/matcher.rs), [app/translations_tab.rs](src/app/translations_tab.rs) |
+| Translating mods by machine | [translator.rs](src/translator.rs), [translator/](src/translator), [app/machine_translation.rs](src/app/machine_translation.rs) |
 | Reading logs and crashes | [analyzer.rs](src/analyzer.rs) |
 | Interface texts and their translations | [i18n.rs](src/i18n.rs) and the `tr!` macro right in the code |
 | Colours and themes | [ui/theme.rs](src/ui/theme.rs) |
@@ -85,6 +86,7 @@ Areas of the application, `src/app/`:
 | [pack_delete.rs](src/app/pack_delete.rs) | "Delete with its mods": what goes, what stays and who keeps it |
 | [saves_tab.rs](src/app/saves_tab.rs) | Saves: a save's mods, comparing, renaming, deleting |
 | [translations_tab.rs](src/app/translations_tab.rs) | Which mods need a translation, finding one for a mod or for the whole modpack, ticks, subscribing |
+| [machine_translation.rs](src/app/machine_translation.rs) | Machine translation: downloading languages, the ticked mods, progress |
 | [optimizer_tab.rs](src/app/optimizer_tab.rs) | Running and rolling back texture optimization, the video memory check before playing |
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Log analysis, the companion, the last working order |
 | [backups_tab.rs](src/app/backups_tab.rs) | Copies of the load order, saves and settings: listing them and putting them back |
@@ -198,7 +200,8 @@ Among mods whose order doesn't matter, the group decides (frameworks, races, ite
 
 | File | What it does |
 |---|---|
-| [optimizer.rs](src/optimizer.rs) | Compressing textures to DDS, rollback, video memory estimate, fixing textures flipped between 1.6 and 1.7 |
+| [mod_install.rs](src/mod_install.rs) | A mod dropped on the window as a folder, a .zip or a .7z: is it a mod, and its copy in Mods |
+| [optimizer.rs](src/optimizer.rs) | Compressing textures to DDS, rollback, video memory estimate, fixing textures stored the wrong way up |
 | [load_folders.rs](src/optimizer/load_folders.rs) | The folders and textures the installed RimWorld loads, `LoadFolders.xml` included |
 
 ## Settings and small things
@@ -227,6 +230,7 @@ All in `src/ui/`. Screens only draw and call `App`'s methods.
 | [view_saves.rs](src/ui/view_saves.rs) | Saves |
 | [pack_view.rs](src/ui/pack_view.rs) | What Modpacks and Saves share: the list on the left, the mods of the open one, the card with the missing ones |
 | [view_translations.rs](src/ui/view_translations.rs) | Translations |
+| [view_machine_translation.rs](src/ui/view_machine_translation.rs) | Machine translation and its card in Settings |
 | [view_optimizer.rs](src/ui/view_optimizer.rs) | Optimization |
 | [view_analyzer.rs](src/ui/view_analyzer.rs) | The Log Analyzer and all its sections |
 | [view_backups.rs](src/ui/view_backups.rs) | Settings → Backups |

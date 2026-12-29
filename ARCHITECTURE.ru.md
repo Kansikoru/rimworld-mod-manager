@@ -55,6 +55,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | «Обновились с последнего сейва» | [mod_updates.rs](src/mod_updates.rs), [app/updated_mods.rs](src/app/updated_mods.rs), [ui/view_updated.rs](src/ui/view_updated.rs) |
 | Вкладку Workshop и «Скачанные» | [workshop_browse.rs](src/workshop_browse.rs), [app/workshop_tab.rs](src/app/workshop_tab.rs), [ui/view_workshop.rs](src/ui/view_workshop.rs) |
 | Поиск переводов | [matcher.rs](src/matcher.rs), [app/translations_tab.rs](src/app/translations_tab.rs) |
+| Машинный перевод модов | [translator.rs](src/translator.rs), [translator/](src/translator), [app/machine_translation.rs](src/app/machine_translation.rs) |
 | Разбор логов и вылетов | [analyzer.rs](src/analyzer.rs) |
 | Тексты и переводы интерфейса | [i18n.rs](src/i18n.rs) и макрос `tr!` прямо в коде |
 | Цвета и темы | [ui/theme.rs](src/ui/theme.rs) |
@@ -85,6 +86,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [pack_delete.rs](src/app/pack_delete.rs) | «Удалить вместе с модами»: что удалится, что останется и кто это держит |
 | [saves_tab.rs](src/app/saves_tab.rs) | Сохранения: моды из сохранения, сравнение, переименование, удаление |
 | [translations_tab.rs](src/app/translations_tab.rs) | Каким модам нужен перевод, поиск для одного мода и для всей сборки, галочки, подписка |
+| [machine_translation.rs](src/app/machine_translation.rs) | Машинный перевод: скачивание языков, отмеченные моды, ход работы |
 | [optimizer_tab.rs](src/app/optimizer_tab.rs) | Запуск и откат оптимизации текстур, проверка видеопамяти перед игрой |
 | [analyzer_tab.rs](src/app/analyzer_tab.rs) | Анализ лога, компаньон, последний рабочий порядок |
 | [backups_tab.rs](src/app/backups_tab.rs) | Копии порядка модов, сейвов и настроек: список и восстановление |
@@ -198,7 +200,8 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 
 | Файл | За что отвечает |
 |---|---|
-| [optimizer.rs](src/optimizer.rs) | Сжатие текстур в DDS, откат, расчёт видеопамяти, исправление перевёрнутых текстур между 1.6 и 1.7 |
+| [mod_install.rs](src/mod_install.rs) | Мод, перетащенный в окно папкой, .zip или .7z: проверка, мод ли это, и копия в Mods |
+| [optimizer.rs](src/optimizer.rs) | Сжатие текстур в DDS, откат, расчёт видеопамяти, исправление перевёрнутых текстур |
 | [load_folders.rs](src/optimizer/load_folders.rs) | Папки и текстуры, которые загружает установленная версия RimWorld, с учётом `LoadFolders.xml` |
 
 ## Настройки и мелочи
@@ -227,6 +230,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [view_saves.rs](src/ui/view_saves.rs) | Сохранения |
 | [pack_view.rs](src/ui/pack_view.rs) | Общее у «Сборок» и «Сохранений»: список слева, моды открытой сборки или сейва, карточка с недостающими |
 | [view_translations.rs](src/ui/view_translations.rs) | Переводы |
+| [view_machine_translation.rs](src/ui/view_machine_translation.rs) | Машинный перевод и его карточка в Настройках |
 | [view_optimizer.rs](src/ui/view_optimizer.rs) | Оптимизация |
 | [view_analyzer.rs](src/ui/view_analyzer.rs) | Анализатор логов и все его разделы |
 | [view_backups.rs](src/ui/view_backups.rs) | Настройки → Бэкапы |
