@@ -1,5 +1,27 @@
 # Release history / История версий
 
+## [v2.3.1](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.3.1)
+
+If you used machine translation in 2.3.0, please update. It also translated the inner names some mods use, and mods such as Mana Odyssey broke. That no longer happens, and the app cleans the translations you already have at the first start. What you changed in them by hand stays.
+
+Press **Download** on the Workshop tab, and the app tells you at once if the mod needs others you don't have. You can download them all together. The Workshop database now comes by itself in the background, there is no button to remember.
+
+**Settings > Companion mods** has a new card: Smart Colony QoL, one mod for RimWorld 1.7 instead of Allow Tool, Pick Up And Haul, Common Sense and some 30 more. It is optional. If you turn it on, the app offers to turn off the mods it replaces.
+
+How many copies of a save to keep is now set in **Settings > Backups**.
+
+Fixed: a ready translation that lists Harmony among its needs was taken for a translation of Harmony, and its mod was shown as not translated.
+
+Если вы пользовались машинным переводом в 2.3.0, обновитесь. Он переводил и внутренние имена, которые нужны самим модам, и моды вроде Mana Odyssey ломались. Теперь такого не будет, а уже готовые переводы программа почистит сама при первом запуске. Ваши правки в них останутся.
+
+Нажмите **Скачать** на вкладке Workshop, и программа сразу скажет, если моду нужны другие моды, которых у вас нет. Их можно скачать все вместе. База Workshop теперь загружается сама в фоне, помнить о кнопке не нужно.
+
+В «Настройки → Моды-компаньоны» появилась карточка Smart Colony QoL. Это один мод для RimWorld 1.7 вместо Allow Tool, Pick Up And Haul, Common Sense и ещё около 30. Ставить его не обязательно. Если включите, программа предложит выключить моды, которые он заменяет.
+
+Сколько копий сейва хранить, теперь задаётся в «Настройки → Бэкапы».
+
+Исправили: готовый перевод, которому нужен Harmony, программа принимала за перевод самого Harmony, а его мод показывала как непереведённый.
+
 ## [v2.3.0](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.3.0)
 
 If a mod has no translation, the app can now translate it for you. Open **Settings > Translator** and download the language to translate from, mostly it is English. Then go to **Translations > Machine translation**, tick your mods and press **Translate**.
