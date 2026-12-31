@@ -258,8 +258,10 @@ fn walk(node: &Node, path: &str, kind: &str, active: &HashSet<String>, out: &mut
     }
 }
 
-/// `DefInjectionUtility.ShouldCheckMissingInjection`: a field that must be translated, or one the
-/// game says nothing about whose text is more than a word.
+/// A field that must be translated, or one of a mod's own that is surely for people. The game
+/// itself takes any text of more than a word for one (`ShouldCheckMissingInjection`), but there a mod
+/// may keep the links of a skill tree (`ripen rewind`) or the steps of an effect, and breaks without
+/// them. A text left in its language breaks nothing.
 fn is_text(field: &str, text: &str) -> bool {
     let text = text.trim();
     if MUST.contains(field) {
@@ -268,7 +270,58 @@ fn is_text(field: &str, text: &str) -> bool {
     // `Child, Adult`: names of the game's own values. A path, a formula: not for people, either.
     let name = |part: &str| part.starts_with(char::is_uppercase) && part.chars().all(char::is_alphanumeric);
     let names = text.contains(',') && text.split(',').all(|part| name(part.trim()));
-    text.contains(' ') && text.chars().any(char::is_alphabetic) && !text.contains(['/', '=']) && !names
+    let words = text.contains(' ') && text.chars().any(char::is_alphabetic) && !text.contains(['/', '=']) && !names;
+    words && (names_a_text(field) || is_sentence(text))
+}
+
+/// `gizmoDescription`, `bodyPartLabel`, but not `labelColor`.
+fn names_a_text(field: &str) -> bool {
+    const TEXTS: [&str; 15] = [
+        "label",
+        "labels",
+        "desc",
+        "description",
+        "descriptions",
+        "text",
+        "texts",
+        "message",
+        "messages",
+        "title",
+        "tooltip",
+        "tip",
+        "tips",
+        "letter",
+        "shown",
+    ];
+    const NOT_TEXTS: [&str; 12] = [
+        "color", "colour", "key", "def", "path", "tag", "size", "offset", "scale", "position", "anchor", "font",
+    ];
+    let mut words: Vec<String> = Vec::new();
+    let mut small = false;
+    for c in field.chars() {
+        if words.is_empty() || c == '_' || (c.is_uppercase() && small) {
+            words.push(String::new());
+        }
+        small = c.is_lowercase();
+        if let Some(word) = words.last_mut().filter(|_| c != '_') {
+            word.extend(c.to_lowercase());
+        }
+    }
+    words.iter().any(|word| TEXTS.contains(&word.as_str()))
+        && !words.last().is_some_and(|word| NOT_TEXTS.contains(&word.as_str()))
+}
+
+fn is_sentence(text: &str) -> bool {
+    text.starts_with(char::is_uppercase)
+        && text.ends_with(['.', '!', '?'])
+        && text.split_whitespace().count() > 3
+        && !text.contains(['_', ':', ';'])
+}
+
+/// Whether a text translated by an older version is still one to translate.
+pub fn is_still_text(kind: &str, path: &str, text: &str) -> bool {
+    let field = path.rsplit('.').find(|part| part.parse::<usize>().is_err());
+    kind == KEYED || field.is_some_and(|field| is_text(field, text))
 }
 
 /// `Keyed` texts of the mod's language folder `language` ("English", "Russian").
@@ -493,7 +546,7 @@ mod tests {
         let guns = "<Defs>\
             <ThingDef ParentName=\"Base\"><defName>Gun</defName><label>charge &amp; gun</label><texPath>Things/My Gun</texPath>\
               <tools><li MayRequire=\"off.mod\"><label>gone</label></li><li><label>barrel</label></li></tools>\
-              <comps><li Class=\"X\"><someText>two words</someText><key>word</key><stages>Child, Adult</stages></li></comps></ThingDef>\
+              <comps><li Class=\"X\"><someText>two words</someText><key>word</key><parent>wisp east path</parent><stages>Child, Adult</stages></li></comps></ThingDef>\
             <ThingDef ParentName=\"Base\"><defName>Bare</defName><label>bare</label><tools Inherit=\"False\"/></ThingDef>\
             <RulePackDef><defName>Names</defName><rulePack><rulesStrings><li>r-&gt;a big [thing]</li></rulesStrings></rulePack></RulePackDef>\
             <ThingDef><defName>1911</defName><label>no such element</label></ThingDef>\
@@ -536,6 +589,37 @@ mod tests {
         assert!(left.contains(&"Gun.comps.0.someText"), "another list of the same def");
         assert!(!left.contains(&"Gun.tools.1.label") && left.contains(&"Bare.label") && left.contains(&"Gun.label"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_a_mod_keeps_for_itself_is_not_a_text() {
+        // Mana Odyssey: the links of a skill tree, the sounds and the steps of an effect.
+        for (field, text) in [
+            ("links", "ripen rewind"),
+            ("links", "p_charge_capacitor_1 capacitor"),
+            ("cues", "1.2:MO_Sfx_Light_Zonestart_M, loop:MO_Sfx_Light_Zone_M"),
+            ("name", "little stars, smeared"),
+            ("parent", "wisp east path"),
+            ("opacity", "0:1, 0.15:0.9 outQuad, 0.9:0"),
+            ("vehicleJobLimitations", "(RepairVehicle, 5)"),
+            ("terrains", "Gravel 0.18"),
+            ("labelColor", "RGB(1, 0, 0)"),
+            ("texture", "my gun"),
+        ] {
+            assert!(!is_text(field, text), "{field}: {text}");
+        }
+        for (field, text) in [
+            ("label", "bed"),
+            ("gizmoDescription", "Fire for effect"),
+            ("bodyPartLabel", "left ear"),
+            ("tips", "Wash your clothes"),
+            ("shownMaterialName", "Word Bearers"),
+            ("unknown", "Pull the pin and throw it."),
+        ] {
+            assert!(is_text(field, text), "{field}: {text}");
+        }
+        assert!(!is_still_text("X.TreeDef", "Tree.links.12", "ripen rewind"));
+        assert!(is_still_text("ThingDef", "Gun.tools.0.label", "stock") && is_still_text(KEYED, "links", "a b"));
     }
 
     #[test]

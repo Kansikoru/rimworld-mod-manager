@@ -15,6 +15,9 @@ const FOLDER: &str = "RimWorldModManagerTranslation";
 const ALWAYS: &str = "Always";
 /// What was translated from what, for the next time.
 const KEPT: &str = "Texts";
+/// Beside the texts: they are chosen by the rules of 2.3.1. The version before also translated what
+/// mods keep for themselves, and broke them.
+const CHOSEN: &str = "chosen_by_2.3.1.txt";
 
 pub fn root(mods_dir: &Path) -> PathBuf {
     mods_dir.join(FOLDER)
@@ -135,6 +138,11 @@ fn escaped(text: &str) -> String {
 
 /// Writes the translation of one mod and what tells the game of it.
 pub fn save(root: &Path, one: &ModTranslation) -> std::io::Result<()> {
+    write(root, one)?;
+    write_about(root)
+}
+
+fn write(root: &Path, one: &ModTranslation) -> std::io::Result<()> {
     let files = one.files(root);
     for (file, lines) in &files {
         let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<LanguageData>\n");
@@ -163,8 +171,7 @@ pub fn save(root: &Path, one: &ModTranslation) -> std::io::Result<()> {
     }
     std::fs::create_dir_all(root.join(KEPT))?;
     let json = serde_json::to_string_pretty(one).map_err(std::io::Error::other)?;
-    crate::fs_util::write_atomic(&one.kept_in(root), json)?;
-    write_about(root)
+    crate::fs_util::write_atomic(&one.kept_in(root), json)
 }
 
 pub fn language_dir(root: &Path, id: &str, language: &str) -> PathBuf {
@@ -192,9 +199,34 @@ pub fn remove(
 
 /// A mod written by an older version gets what the game needs of it now.
 pub fn bring_up_to_date(root: &Path) {
-    if root.join(KEPT).is_dir() && !root.join(ALWAYS).is_dir() {
+    if !root.join(KEPT).is_dir() {
+        return;
+    }
+    if !root.join(ALWAYS).is_dir() {
         let _ = write_about(root);
     }
+    let chosen = root.join(KEPT).join(CHOSEN);
+    if !chosen.exists() && take_out_what_is_not_text(root) {
+        let _ = std::fs::write(chosen, "");
+    }
+}
+
+/// What the player has changed by hand stays. `false`: a file can't be read or written, so it is
+/// tried again the next time.
+fn take_out_what_is_not_text(root: &Path) -> bool {
+    let mut whole = true;
+    for one in all(root) {
+        let text = |line: &Line| super::texts::is_still_text(&line.kind, &line.path, &line.text);
+        if one.lines.iter().all(text) {
+            continue;
+        }
+        let done = load(root, &one.id, &one.language).is_ok_and(|mut one| {
+            one.lines.retain(|line| line.by_hand || text(line));
+            write(root, &one).is_ok()
+        });
+        whole &= done;
+    }
+    whole
 }
 
 fn write_about(root: &Path) -> std::io::Result<()> {
@@ -316,6 +348,42 @@ mod tests {
         let bin = |dir: &Path| std::fs::remove_dir_all(dir).map_err(|e| e.to_string());
         remove(&root, "Some.Mod", "Russian", &bin).unwrap();
         assert!(all(&root).is_empty() && !file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_an_older_version_translated_by_mistake_is_taken_out() {
+        let dir = std::env::temp_dir().join(format!("rwmm_pack_old_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = root(&dir);
+        let line = |kind: &str, path: &str, text: &str, by_hand: bool| Line {
+            kind: kind.into(),
+            path: path.into(),
+            text: text.into(),
+            translated: Some("перевод".into()),
+            by_hand,
+        };
+        let one = ModTranslation {
+            id: "some.mod".into(),
+            name: "Some Mod".into(),
+            language: "Russian".into(),
+            names: Vec::new(),
+            lines: vec![
+                line("X.TreeDef", "Tree.label", "tree", false),
+                line("X.TreeDef", "Tree.links.0", "ripen rewind", false),
+                line("X.TreeDef", "Tree.links.1", "core bolt", true),
+                line("X.VfxDef", "Vfx.cues.0", "0:MO_Sfx, loop:MO_Sfx_M", false),
+            ],
+        };
+        save(&root, &one).unwrap();
+        bring_up_to_date(&root);
+        let left = load(&root, "some.mod", "Russian").unwrap();
+        let paths: Vec<&str> = left.lines.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(paths, ["Tree.label", "Tree.links.1"]);
+        let of = |kind: &str| file_of(&root, "some.mod", "Russian", kind);
+        let xml = std::fs::read_to_string(of("X.TreeDef")).unwrap();
+        assert!(!xml.contains("links.0") && xml.contains("Tree.label") && !of("X.VfxDef").exists());
+        assert!(root.join(KEPT).join(CHOSEN).is_file() && all(&root).len() == 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

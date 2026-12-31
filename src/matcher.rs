@@ -87,23 +87,33 @@ pub fn find_parent_package_id(
 ) -> Option<String> {
     let id_lower = m.package_id.to_lowercase();
 
-    // 0. Check modDependencies (excluding protected IDs)
-    for dep in &m.dependencies {
-        let dep_lower = dep.to_lowercase();
-        if !is_protected_package_id(&dep_lower) && dep_lower != id_lower && id_to_index.contains_key(&dep_lower) {
-            return Some(dep.clone());
-        }
-    }
-
-    // 1. Check load_after & force_load_after
-    for target in m.load_after.iter().chain(m.force_load_after.iter()) {
-        let target_lower = target.to_lowercase();
-        if !is_protected_package_id(&target_lower)
-            && target_lower != id_lower
-            && id_to_index.contains_key(&target_lower)
-        {
-            return Some(target.clone());
-        }
+    // 0. What it needs, then what it loads after. A translation often lists what its mod needs as
+    // well, Harmony first: the mod is the one it is called after, or the first that isn't a library.
+    let named = m.dependencies.iter().chain(&m.load_after).chain(&m.force_load_after);
+    let mods: Vec<(&String, String)> = named
+        .map(|id| (id, id.to_lowercase()))
+        .filter(|(_, id)| !is_protected_package_id(id) && *id != id_lower && id_to_index.contains_key(id))
+        .collect();
+    let own_name = clean_name(&m.name);
+    let called = |id: &String| {
+        let names = name_to_id.iter().filter(|(_, of)| *of == id).map(|(name, _)| name);
+        names
+            .filter(|name| own_name.contains(name.as_str()))
+            .map(|name| name.chars().count())
+            .find(|n| *n > 3)
+    };
+    let library = |id: &str| id.starts_with("ludeon.rimworld") || crate::models::OPTIMIZER_BLACKLIST.contains(&id);
+    let best = mods
+        .iter()
+        .rev()
+        .filter_map(|one| Some((called(&one.1)?, one)))
+        .max_by_key(|(n, _)| *n)
+        .map(|(_, one)| one);
+    let best = best
+        .or_else(|| mods.iter().find(|(_, id)| !library(id)))
+        .or(mods.first());
+    if let Some((id, _)) = best {
+        return Some((*id).clone());
     }
 
     // 2. Strip package ID suffixes (e.g. "latta.devl10n.zh" -> "latta.devl10n")
@@ -451,6 +461,44 @@ pub fn filter_and_rank_workshop_translations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 31.12.2026: the translation of Mana Odyssey was taken for one of Harmony, and the mod for one
+    /// without a translation.
+    #[test]
+    fn a_translation_belongs_to_the_mod_it_is_called_after() {
+        let a_mod = |id: &str, name: &str, needs: &[&str]| ModInfo {
+            package_id: id.into(),
+            name: name.into(),
+            dependencies: needs.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        };
+        let translation = |id: &str, name: &str, needs: &[&str]| ModInfo {
+            languages: vec!["Russian".into()],
+            ..a_mod(id, name, needs)
+        };
+        let (harmony, dlc) = ("brrainz.harmony", "Ludeon.RimWorld.Royalty");
+        let mut mods = vec![
+            a_mod(harmony, "Harmony", &[]),
+            a_mod(dlc, "Royalty", &[]),
+            a_mod("jc.mana", "MANA ODYSSEY", &[]),
+            a_mod("jc.addon", "Mana Odyssey: Addon", &[]),
+            a_mod("x.terrors", "Terrors of the Rim", &[]),
+            translation(
+                "ru.a",
+                "MANA ODYSSEY [RU] — Русский перевод",
+                &[harmony, dlc, "JC.Mana"],
+            ),
+            translation("ru.b", "Mana Odyssey: Addon RU", &["jc.mana", "jc.addon"]),
+            translation("ru.c", "Ужасы", &[dlc, "x.terrors"]),
+            translation("ru.d", "Harmony RU", &[harmony]),
+        ];
+        classify_and_link_translations(&mut mods);
+        let of: Vec<Option<&str>> = mods[5..].iter().map(|m| m.translation_of.as_deref()).collect();
+        assert_eq!(
+            of,
+            [Some("JC.Mana"), Some("jc.addon"), Some("x.terrors"), Some(harmony)]
+        );
+    }
 
     /// Real mods of 30.11.2026 that the strict rule doesn't take for translations:
     /// name, languages, Defs, DLLs, whether a mod they depend on is there.
