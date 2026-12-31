@@ -476,7 +476,7 @@ impl App {
             if self.steam_busy() {
                 return;
             }
-            self.download_workshop_item(&new.new_workshop_id);
+            self.download_workshop_items(vec![new.new_workshop_id.clone()]);
         }
         // Two mods with one package ID can't be told apart in the list: the game itself asks to
         // keep one of them, and so does the card of duplicates.

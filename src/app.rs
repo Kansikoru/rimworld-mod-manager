@@ -44,6 +44,7 @@ mod picture;
 mod program_update;
 mod report;
 mod saves_tab;
+pub mod smart_colony_tab;
 mod steamcmd_tab;
 mod tab_windows;
 mod translations_tab;
@@ -355,8 +356,16 @@ pub enum PendingQuestion {
     TurnOff(Vec<String>),
     /// Machine translations of several mods, by the mods' IDs.
     RemoveTranslations(Vec<String>),
+    /// Smart Colony QoL is to be turned on; these active mods go off for it.
+    SmartColony(Vec<String>),
     /// Mods dropped on the window, some of them installed already.
     InstallDropped(Vec<drop_install::Incoming>),
+    /// A mod of the Workshop is to be downloaded, and others it needs aren't here.
+    DownloadNeeds {
+        id: String,
+        title: String,
+        needs: Vec<crate::workshop_browse::WorkshopItem>,
+    },
     /// Settings were loaded from a file: restart now or later (item 22).
     RestartAfterImport,
     /// The first start: turn the seasonal look on or not (asked once).
@@ -698,6 +707,8 @@ pub struct App {
     pub workshop_index: Option<std::sync::Arc<crate::workshop_db::WorkshopIndex>>,
     /// (downloaded now, result): loading the saved index at start, or a download.
     workshop_index_rx: Option<Receiver<(bool, Result<crate::workshop_db::WorkshopIndex, String>)>>,
+    /// It was looked at this start whether the index is there and fresh.
+    workshop_index_checked: bool,
     /// Workshop items asked about (missing mods of a modpack), and the answers: the title of
     /// each one that's there; one Steam doesn't return is removed or hidden.
     pub ws_item_checked: HashSet<String>,
@@ -1132,6 +1143,7 @@ impl App {
             mod_updates_quiet: false,
             workshop_index: None,
             workshop_index_rx: None,
+            workshop_index_checked: false,
             ws_item_checked: HashSet::new(),
             ws_item_titles: HashMap::new(),
             ws_item_rx: None,
@@ -1201,6 +1213,7 @@ impl App {
                 downloaded,
                 downloaded_rx: None,
                 downloaded_asked: false,
+                needs_rx: None,
                 previews: std::collections::HashMap::new(),
                 preview_tx: None,
                 preview_rx: None,
@@ -1441,6 +1454,11 @@ impl App {
                     self.status_message = fmt(t.get(TranslationKey::WorkshopDbError), &[&e]);
                 }
                 Err(_) => {}
+            }
+            // Nobody has to know there is a button for it: it comes by itself, quietly.
+            let first = !std::mem::replace(&mut self.workshop_index_checked, true);
+            if first && !cfg!(test) && (self.workshop_index.is_none() || crate::workshop_db::is_old()) {
+                self.workshop_index_rx = Some(self.spawn_task(|| (false, crate::workshop_db::download())));
             }
         }
         if let Some(result) = take_finished(&mut self.mod_updates_rx) {
@@ -2455,7 +2473,7 @@ impl App {
         })
     }
 
-    /// Downloads RimSort's Workshop database (~47 MB) in the background and keeps an index.
+    /// Downloads RimSort's Workshop database (~4 MB) in the background and keeps an index.
     pub fn download_workshop_index(&mut self) {
         if self.workshop_index_rx.is_some() {
             return;
@@ -3789,6 +3807,7 @@ impl eframe::App for App {
         self.poll_optimizer_run();
         self.poll_dropped();
         self.poll_machine_translation(ctx);
+        self.poll_needs();
         self.accept_drops(ctx);
         if self.optimizer.scan_rx.is_some() || self.optimizer.rollback_rx.is_some() || self.optimizer.vram_rx.is_some()
         {
@@ -4290,7 +4309,7 @@ impl App {
 
     /// Modal window for `pending_question`: unsaved load order (Play / close) and DDS files
     /// that are not in the manager's log after a rollback.
-    fn render_question(&mut self, ctx: &egui::Context) {
+    pub(crate) fn render_question(&mut self, ctx: &egui::Context) {
         let Some(question) = self.pending_question.clone() else {
             return;
         };
@@ -4390,6 +4409,17 @@ impl App {
                 tr!("Отключить", "Turn off", "关闭"),
                 self.i18n.get(TranslationKey::BtnCancel),
             ),
+            PendingQuestion::SmartColony(_) => (
+                tr!("Заменить моды?", "Replace the mods?", "替换这些模组？"),
+                tr!(
+                    "Smart Colony QoL умеет то же, что эти моды. Программа выключит их и включит его. Файлы останутся на диске.",
+                    "Smart Colony QoL does what these mods do. The app turns them off and turns it on. Their files stay on disk.",
+                    "Smart Colony QoL 包含这些模组的功能。程序会关闭它们并启用它。文件仍保留在磁盘上。"
+                )
+                .to_string(),
+                tr!("Заменить", "Replace", "替换"),
+                self.i18n.get(TranslationKey::BtnCancel),
+            ),
             PendingQuestion::RemoveTranslations(ids) => (
                 tr!("Удалить переводы?", "Delete the translations?", "删除这些翻译？"),
                 tr!(
@@ -4424,6 +4454,17 @@ impl App {
                     )
                 }
             }
+            PendingQuestion::DownloadNeeds { title, .. } => (
+                tr!("Нужны ещё моды", "More mods are needed", "还需要其他模组"),
+                tr!(
+                    "Для «{}» нужны и эти моды, у вас их нет. Скачать всё вместе?",
+                    "\"{}\" needs these mods too, and you don't have them. Download everything together?",
+                    "「{}」还需要以下模组，而您尚未安装。要一起下载吗？",
+                    title
+                ),
+                tr!("Скачать всё", "Download all", "全部下载"),
+                tr!("Только этот мод", "Only this mod", "仅此模组"),
+            ),
             PendingQuestion::Seasons => (
                 tr!("Сезонное оформление", "Seasonal look", "季节装饰"),
                 tr!(
@@ -4501,7 +4542,7 @@ impl App {
                         }
                     });
                 }
-                PendingQuestion::RemoveTranslations(ids) => {
+                PendingQuestion::RemoveTranslations(ids) | PendingQuestion::SmartColony(ids) => {
                     ui.add_space(8.0);
                     windows::list_above(ui, room, 48.0, |ui| {
                         for id in ids {
@@ -4515,6 +4556,14 @@ impl App {
                     windows::list_above(ui, room, 48.0, |ui| {
                         for i in incoming.iter().filter(|i| i.known || !any_known) {
                             small(ui, &i.found.name);
+                        }
+                    });
+                }
+                PendingQuestion::DownloadNeeds { needs, .. } => {
+                    ui.add_space(8.0);
+                    windows::list_above(ui, room, 48.0, |ui| {
+                        for need in needs {
+                            small(ui, &need.title);
                         }
                     });
                 }
@@ -4558,7 +4607,9 @@ impl App {
                     || matches!(&question, PendingQuestion::InstallDropped(i) if !i.iter().any(|i| i.known))
                     || matches!(
                         question,
-                        PendingQuestion::TurnOff(_) | PendingQuestion::RemoveTranslations(_)
+                        PendingQuestion::TurnOff(_)
+                            | PendingQuestion::RemoveTranslations(_)
+                            | PendingQuestion::SmartColony(_)
                     );
                 if !own_cancel && secondary_button(ui, self.i18n.get(TranslationKey::BtnCancel)).clicked() {
                     answer = Answer::Cancel;
@@ -4595,6 +4646,7 @@ impl App {
             (PendingQuestion::RemovedFromSave { .. }, Answer::Primary) => self.undo_active(),
             (PendingQuestion::RemovedFromSave { .. }, Answer::Secondary) => self.keep_off_until_saved = true,
             (PendingQuestion::TurnOff(ids), Answer::Primary) => self.turn_off_asked(&ids),
+            (PendingQuestion::SmartColony(off), Answer::Primary) => self.smart_colony_asked(&off),
             (PendingQuestion::RemoveTranslations(ids), Answer::Primary) => self.remove_translations_asked(&ids),
             (PendingQuestion::InstallDropped(incoming), Answer::Primary) => self.install_dropped(incoming),
             (PendingQuestion::InstallDropped(mut incoming), Answer::Secondary) => {
@@ -4603,6 +4655,13 @@ impl App {
                     incoming.retain(|i| !i.known);
                     self.install_dropped(incoming);
                 }
+            }
+            (PendingQuestion::DownloadNeeds { id, needs, .. }, Answer::Primary) => {
+                let needs = needs.into_iter().map(|need| need.id);
+                self.download_workshop_items(needs.chain([id]).collect());
+            }
+            (PendingQuestion::DownloadNeeds { id, .. }, Answer::Secondary) => {
+                self.download_workshop_items(vec![id]);
             }
             (PendingQuestion::RestartAfterImport, Answer::Primary) => self.restart(ctx),
             // Escape keeps the look as it is (on): the question isn't asked again either way.

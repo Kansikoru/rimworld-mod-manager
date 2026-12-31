@@ -163,6 +163,84 @@ fn render_companion_card(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// Smart Colony QoL: one mod in the place of many.
+fn smart_colony_card(app: &mut App, ui: &mut Ui) {
+    use crate::app::smart_colony_tab::PACKAGE_ID;
+    use crate::i18n::tr;
+    let folder = app.find_mod(PACKAGE_ID).map(|m| m.dir_path.clone());
+    let on = app.active_mods.iter().any(|id| id.eq_ignore_ascii_case(PACKAGE_ID));
+    let replaced = app.replaced_by_smart_colony().len();
+    let fits = app.steam_paths.engine == GameEngine::Waylith;
+    ui.add_space(8.0);
+    full_card(ui, |ui| {
+        group_title(ui, "Smart Colony QoL");
+        hint(
+            ui,
+            tr!(
+                "Один мод вместо десятков мелких. В нём есть то, что делают Allow Tool, Pick Up And Haul, Common Sense, Simple Sidearms, Replace Stuff, Achtung! и ещё около 30 модов. Те из них, что включены, программа выключит. Нужны RimWorld 1.7 и Harmony.",
+                "One mod instead of dozens of small ones. It does what Allow Tool, Pick Up And Haul, Common Sense, Simple Sidearms, Replace Stuff, Achtung! and some 30 more mods do. The app turns off those that are on. It needs RimWorld 1.7 and Harmony.",
+                "一个模组取代数十个小模组。包含 Allow Tool、Pick Up And Haul、Common Sense、Simple Sidearms、Replace Stuff、Achtung! 等约 30 多个模组的功能。程序会关闭其中已启用的模组。需要 RimWorld 1.7 和 Harmony。"
+            ),
+        );
+        ui.add_space(6.0);
+        let t = app.i18n;
+        let (status, color) = match &folder {
+            _ if !fits => (
+                tr!(
+                    "Работает только в RimWorld 1.7.",
+                    "Works only in RimWorld 1.7.",
+                    "仅适用于 RimWorld 1.7。"
+                )
+                .to_string(),
+                THEME.accent_amber,
+            ),
+            None => (
+                t.get(TranslationKey::CompanionStatusMissing).to_string(),
+                THEME.text_muted,
+            ),
+            _ if !on => (
+                t.get(TranslationKey::CompanionStatusOff).to_string(),
+                THEME.accent_amber,
+            ),
+            _ if replaced > 0 => (
+                tr!(
+                    "Включён, но включены и моды, которые он заменяет: {}",
+                    "On, but so are mods it replaces: {}",
+                    "已启用，但仍启用了 {} 个被它取代的模组",
+                    replaced
+                ),
+                THEME.accent_amber,
+            ),
+            _ => (tr!("Включён.", "On.", "已启用。").to_string(), THEME.accent_emerald),
+        };
+        ui.add(egui::Label::new(egui::RichText::new(status).color(color).size(12.0)).wrap());
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::new(8.0, 8.0);
+            let label = if folder.is_none() {
+                Some(t.get(TranslationKey::WsDownload))
+            } else if !on {
+                Some(t.get(TranslationKey::CompanionBtnEnable))
+            } else if replaced > 0 {
+                Some(tr!("Выключить их", "Turn them off", "关闭它们"))
+            } else {
+                None
+            };
+            if let Some(label) = label.filter(|_| fits) {
+                let free = !app.steam_busy() && !app.checking_needs();
+                if button_if(ui, free, None, label, ButtonStyle::Primary).clicked() {
+                    app.turn_on_smart_colony();
+                }
+            }
+            if let Some(folder) = folder {
+                if secondary_button_icon(ui, ICON_FOLDER, t.get(TranslationKey::SteamCmdBtnFolder)).clicked() {
+                    open_external(folder);
+                }
+            }
+        });
+    });
+}
+
 /// Which tabs the top bar shows (U1): four can be hidden, the Log Analyzer can get a
 /// short label or an icon, Settings an icon. Mods and Settings always stay.
 fn render_tabs_card(app: &mut App, ui: &mut Ui) {
@@ -261,7 +339,7 @@ impl Section {
             Section::Paths => crate::i18n::tr!("Папки и файлы", "Folders and files", "文件夹和文件"),
             Section::Launch => crate::i18n::tr!("Запуск игры", "Game launch", "启动游戏"),
             Section::Steam => crate::i18n::tr!("Steam и SteamCMD", "Steam and SteamCMD", "Steam 和 SteamCMD"),
-            Section::Companion => crate::i18n::tr!("Мод-компаньон", "Companion mod", "伴侣模组"),
+            Section::Companion => crate::i18n::tr!("Моды-компаньоны", "Companion mods", "伴侣模组"),
             Section::Order => crate::i18n::tr!("Порядок загрузки", "Load order", "加载顺序"),
             Section::Mods => crate::i18n::tr!("Версии и копии", "Versions and copies", "版本和副本"),
             Section::Translator => crate::i18n::tr!("Переводчик", "Translator", "翻译器"),
@@ -456,7 +534,10 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                     Section::Paths => paths_section(app, ui),
                     Section::Launch => launch_section(app, ui),
                     Section::Steam => render_steamcmd_card(app, ui),
-                    Section::Companion => render_companion_card(app, ui),
+                    Section::Companion => {
+                        render_companion_card(app, ui);
+                        smart_colony_card(app, ui);
+                    }
                     Section::Order => {
                         community_db_card(app, ui);
                         ui.add_space(8.0);
@@ -949,27 +1030,6 @@ fn launch_section(app: &mut App, ui: &mut Ui) {
         ui.add_space(2.0);
         if app.steam_paths.engine == GameEngine::Waylith {
             hint(ui, t.get(TranslationKey::SettingsLaunchWaylithHint));
-        }
-    });
-    ui.add_space(8.0);
-    full_card(ui, |ui| {
-        let mut backup_on = app.backup_save_before_launch;
-        if setting_row(
-            ui,
-            t.get(TranslationKey::SettingsBackupSaveBeforeLaunch),
-            Some(t.get(TranslationKey::SettingsBackupSaveHint)),
-            &mut backup_on,
-        ) {
-            app.backup_save_before_launch = backup_on;
-        }
-        if backup_on {
-            let title = t.get(TranslationKey::SettingsBackupSaveKeepCount);
-            control_row(ui, title, None, Vec2::new(48.0, 24.0), |ui| {
-                ui.add_sized(
-                    [48.0, 24.0],
-                    egui::DragValue::new(&mut app.save_backups_to_keep).range(1..=50),
-                );
-            });
         }
     });
 }

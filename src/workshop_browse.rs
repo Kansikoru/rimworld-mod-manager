@@ -494,6 +494,56 @@ pub fn load_collection_mods(children: &[String], route: &Route) -> Result<Vec<Wo
     .map(|loaded| loaded.items)
 }
 
+/// The mods a mod needs that aren't here yet, with what those need in their turn. The Steam client
+/// knows it for sure; the database (`index`) may be some weeks old.
+pub fn load_missing_needs(
+    id: &str,
+    steam_dll: Option<&Path>,
+    index: Option<&crate::workshop_db::WorkshopIndex>,
+    here: impl Fn(&WorkshopItem) -> bool,
+) -> Result<Vec<WorkshopItem>, String> {
+    let by_steam = steam_dll.map(|dll| missing_needs(id, &here, |ids| fetch_items_via_steam(dll, ids)));
+    let error = match by_steam {
+        Some(Ok(needs)) => return Ok(needs),
+        Some(Err(e)) => e,
+        None => crate::i18n::tr!(
+            "база Workshop ещё не загружена",
+            "the Workshop database isn't loaded yet",
+            "创意工坊数据库尚未加载"
+        )
+        .to_string(),
+    };
+    let Some(index) = index else { return Err(error) };
+    let item = |id: &String| WorkshopItem {
+        id: id.clone(),
+        title: index.name_for_id(id).map_or_else(|| format!("#{id}"), str::to_string),
+        children: index.dependencies.get(id).cloned().unwrap_or_default(),
+        ..Default::default()
+    };
+    missing_needs(id, &here, |ids| Ok(ids.iter().map(item).collect()))
+}
+
+/// `ask`: items with what each needs in `children`.
+fn missing_needs(
+    id: &str,
+    here: impl Fn(&WorkshopItem) -> bool,
+    ask: impl Fn(&[String]) -> Result<Vec<WorkshopItem>, String>,
+) -> Result<Vec<WorkshopItem>, String> {
+    let mut asked = std::collections::HashSet::from([id.to_string()]);
+    let mut above = ask(&[id.to_string()])?;
+    let mut found = Vec::new();
+    loop {
+        let below = above.iter().flat_map(|item| item.children.iter().cloned());
+        let below: Vec<String> = below.filter(|id| asked.insert(id.clone())).collect();
+        if below.is_empty() {
+            return Ok(found);
+        }
+        above = ask(&below)?;
+        above.retain(|item| !here(item));
+        found.extend(above.iter().cloned());
+    }
+}
+
 /// The Steam client query for a page of the tab, and which of its pages (50 items each)
 /// hold the tab's page (30 items): one or two of them, and how many items to skip in the first.
 fn steam_query(q: &BrowseQuery) -> (steam::UgcPageQuery<'_>, std::ops::RangeInclusive<u32>, usize) {
@@ -588,7 +638,10 @@ pub fn fetch_page(q: &BrowseQuery) -> Result<Vec<WorkshopItem>, String> {
                     "User-Agent",
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                 )
-                .set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                .set(
+                    "Accept",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
                 .set("Accept-Language", "en-US,en;q=0.9")
                 .call(),
         )
@@ -887,6 +940,47 @@ pub fn short_count(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_mod_needs_is_followed_down() {
+        // 1 needs 2 and 3; 2 needs 4, and 4 goes round to 1; 5 is below 3.
+        let needs = [("1", "2 3"), ("2", "4 3"), ("3", "5"), ("4", "1 2")];
+        let index = crate::workshop_db::WorkshopIndex {
+            dependencies: needs
+                .map(|(id, of)| (id.to_string(), of.split(' ').map(str::to_string).collect()))
+                .into(),
+            by_id: [(
+                "4".to_string(),
+                ("some.library".to_string(), "Some Library".to_string()),
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let names = |here: &dyn Fn(&WorkshopItem) -> bool| {
+            let found = load_missing_needs("1", None, Some(&index), here).unwrap();
+            found.into_iter().map(|i| i.title).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&|_| false), ["#2", "#3", "Some Library", "#5"]);
+        assert_eq!(
+            names(&|i| i.id == "3"),
+            ["#2", "Some Library"],
+            "5 is for 3, and 3 works"
+        );
+        assert!(load_missing_needs("1", None, None, |_| false).is_err());
+    }
+
+    /// `cargo test --lib live_needs -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_needs() {
+        let dll = steam::detect_steam_paths().steam_dll_path;
+        for id in ["3848099569", "2023507013", "2009463077"] {
+            let began = std::time::Instant::now();
+            let needs = load_missing_needs(id, dll.as_deref(), None, |_| false).unwrap();
+            let names: Vec<&str> = needs.iter().map(|i| i.title.as_str()).collect();
+            println!("{id}: {names:?} in {:?}", began.elapsed());
+        }
+    }
 
     #[test]
     fn downloaded_collections_are_kept_newest_first() {

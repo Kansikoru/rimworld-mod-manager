@@ -95,6 +95,7 @@ Areas of the application, `src/app/`:
 | [report.rs](src/app/report.rs) | What goes into a bug report |
 | [collection_export.rs](src/app/collection_export.rs) | A modpack into a Steam collection: what it lacks, what it has besides, filling it |
 | [content_check.rs](src/app/content_check.rs) | Checking a list by the mods' files: code that is missing, overrides, what a save would lose, reasons for a place, replacements |
+| [smart_colony_tab.rs](src/app/smart_colony_tab.rs) | Smart Colony QoL: downloading it from the Workshop, turning off the mods it replaces |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Finding the broken mod step by step |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Installing SteamCMD and downloading through it |
 | [tab_windows.rs](src/app/tab_windows.rs) | Tabs taken out of the program into windows of their own |

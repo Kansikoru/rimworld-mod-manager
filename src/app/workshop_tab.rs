@@ -1,6 +1,10 @@
 //! Workshop tab: browsing the Steam Workshop, collections, previews and downloads.
 
 use super::*;
+use crate::workshop_browse::WorkshopItem;
+
+/// The mods a mod needs that aren't here.
+type Needs = Result<Vec<WorkshopItem>, String>;
 
 /// State of the Workshop tab: the page shown, its items, previews by URL.
 pub struct WorkshopTabState {
@@ -23,6 +27,8 @@ pub struct WorkshopTabState {
     /// The ones only the link is known of, being asked about; asked once a start.
     pub(super) downloaded_rx: Option<Receiver<Result<Vec<crate::workshop_browse::WorkshopItem>, String>>>,
     pub(super) downloaded_asked: bool,
+    /// The mod to download while what it needs is being asked about.
+    pub needs_rx: Option<(WorkshopItem, Receiver<Needs>)>,
     pub(super) previews: std::collections::HashMap<String, PreviewSlot>,
     pub(super) preview_tx: Option<std::sync::mpsc::Sender<(String, String, u32)>>,
     pub(super) preview_rx: Option<Receiver<(String, Option<egui::ColorImage>)>>,
@@ -285,13 +291,77 @@ impl App {
             .collect()
     }
 
-    /// "Download" on the Workshop tab: Steam subscription or SteamCMD, as set up.
+    /// "Download" on the Workshop tab: Steam subscription or SteamCMD, as set up. If the mod needs
+    /// others that aren't here, the player is asked first.
     pub fn download_workshop_item(&mut self, id: &str) {
-        if self.steam_busy() {
+        let item = self.workshop.items.iter().find(|i| i.id == id).cloned();
+        self.download_with_needs(item.unwrap_or_else(|| WorkshopItem {
+            id: id.to_string(),
+            title: format!("#{id}"),
+            ..Default::default()
+        }));
+    }
+
+    pub(super) fn download_with_needs(&mut self, item: WorkshopItem) {
+        if self.steam_busy() || self.checking_needs() {
             return;
         }
-        self.workshop.requested.insert(id.to_string());
-        self.subscribe_steam_mod(id);
+        let mut ids = self.installed_workshop_ids();
+        ids.extend(self.workshop.requested.iter().cloned());
+        // A copy that isn't from the Workshop has no ID there.
+        let mods = self.all_mods.iter();
+        let own: std::collections::HashSet<String> = mods
+            .flat_map(|m| [m.name.trim().to_lowercase(), m.package_id.to_lowercase()])
+            .collect();
+        let (id, dll, index) = (item.id.clone(), self.steam_queue_dll(), self.workshop_index.clone());
+        let rx = self.spawn_task(move || {
+            let index = index.as_deref();
+            crate::workshop_browse::load_missing_needs(&id, dll.as_deref(), index, |need| {
+                let package = index.and_then(|index| index.package_for_id(&need.id));
+                ids.contains(&need.id)
+                    || own.contains(&need.title.trim().to_lowercase())
+                    || package.is_some_and(|package| own.contains(package))
+            })
+        });
+        self.workshop.needs_rx = Some((item, rx));
+    }
+
+    pub fn checking_needs(&self) -> bool {
+        self.workshop.needs_rx.is_some()
+    }
+
+    pub(crate) fn poll_needs(&mut self) {
+        // Another question or download goes first.
+        if self.pending_question.is_some() || self.steam_busy() {
+            return;
+        }
+        let Some((_, rx)) = &self.workshop.needs_rx else { return };
+        let answer = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            answer => answer.unwrap_or_else(|_| Err(task_lost())),
+        };
+        let Some((item, _)) = self.workshop.needs_rx.take() else {
+            return;
+        };
+        match answer {
+            Ok(needs) if !needs.is_empty() => {
+                self.pending_question = Some(PendingQuestion::DownloadNeeds {
+                    id: item.id,
+                    title: item.title,
+                    needs,
+                });
+            }
+            Ok(_) => self.download_workshop_items(vec![item.id]),
+            Err(e) => {
+                self.download_workshop_items(vec![item.id]);
+                self.status_message = tr!(
+                    "Мод скачивается, но узнать, какие ещё моды ему нужны, не вышло: {}",
+                    "The mod is being downloaded, but what other mods it needs could not be found out: {}",
+                    "正在下载模组，但无法得知它还需要哪些模组：{}",
+                    e
+                );
+            }
+        }
     }
 
     /// The "Downloaded" section: the remembered collections whose name has the search text.

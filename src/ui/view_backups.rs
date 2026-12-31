@@ -6,7 +6,7 @@ use super::components::*;
 use super::icons::*;
 use super::theme::THEME;
 use crate::app::App;
-use crate::i18n::tr;
+use crate::i18n::{tr, TranslationKey};
 use crate::workshop_browse::human_size;
 
 /// Rows shown before "Show all".
@@ -190,8 +190,25 @@ fn orders(app: &App, ui: &mut Ui, all: bool, action: &mut Option<Action>) {
     });
 }
 
-fn saves_card(app: &App, ui: &mut Ui, action: &mut Option<Action>) {
-    let list = &app.backups.list.saves;
+/// Whether the save is copied before the game starts, and how many copies stay.
+fn save_copies(app: &mut App, ui: &mut Ui) {
+    let t = app.i18n;
+    let mut on = app.backup_save_before_launch;
+    if setting_row(ui, t.get(TranslationKey::SettingsBackupSaveBeforeLaunch), None, &mut on) {
+        app.backup_save_before_launch = on;
+    }
+    if on {
+        let title = t.get(TranslationKey::SettingsBackupSaveKeepCount);
+        control_row(ui, title, None, Vec2::new(48.0, 24.0), |ui| {
+            ui.add_sized(
+                [48.0, 24.0],
+                egui::DragValue::new(&mut app.save_backups_to_keep).range(1..=50),
+            );
+        });
+    }
+}
+
+fn saves_card(app: &mut App, ui: &mut Ui, action: &mut Option<Action>) {
     full_card(ui, |ui| {
         title_row(
             ui,
@@ -200,21 +217,16 @@ fn saves_card(app: &App, ui: &mut Ui, action: &mut Option<Action>) {
         );
         hint(
             ui,
-            if app.backup_save_before_launch {
-                tr!(
-                    "Последний сейв копируется перед запуском игры; сколько копий хранить, задаётся в «Запуск игры». Бэкап вернётся отдельным сейвом с датой в имени, нынешний не изменится.",
-                    "The latest save is copied before the game starts; how many copies to keep is set in \"Game launch\". A backup comes back as a separate save with the date in its name, the current one stays.",
-                    "启动游戏前会复制最新存档；保留份数可在“启动游戏”中设置。备份会恢复为名称带日期的独立存档，当前存档不变。"
-                )
-            } else {
-                tr!(
-                    "Сейчас новые копии не делаются, их можно включить в «Запуск игры». Бэкап вернётся отдельным сейвом с датой в имени, нынешний не изменится.",
-                    "New copies are off now, turn them on in \"Game launch\". A backup comes back as a separate save with the date in its name, the current one stays.",
-                    "目前不会创建新副本，可在“启动游戏”中开启。备份会恢复为名称带日期的独立存档，当前存档不变。"
-                )
-            },
+            tr!(
+                "Бэкап вернётся отдельным сейвом с датой в имени, нынешний не изменится.",
+                "A backup comes back as a separate save with the date in its name, the current one stays.",
+                "备份会恢复为名称带日期的独立存档，当前存档不变。"
+            ),
         );
         ui.add_space(4.0);
+        save_copies(app, ui);
+        ui.add_space(4.0);
+        let list = &app.backups.list.saves;
         let hover = tr!(
             "Вернуть отдельным сейвом, нынешний останется",
             "Bring it back as a separate save; the current one stays",

@@ -45,7 +45,6 @@ enum WsAction {
     ForgetCollection(String),
     AcceptChanges(String),
     DeleteCollection(String),
-    DownloadWorkshopDb,
     Console,
 }
 
@@ -219,7 +218,6 @@ fn apply(app: &mut App, actions: Vec<WsAction>) {
             WsAction::DeleteCollection(id) => {
                 app.request_pack_delete(crate::app::pack_delete::Pack::Collection(id));
             }
-            WsAction::DownloadWorkshopDb => app.download_workshop_index(),
             WsAction::Console => app.open_steamcmd_console(),
         }
     }
@@ -729,7 +727,7 @@ fn render_details(
                 Have::No => {
                     if button_if(
                         ui,
-                        !app.steam_busy(),
+                        !app.steam_busy() && !app.checking_needs(),
                         Some(ICON_STEAM),
                         t.get(TranslationKey::WsDownload),
                         ButtonStyle::Primary,
@@ -741,12 +739,8 @@ fn render_details(
                     }
                 }
             }
-            if !missing_deps.is_empty() {
-                let mut to_download = Vec::new();
-                if have(item, installed, app) == Have::No {
-                    to_download.push(item.id.clone());
-                }
-                to_download.extend(missing_deps.clone());
+            // "Download" asks about them by itself.
+            if !missing_deps.is_empty() && have(item, installed, app) != Have::No {
                 let label = fmt(
                     t.get(TranslationKey::WsDownloadWithDeps),
                     &[&missing_deps.len().to_string()],
@@ -755,7 +749,7 @@ fn render_details(
                     .on_hover_text(hint)
                     .clicked()
                 {
-                    actions.push(WsAction::DownloadMany(to_download));
+                    actions.push(WsAction::DownloadMany(missing_deps));
                 }
             }
             if secondary_button(ui, t.get(TranslationKey::NameSearchOpenSteam)).clicked() {
@@ -767,7 +761,7 @@ fn render_details(
             {
                 open_changelog_window(ui.ctx(), &item.id);
             }
-            if app.steam_busy() {
+            if app.steam_busy() || app.checking_needs() {
                 ui.spinner();
             }
         });
@@ -806,30 +800,6 @@ fn render_details(
                 });
                 ui.add_space(4.0);
             }
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                ui.label(
-                    egui::RichText::new(t.get(TranslationKey::WsDepsNeedDb))
-                        .color(THEME.text_muted)
-                        .size(12.0),
-                );
-                let btn_key = if app.workshop_index.is_some() {
-                    TranslationKey::WorkshopDbUpdateBtn
-                } else {
-                    TranslationKey::WorkshopDbBtn
-                };
-                if small_button_if(ui, !app.workshop_index_busy(), t.get(btn_key), ButtonStyle::Secondary)
-                    .on_hover_text(t.get(TranslationKey::WorkshopDbBtnHint))
-                    .clicked()
-                {
-                    actions.push(WsAction::DownloadWorkshopDb);
-                }
-                if app.workshop_index_busy() {
-                    ui.spinner();
-                }
-            });
-            ui.add_space(4.0);
         }
 
         ui.horizontal_wrapped(|ui| {
@@ -1159,6 +1129,49 @@ fn collection_changes(app: &App, ui: &mut Ui, item: &WorkshopItem, actions: &mut
 mod tests {
     use super::*;
     use crate::ui::test_screen::Screen;
+
+    #[test]
+    fn a_download_asks_about_the_mods_it_needs() {
+        let item = |id: &str, title: &str| WorkshopItem {
+            id: id.into(),
+            title: title.into(),
+            ..Default::default()
+        };
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        app.workshop.items = vec![item("5", "Big Mod")];
+        let answer = |app: &mut App, answer: Result<Vec<WorkshopItem>, String>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(answer).unwrap();
+            app.workshop.needs_rx = Some((item("5", "Big Mod"), rx));
+            app.poll_needs();
+            assert!(!app.checking_needs());
+        };
+        answer(&mut app, Ok(vec![item("1", "Harmony"), item("2", "Some Library")]));
+        assert!(app.workshop.requested.is_empty(), "nothing before the answer");
+        let Some(crate::app::PendingQuestion::DownloadNeeds { id, needs, .. }) = &app.pending_question else {
+            panic!("no question");
+        };
+        assert_eq!((id.as_str(), needs.len()), ("5", 2));
+        for width in [560.0, 1300.0] {
+            let mut screen = Screen::new(width, 600.0, 1.0);
+            screen.draw(|ui| app.render_question(ui.ctx()));
+            screen.draw(|ui| app.render_question(ui.ctx()));
+            assert_eq!(screen.unreadable(), Vec::<String>::new(), "{width}");
+            screen.text("Harmony");
+            screen.text("Some Library");
+        }
+        let mut screen = Screen::new(1300.0, 600.0, 1.0);
+        screen.draw(|ui| app.render_question(ui.ctx()));
+        screen.draw(|ui| app.render_question(ui.ctx()));
+        let all = screen
+            .text(crate::i18n::tr!("Скачать всё", "Download all", "全部下载"))
+            .center();
+        screen.click(all, |ui| app.render_question(ui.ctx()));
+        assert!(app.pending_question.is_none());
+        assert_eq!(app.workshop.requested, ["1", "2", "5"].map(str::to_string).into());
+    }
 
     #[test]
     fn what_changed_in_a_downloaded_collection_is_shown_until_seen() {

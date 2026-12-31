@@ -95,6 +95,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [report.rs](src/app/report.rs) | Что входит в отчёт об ошибке |
 | [collection_export.rs](src/app/collection_export.rs) | Сборка в коллекцию Steam: чего в ней не хватает, что лишнее, заполнение |
 | [content_check.rs](src/app/content_check.rs) | Проверка списка по файлам модов: недостающий чужой код, перекрытия, потери сейва, причины места, замены |
+| [smart_colony_tab.rs](src/app/smart_colony_tab.rs) | Smart Colony QoL: загрузка из Workshop, отключение модов, которые он заменяет |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Поиск сломанного мода по шагам |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Установка SteamCMD и загрузки через него |
 | [tab_windows.rs](src/app/tab_windows.rs) | Вкладки, вынесенные из программы в отдельные окна |

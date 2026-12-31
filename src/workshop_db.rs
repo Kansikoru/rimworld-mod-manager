@@ -3,8 +3,8 @@
 //! The game writes Workshop ID 0 for many mods into saves and mod lists, so "subscribe to
 //! the missing mods" can't find them. RimSort's Steam Workshop Database (CC0,
 //! https://github.com/RimSort/Steam-Workshop-Database) maps every Workshop item to its
-//! package ID. It is about 47 MB, so it is downloaded only on request, read as a stream,
-//! and kept as a small index next to the settings.
+//! package ID. It is about 47 MB (4 MB on the way, compressed): downloaded in the background,
+//! read as a stream, and kept as a small index next to the settings.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -203,6 +203,13 @@ pub fn load() -> Option<WorkshopIndex> {
     Some(index)
 }
 
+/// The database is built anew about once in two months: a week is often enough to look.
+pub fn is_old() -> bool {
+    const WEEK: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    let changed = std::fs::metadata(index_path()).and_then(|file| file.modified());
+    changed.is_ok_and(|at| at.elapsed().is_ok_and(|passed| passed > WEEK))
+}
+
 fn save(index: &WorkshopIndex) -> Result<(), String> {
     let text = serde_json::to_string(index).map_err(|e| e.to_string())?;
     crate::fs_util::write_atomic(&index_path(), text).map_err(|e| e.to_string())
@@ -220,7 +227,7 @@ fn build_index_within(reader: impl Read, limit: u64) -> Result<WorkshopIndex, St
     Ok(index)
 }
 
-/// Downloads the database, builds the index and saves it (network, ~47 MB).
+/// Downloads the database, builds the index and saves it (network, ~4 MB).
 pub fn download() -> Result<WorkshopIndex, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(300)).build();
     let response = agent.get(STEAM_DB_URL).call().map_err(|e| e.to_string())?;
