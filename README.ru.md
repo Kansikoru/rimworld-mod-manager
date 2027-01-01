@@ -41,7 +41,7 @@
 | [Сборки](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Сборки) | Держать свой список модов для каждой колонии, сравнить два списка, отправить сборку в коллекцию Steam. |
 | [Сохранения](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Сохранения) | Включить те моды, с которыми сделан сейв. |
 | [Workshop и SteamCMD](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Workshop-и-SteamCMD) | Найти и скачать моды через Steam. Если игра не из Steam, то через SteamCMD, без аккаунта. |
-| [Переводы](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Переводы) | Найти переводы сразу для всех включённых модов. Если перевода нет, программа переведёт мод сама, на вашем компьютере. |
+| [Переводы](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Переводы) | Найти переводы сразу для всех включённых модов. Если перевода нет или в нём не хватает текстов, программа переведёт их сама, на вашем компьютере. |
 | [Анализатор логов и поиск сломанного мода](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Анализатор-логов-и-поиск-сломанного-мода) | Понять, какой мод роняет игру. |
 | [Оптимизатор текстур](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Оптимизатор-текстур) | Сжать текстуры, чтобы игра тратила меньше видеопамяти. |
 | [Мод-компаньон](https://github.com/Kansikoru/rimworld-mod-manager/wiki/Мод-компаньон) | Измерить, сколько загружается игра. |
