@@ -1,5 +1,23 @@
 # Release history / История версий
 
+## [v2.3.2](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.3.2)
+
+If you translated mods with the app and your pawns lost their heads, please update. Facial Animation looks for the eyes by their English names, and the translator had translated those too. Start the new version once, it cleans the translation itself, then restart the game.
+
+**Translations > Machine translation** now shows more. A mod that got new texts with an update is marked, and so is a mod whose ready translation leaves many texts out, as with Graphics Settings. Tick it and press **Translate**: only what is missing is added. You can also turn a mod's translation on and off in the list of installed ones, and delete a downloaded language.
+
+If you have a mod both in the game's folder and from the Workshop, the Mods tab now shows both copies, and you choose which one to turn on.
+
+On the Workshop tab you can type the number of a page, for mods and for collections. All tabs are on at the first start, and the ones you don't need can be turned off in Settings. The settings have fewer sections: the launch options are in **Folders and launch**, watching for updates is in **Load order**.
+
+Если вы переводили моды программой и у пешек пропали головы, обновитесь. Facial Animation ищет глаза по английским названиям, а переводчик перевёл и их. Запустите новую версию один раз, она сама почистит перевод, и потом перезапустите игру.
+
+**Переводы → Машинный перевод** теперь показывает больше. Мод, у которого после обновления появились новые тексты, помечен. Помечен и мод, в готовом переводе которого многого не хватает, как у Graphics Settings. Отметьте его и нажмите **Перевести**: добавится только недостающее. В списке установленных переводов можно включить или выключить перевод, а скачанный язык можно удалить.
+
+Если мод есть и в папке игры, и из Workshop, вкладка «Моды» теперь показывает обе копии, и вы сами выбираете, какую включить.
+
+На вкладке Workshop можно написать номер страницы, и для модов, и для коллекций. При первом запуске включены все вкладки, ненужные выключаются в Настройках. Разделов в настройках стало меньше: параметры запуска теперь в «Папки и запуск», а слежение за обновлениями в «Порядок загрузки».
+
 ## [v2.3.1](https://github.com/Kansikoru/rimworld-mod-manager/releases/tag/v2.3.1)
 
 If you used machine translation in 2.3.0, please update. It also translated the inner names some mods use, and mods such as Mana Odyssey broke. That no longer happens, and the app cleans the translations you already have at the first start. What you changed in them by hand stays.
