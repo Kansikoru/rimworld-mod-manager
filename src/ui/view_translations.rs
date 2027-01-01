@@ -44,6 +44,8 @@ enum Action {
     Tick(String, bool),
     Subscribe(String),
     Delete(String),
+    /// Turns an installed translation on or off.
+    Turn(String, bool),
 }
 
 /// The least width of the section list on the left.
@@ -136,6 +138,7 @@ pub fn render_translations_view(app: &mut App, ui: &mut Ui) {
             Action::Tick(id, on) => app.tick_translation(&id, on),
             Action::Subscribe(id) => app.subscribe_translation(&id),
             Action::Delete(id) => app.request_delete_single(&id),
+            Action::Turn(id, on) => app.turn_translation(&id, on),
         }
     }
 }
@@ -194,7 +197,7 @@ fn subscribe_label(app: &App) -> &'static str {
 
 fn workshop_button(ui: &mut Ui, id: &str) {
     if icon_button(ui, ICON_STEAM, Vec2::splat(14.0), THEME.text_muted)
-        .on_hover_text(tr!("Открыть в Мастерской", "Open on the Workshop", "在创意工坊中打开"))
+        .on_hover_text(tr!("Открыть в Workshop", "Open on the Workshop", "在创意工坊中打开"))
         .clicked()
     {
         open_in_workshop_tab(ui.ctx(), id);
@@ -269,7 +272,7 @@ fn mod_rows(app: &App, ui: &mut Ui, icons: &mut Icons, actions: &mut Vec<Action>
         })
         .filter(|row| match listed {
             ListedMods::Untranslated => row.has.is_none(),
-            ListedMods::Found => row.found.is_some(),
+            ListedMods::Found | ListedMods::Renewed | ListedMods::Partly => row.found.is_some(),
             ListedMods::All => row.m.name.to_lowercase().contains(&query) || row.id.contains(&query),
         })
         .collect();
@@ -696,16 +699,34 @@ fn installed_row(app: &App, ui: &mut Ui, of: &str, m: &ModInfo, icons: &mut Icon
         if let Some(item) = crate::app::workshop_id_of(m) {
             workshop_button(ui, &item);
         }
-        if !app.active_mods.iter().any(|id| id.eq_ignore_ascii_case(&m.package_id)) {
-            tag(ui, tr!("выключен", "disabled", "已停用"), THEME.accent_amber);
+        let was = app.active_mods.iter().any(|id| id.eq_ignore_ascii_case(&m.package_id));
+        let mut on = was;
+        // Without its mod it does nothing and would only ask for it.
+        let of_use = was || app.original_is_on(m);
+        ui.add_enabled_ui(of_use, |ui| {
+            let switch = row_switch(ui, &m.package_id, &mut on).on_disabled_hover_text(tr!(
+                "Сначала включите сам мод",
+                "Turn on the mod itself first",
+                "请先启用模组本身"
+            ));
+            switch.on_hover_text(if was {
+                tr!("Выключить перевод", "Turn the translation off", "关闭翻译")
+            } else {
+                tr!("Включить перевод", "Turn the translation on", "启用翻译")
+            });
+        });
+        if on != was {
+            actions.push(Action::Turn(m.package_id.clone(), on));
         }
     };
+    // Two columns where there is room: the mod, its translation. By the whole row, so they
+    // stand in one line whatever a row has at its end.
+    let row = ui.available_width();
     wide_row(ui, false, Sense::hover(), end, |ui| {
         mod_icon(app, ui, m, icons);
-        // Two columns where there is room: the mod, its translation.
         let (left, width) = (ui.cursor().left(), ui.available_width());
-        let both = of != m.name && width > 360.0;
-        let column = if both { width * 0.45 } else { width };
+        let both = of != m.name && row > 540.0;
+        let column = if both { row * 0.38 } else { width };
         name_with_tag(ui, of, 14.0, THEME.text_primary, None, width - column);
         if both {
             ui.add_space(left + column - ui.cursor().left());

@@ -82,6 +82,13 @@ impl Reader {
         texts.retain(|t| !self.translated.has(t) && guard::language_of(&t.text) != code);
         texts
     }
+
+    /// How many texts of a mod have no translation, and how many there are.
+    fn count(&self, m: &ModInfo, code: &str) -> (usize, usize) {
+        let mut texts = texts::collect(m, &self.parents, &self.active, self.version.as_deref());
+        texts.retain(|t| guard::language_of(&t.text) != code);
+        (texts.iter().filter(|t| !self.translated.has(t)).count(), texts.len())
+    }
 }
 
 pub fn is_game(m: &ModInfo) -> bool {
@@ -96,6 +103,54 @@ pub fn run(work: &Work, stop: &AtomicBool, tell: &(dyn Fn(Step) + Sync)) {
         Ok(threads) => threads.install(|| translate(work, stop, tell)),
         Err(e) => tell(Step::Problem(e.to_string())),
     }
+}
+
+/// Texts without a translation, by the mods' plain IDs.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Missing {
+    /// Ones that came into mods translated here since: an update adds some or rewrites them. One that
+    /// was left as it is on purpose isn't new.
+    pub new: HashMap<String, usize>,
+    /// Ones that somebody else's translation leaves out, if they are a tenth of the mod or more.
+    pub partly: HashMap<String, usize>,
+}
+
+/// What is missing in the translations of the mods (blocking).
+pub fn missing(work: &Work) -> Missing {
+    let count = || {
+        let version = work.version.as_deref();
+        let reader = Reader::new(&work.mods, &work.around, &work.active, version, &work.language);
+        let kept: HashMap<String, ModTranslation> = pack::all(&work.root)
+            .into_iter()
+            .filter(|one| one.language == work.language)
+            .map(|one| (plain_id(&one.id), one))
+            .collect();
+        let of = |m: &ModInfo| {
+            let id = plain_id(&m.package_id);
+            let Some(one) = kept.get(&id) else {
+                let (left, all) = reader.count(m, &work.code);
+                return (left < all && left * 10 >= all && left > 0).then_some((id, left, false));
+            };
+            let lines = one.lines.iter();
+            let known: HashSet<(&str, &str, &str)> = lines
+                .map(|l| (l.kind.as_str(), l.path.as_str(), l.text.as_str()))
+                .collect();
+            let new = reader.left(m, &work.code);
+            let new = new
+                .iter()
+                .filter(|t| !known.contains(&(t.kind.as_str(), t.path.as_str(), t.text.as_str())));
+            Some((id, new.count(), true)).filter(|(_, n, _)| *n > 0)
+        };
+        let found: Vec<(String, usize, bool)> = work.mods.par_iter().filter_map(of).collect();
+        let (new, partly): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, _, ours)| *ours);
+        let map = |part: Vec<(String, usize, bool)>| part.into_iter().map(|(id, n, _)| (id, n)).collect();
+        Missing {
+            new: map(new),
+            partly: map(partly),
+        }
+    };
+    let threads = rayon::ThreadPoolBuilder::new().num_threads(work.threads.max(1)).build();
+    threads.map(|threads| threads.install(count)).unwrap_or_default()
 }
 
 fn engine_from(from: &str, work: &Work, tell: &(dyn Fn(Step) + Sync)) -> Option<models::Translator> {
@@ -278,6 +333,84 @@ fn translate(work: &Work, stop: &AtomicBool, tell: &(dyn Fn(Step) + Sync)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_of_a_translated_mod_brings_new_texts() {
+        let dir = std::env::temp_dir().join(format!("rwmm_new_texts_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let keyed = dir.join("mod/Languages/English/Keyed");
+        std::fs::create_dir_all(&keyed).unwrap();
+        let write = |texts: &str| {
+            std::fs::write(keyed.join("a.xml"), format!("<LanguageData>{texts}</LanguageData>")).unwrap();
+        };
+        let m = ModInfo {
+            package_id: "some.mod".into(),
+            name: "Some Mod".into(),
+            dir_path: dir.join("mod"),
+            ..Default::default()
+        };
+        let mut work = Work {
+            around: vec![m.clone()],
+            mods: vec![m.clone()],
+            active: vec!["some.mod".into()],
+            version: Some("1.7".into()),
+            language: "Russian".into(),
+            code: "ru".into(),
+            models: dir.join("models"),
+            root: dir.join("made"),
+            words: Vec::new(),
+            threads: 1,
+        };
+        write("<Hello>Good morning to you</Hello><Bye>See you later</Bye>");
+        assert_eq!(missing(&work), Missing::default(), "it isn't translated at all");
+        // Somebody has translated one of the two.
+        let russian = dir.join("other/Languages/Russian/Keyed");
+        std::fs::create_dir_all(&russian).unwrap();
+        std::fs::write(russian.join("a.xml"), "<LanguageData><Bye>Пока</Bye></LanguageData>").unwrap();
+        let other = ModInfo {
+            package_id: "some.mod.ru".into(),
+            dir_path: dir.join("other"),
+            ..Default::default()
+        };
+        work.around.push(other);
+        let partly = HashMap::from([("some.mod".to_string(), 1)]);
+        assert_eq!(missing(&work).partly, partly);
+        work.around.pop();
+        let reader = Reader::new(&work.mods, &work.around, &work.active, Some("1.7"), "Russian");
+        let lines: Vec<Line> = reader
+            .left(&m, "ru")
+            .into_iter()
+            .enumerate()
+            .map(|(n, t)| Line {
+                kind: t.kind,
+                path: t.path,
+                text: t.text,
+                // One of them didn't come out and was left.
+                translated: (n == 0).then(|| "перевод".into()),
+                by_hand: false,
+            })
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let one = ModTranslation {
+            id: "some.mod".into(),
+            name: "Some Mod".into(),
+            language: "Russian".into(),
+            names: Vec::new(),
+            lines,
+        };
+        pack::save(&work.root, &one).unwrap();
+        assert_eq!(missing(&work), Missing::default());
+        write("<Hello>Good evening to you</Hello><Bye>See you later</Bye><More>One more line</More>");
+        assert_eq!(missing(&work).new, HashMap::from([("some.mod".to_string(), 2)]));
+        // New defs count as well.
+        let defs: String = (0..50)
+            .map(|n| format!("<ThingDef><defName>Gun{n}</defName><label>gun number {n}</label></ThingDef>"))
+            .collect();
+        std::fs::create_dir_all(dir.join("mod/Defs")).unwrap();
+        std::fs::write(dir.join("mod/Defs/new.xml"), format!("<Defs>{defs}</Defs>")).unwrap();
+        assert_eq!(missing(&work).new, HashMap::from([("some.mod".to_string(), 52)]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The first active mods with something to translate, into a folder of its own:
     /// `RWMM_MODELS=<folder with en-ru> RWMM_OUT=<folder> cargo test --lib live_translate -- --ignored --nocapture`

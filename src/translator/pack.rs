@@ -15,9 +15,9 @@ const FOLDER: &str = "RimWorldModManagerTranslation";
 const ALWAYS: &str = "Always";
 /// What was translated from what, for the next time.
 const KEPT: &str = "Texts";
-/// Beside the texts: they are chosen by the rules of 2.3.1. The version before also translated what
+/// Beside the texts: they are chosen by the rules of 2.3.2. The versions before also translated what
 /// mods keep for themselves, and broke them.
-const CHOSEN: &str = "chosen_by_2.3.1.txt";
+const CHOSEN: &str = "chosen_by_2.3.2.txt";
 
 pub fn root(mods_dir: &Path) -> PathBuf {
     mods_dir.join(FOLDER)

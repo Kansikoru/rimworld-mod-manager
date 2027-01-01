@@ -1,7 +1,7 @@
 //! Translating mods on this computer: its models, the mods ticked for it, and the work itself.
 
 use super::*;
-use crate::translator::{models, pack, Step, Work};
+use crate::translator::{models, pack, Missing, Step, Work};
 
 /// The languages mods are written in, the usual first.
 const SOURCES: [&str; 5] = ["en", "zh", "ja", "ko", "ru"];
@@ -21,6 +21,11 @@ pub struct MachineTranslation {
     pub sweep: Option<ModSweep>,
     /// What is in the mod with the translations; `None`: to be read again.
     pub(super) made: Option<Arc<Vec<Made>>>,
+    /// Texts without a translation; counted in the background.
+    missing: Arc<Missing>,
+    /// The language and the mods they were counted for.
+    counted_for: Option<(String, Vec<String>)>,
+    counting: Option<Receiver<Missing>>,
     download: Option<Download>,
     job: Option<Job>,
     pub problems: Vec<String>,
@@ -76,6 +81,24 @@ impl App {
         sources.map(|from| (from, there(from))).collect()
     }
 
+    /// How much the language's own model takes on the disk; the one from English, which the others
+    /// go through too, is counted only with English.
+    pub fn model_size(&self, from: &str) -> Option<u64> {
+        models::size(&models::folder(), models::pairs(from, &self.machine_code()).first()?)
+    }
+
+    pub fn remove_model(&mut self, from: &str) {
+        if self.machine.download.is_some() || self.machine.job.is_some() {
+            return;
+        }
+        let pairs = models::pairs(from, &self.machine_code());
+        let Some(pair) = pairs.first() else { return };
+        self.status_message = match models::remove(&models::folder(), pair) {
+            Ok(()) => tr!("Язык удалён", "The language is deleted", "语言已删除").to_string(),
+            Err(e) => e,
+        };
+    }
+
     pub fn download_model(&mut self, from: &'static str) {
         if self.machine.download.is_some() {
             return;
@@ -115,6 +138,7 @@ impl App {
     /// The translations made here, into any language.
     pub fn machine_made(&mut self) -> Arc<Vec<Made>> {
         if self.machine.made.is_none() {
+            self.machine.counted_for = None;
             let all = self.machine_root().map(|root| pack::all(&root)).unwrap_or_default();
             let made = |m: pack::ModTranslation| Made {
                 done: m.done(),
@@ -126,6 +150,43 @@ impl App {
             self.machine.made = Some(Arc::new(all.into_iter().map(made).collect()));
         }
         self.machine.made.clone().unwrap_or_default()
+    }
+
+    /// How many texts of the active mods have no translation: new ones in the mods translated here,
+    /// and ones the translations by others leave out. Starts the counting when something has changed; until it is done, the last answer.
+    pub fn machine_missing(&mut self) -> Arc<Missing> {
+        if let Some(found) = take_finished(&mut self.machine.counting) {
+            self.machine.missing = Arc::new(found.unwrap_or_default());
+        }
+        let made = self.machine_made();
+        let now = (self.machine_code(), self.active_mods.clone());
+        let busy = self.machine.counting.is_some() || self.machine.job.is_some() || self.rescan_rx.is_some();
+        if !busy && self.machine.counted_for.as_ref() != Some(&now) {
+            self.machine.counted_for = Some(now);
+            let language = self.translations.target_lang.game_folder();
+            let made: HashSet<&str> = made
+                .iter()
+                .filter(|m| m.language == language)
+                .map(|m| m.id.as_str())
+                .collect();
+            let ids: HashSet<String> = self
+                .mods_to_translate(false)
+                .into_iter()
+                .map(|(m, has)| (m.package_id.to_lowercase(), has))
+                .filter(|(id, has)| {
+                    matches!(has, Some(Translated::BuiltIn | Translated::Installed))
+                        || made.contains(crate::mod_content::plain_id(id).as_str())
+                })
+                .map(|(id, _)| id)
+                .collect();
+            self.machine.missing = Arc::default();
+            let root = self.machine_root();
+            if let Some(root) = root.filter(|_| !ids.is_empty()) {
+                let work = self.machine_work(root, &ids);
+                self.machine.counting = Some(self.spawn_task(move || crate::translator::missing(&work)));
+            }
+        }
+        self.machine.missing.clone()
     }
 
     pub fn machine_words(&mut self) -> &mut String {
@@ -168,40 +229,11 @@ impl App {
             .to_string();
             return;
         };
-        let words = self
-            .machine_words()
-            .split([',', '\n'])
-            .map(|word| word.trim().to_string());
-        let words = words.filter(|word| word.len() > 1).collect();
-        let ticked = &self.machine.ticked;
-        let mut seen = HashSet::new();
-        let mods: Vec<ModInfo> = self
-            .all_mods
-            .iter()
-            .filter(|m| ticked.contains(&m.package_id.to_lowercase()) && seen.insert(m.package_id.to_lowercase()))
-            .cloned()
-            .collect();
-        if mods.is_empty() {
+        let ticked = self.machine.ticked.clone();
+        let work = self.machine_work(root, &ticked);
+        if work.mods.is_empty() {
             return;
         }
-        let on = crate::mod_content::plain_ids(&self.active_mods);
-        let around = self
-            .all_mods
-            .iter()
-            .filter(|m| crate::translator::is_game(m) || on.contains(&crate::mod_content::plain_id(&m.package_id)));
-        let work = Work {
-            around: around.cloned().collect(),
-            active: self.active_mods.clone(),
-            version: self.steam_paths.game_version.clone(),
-            language: self.translations.target_lang.game_folder().to_string(),
-            code: self.machine_code(),
-            models: models::folder(),
-            root,
-            words,
-            // Half of the processor: the window and the game go on, and more gives little.
-            threads: (crate::optimizer::total_system_threads() / 2).max(1),
-            mods,
-        };
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let (tx, rx) = channel();
@@ -224,6 +256,49 @@ impl App {
                 }
             });
         });
+    }
+
+    /// The mods with these IDs (in lower case) and everything their texts are read with.
+    fn machine_work(&mut self, root: PathBuf, ids: &HashSet<String>) -> Work {
+        let words = self
+            .machine_words()
+            .split([',', '\n'])
+            .map(|word| word.trim().to_string());
+        let words = words.filter(|word| word.len() > 1).collect();
+        let mut seen = HashSet::new();
+        let mods: Vec<ModInfo> = self
+            .all_mods
+            .iter()
+            .filter(|m| ids.contains(&m.package_id.to_lowercase()))
+            // Conditions in LoadFolders.xml name a mod without the game's `_steam`.
+            .map(|m| {
+                let plain = crate::mod_content::plain_id(&m.package_id);
+                let same = plain.eq_ignore_ascii_case(&m.package_id);
+                ModInfo {
+                    package_id: if same { m.package_id.clone() } else { plain },
+                    ..m.clone()
+                }
+            })
+            .filter(|m| seen.insert(m.package_id.to_lowercase()))
+            .collect();
+        let on = crate::mod_content::plain_ids(&self.active_mods);
+        let around = self
+            .all_mods
+            .iter()
+            .filter(|m| crate::translator::is_game(m) || on.contains(&crate::mod_content::plain_id(&m.package_id)));
+        Work {
+            around: around.cloned().collect(),
+            active: self.active_mods.clone(),
+            version: self.steam_paths.game_version.clone(),
+            language: self.translations.target_lang.game_folder().to_string(),
+            code: self.machine_code(),
+            models: models::folder(),
+            root,
+            words,
+            // Half of the processor: the window and the game go on, and more gives little.
+            threads: (crate::optimizer::total_system_threads() / 2).max(1),
+            mods,
+        }
     }
 
     /// The translations of these mods go to the Recycle Bin; several, after a question.

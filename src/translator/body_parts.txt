@@ -1,0 +1,151 @@
+back left tread
+back right tread
+back spike
+bulb turret
+center leg
+chest spine cluster
+front left claw
+front left flipper
+front left foot
+front left hoof
+front left leg
+front left leg fifth claw
+front left leg first claw
+front left leg fourth claw
+front left leg second claw
+front left leg third claw
+front left paw
+front left tread
+front right claw
+front right flipper
+front right foot
+front right hoof
+front right leg
+front right leg fifth claw
+front right leg first claw
+front right leg fourth claw
+front right leg second claw
+front right leg third claw
+front right paw
+front right tread
+hearing sensor
+hepatopancreas
+left antenna
+left arm
+left arm spike
+left big toe
+left blade
+left clavicle
+left claw
+left ear
+left elytra
+left eye
+left eyestalk
+left femur
+left fin
+left first leg
+left flesh club
+left foot
+left forelimb
+left fourth toe
+left hand
+left hearing sensor
+left hindlimb
+left humerus
+left index finger
+left kidney
+left leg
+left little toe
+left lung
+left mechanical shoulder
+left middle finger
+left middle toe
+left nephridia
+left pinky
+left power claw
+left radius
+left ring finger
+left second leg
+left second toe
+left shoulder
+left sight sensor
+left spike
+left spine cluster
+left swimming leg
+left tentacle
+left third leg
+left thumb
+left tibia
+left tusk
+middle left leg
+middle right leg
+rear left claw
+rear left flipper
+rear left foot
+rear left hoof
+rear left leg
+rear left leg fifth claw
+rear left leg first claw
+rear left leg fourth claw
+rear left leg second claw
+rear left leg third claw
+rear left paw
+rear right claw
+rear right flipper
+rear right foot
+rear right hoof
+rear right leg
+rear right leg fifth claw
+rear right leg first claw
+rear right leg fourth claw
+rear right leg second claw
+rear right leg third claw
+rear right paw
+right antenna
+right arm
+right arm spike
+right big toe
+right blade
+right clavicle
+right claw
+right ear
+right elytra
+right eye
+right eyestalk
+right femur
+right fin
+right first leg
+right flesh club
+right foot
+right forelimb
+right fourth toe
+right hand
+right hearing sensor
+right hindlimb
+right humerus
+right index finger
+right kidney
+right leg
+right little toe
+right lung
+right mechanical shoulder
+right middle finger
+right middle toe
+right nephridia
+right pinky
+right power claw
+right radius
+right ring finger
+right second leg
+right second toe
+right shoulder
+right sight sensor
+right spike
+right spine cluster
+right swimming leg
+right tentacle
+right third leg
+right thumb
+right tibia
+right tusk
+sight sensor

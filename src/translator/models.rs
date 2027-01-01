@@ -36,6 +36,19 @@ pub fn installed(folder: &Path, pair: &str) -> bool {
     [MODEL, WORDS[0], WORDS[1]].iter().all(|file| dir.join(file).is_file())
 }
 
+/// How many bytes the model of a pair takes, if it is there.
+pub fn size(folder: &Path, pair: &str) -> Option<u64> {
+    let dir = folder.join(pair);
+    let of = |file: &str| Some(std::fs::metadata(dir.join(file)).ok()?.len());
+    Some(of(MODEL)? + of(WORDS[0])? + of(WORDS[1])?)
+}
+
+/// Deletes the model of a pair; it can be downloaded again.
+pub fn remove(folder: &Path, pair: &str) -> Result<(), String> {
+    let dir = folder.join(pair);
+    std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 /// The engine's fast code asks nothing of the processor itself: a PC has what it needs since about
 /// 2013, a Mac since the M2.
 pub fn processor_fits() -> bool {
@@ -203,6 +216,23 @@ impl Translator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_tells_its_size_and_can_be_deleted() {
+        let dir = std::env::temp_dir().join(format!("rwmm_models_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (pair, bytes) in [("en-ru", 10), ("zh-en", 20)] {
+            std::fs::create_dir_all(dir.join(pair)).unwrap();
+            for file in [MODEL, WORDS[0], WORDS[1]] {
+                std::fs::write(dir.join(pair).join(file), vec![0; bytes]).unwrap();
+            }
+        }
+        assert_eq!(size(&dir, "en-ru"), Some(30));
+        remove(&dir, "en-ru").unwrap();
+        assert_eq!((size(&dir, "en-ru"), size(&dir, "zh-en")), (None, Some(60)));
+        assert!(remove(&dir, "en-ru").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_pair_goes_through_english_and_takes_the_best_model() {

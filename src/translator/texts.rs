@@ -14,6 +14,8 @@ use crate::models::ModInfo;
 /// Fields the game marks `[MustTranslate]` and `[NoTranslate]`, from its own code.
 static MUST: LazyLock<HashSet<&str>> = LazyLock::new(|| include_str!("must_translate.txt").lines().collect());
 static NEVER: LazyLock<HashSet<&str>> = LazyLock::new(|| include_str!("no_translate.txt").lines().collect());
+/// The names of body parts in the game's own code language (`BodyDef`, `customLabel`).
+static BODY_PARTS: LazyLock<HashSet<&str>> = LazyLock::new(|| include_str!("body_parts.txt").lines().collect());
 
 /// Quests put their texts together from parts by rules of their own.
 const OTHER_RULES: [&str; 1] = ["QuestScriptDef"];
@@ -266,6 +268,10 @@ fn is_text(field: &str, text: &str) -> bool {
     let text = text.trim();
     if MUST.contains(field) {
         return text.chars().any(char::is_alphabetic);
+    }
+    // Facial Animation finds the eyes of a pawn by `RightEyeLabel`: translated, it draws no head.
+    if BODY_PARTS.contains(text.to_lowercase().as_str()) {
+        return false;
     }
     // `Child, Adult`: names of the game's own values. A path, a formula: not for people, either.
     let name = |part: &str| part.starts_with(char::is_uppercase) && part.chars().all(char::is_alphanumeric);
@@ -605,13 +611,16 @@ mod tests {
             ("terrains", "Gravel 0.18"),
             ("labelColor", "RGB(1, 0, 0)"),
             ("texture", "my gun"),
+            ("RightEyeLabel", "right eye"),
+            ("bodyPartLabel", "Left ear"),
         ] {
             assert!(!is_text(field, text), "{field}: {text}");
         }
         for (field, text) in [
             ("label", "bed"),
             ("gizmoDescription", "Fire for effect"),
-            ("bodyPartLabel", "left ear"),
+            ("customLabel", "left ear"),
+            ("bodyPartLabel", "glass eye"),
             ("tips", "Wash your clothes"),
             ("shownMaterialName", "Word Bearers"),
             ("unknown", "Pull the pin and throw it."),

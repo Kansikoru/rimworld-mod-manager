@@ -43,7 +43,7 @@ pub fn models_card(app: &mut App, ui: &mut Ui) {
         hint(
             ui,
             tr!(
-                "Если у мода нет перевода, программа переведёт его сама. Скачайте язык, с которого переводить: чаще всего нужен английский. Весит он 20-60 МБ, качается с сервера Mozilla.\nПеревод машинный, ошибки будут, особенно в коротких надписях. Если в Мастерской есть готовый перевод, берите его.",
+                "Если у мода нет перевода, программа переведёт его сама. Скачайте язык, с которого переводить: чаще всего нужен английский. Весит он 20-60 МБ, качается с сервера Mozilla.\nПеревод машинный, ошибки будут, особенно в коротких надписях. Если в Workshop есть готовый перевод, берите его.",
                 "If a mod has no translation, the app can translate it for you. Download the language to translate from: mostly it is English. It is 20-60 MB and comes from Mozilla's server.\nIt is a machine translation, so expect mistakes, above all in short labels. If the Workshop has a ready translation, take that one.",
                 "如果模组没有翻译，程序可以为您翻译。请下载源语言：通常是英语。大小为 20-60 MB，从 Mozilla 服务器下载。\n这是机器翻译，难免有错误，尤其是短标签。如果创意工坊有现成的翻译，请优先使用。"
             ),
@@ -69,11 +69,29 @@ pub fn models_card(app: &mut App, ui: &mut Ui) {
             }
         });
         ui.add_space(6.0);
-        let mut wanted = None;
+        let (mut wanted, mut unwanted) = (None, None);
+        let busy = download.is_some() || app.is_machine_translating();
         for (from, there) in sources {
             let size = Vec2::new(ui.available_width(), 30.0);
             ui.allocate_ui_with_layout(size, egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
+                if let Some(bytes) = app.model_size(from) {
+                    let remove = icon_button(ui, ICON_TRASH, Vec2::splat(14.0), THEME.text_muted);
+                    let about = if from == "en" {
+                        tr!(
+                            "Удалить с диска. Другие языки переводятся через английский и без него не работают",
+                            "Delete from the disk. The other languages go through English and don't work without it",
+                            "从磁盘删除。其他语言都要经过英语翻译，没有它就无法使用"
+                        )
+                    } else {
+                        tr!("Удалить с диска", "Delete from the disk", "从磁盘删除")
+                    };
+                    if remove.on_hover_text(about).clicked() && !busy {
+                        unwanted = Some(from);
+                    }
+                    let size = tr!("{} МБ", "{} MB", "{} MB", (bytes as f64 / 1_048_576.0).ceil());
+                    ui.label(egui::RichText::new(size).color(THEME.text_muted).size(12.0));
+                }
                 match download {
                     _ if there => {
                         tag(ui, tr!("скачан", "downloaded", "已下载"), THEME.accent_emerald);
@@ -107,6 +125,9 @@ pub fn models_card(app: &mut App, ui: &mut Ui) {
         }
         if let Some(from) = wanted {
             app.download_model(from);
+        }
+        if let Some(from) = unwanted {
+            app.remove_model(from);
         }
     });
 }
@@ -147,7 +168,7 @@ pub fn render(app: &mut App, ui: &mut Ui, icons: &mut Icons) {
     hint(
         ui,
         tr!(
-            "Отметьте моды и нажмите «Перевести». Перевод хранится отдельно, сами моды не меняются. Ошибки будут, особенно в коротких надписях: если в Мастерской есть готовый перевод, берите его.",
+            "Отметьте моды и нажмите «Перевести». Перевод хранится отдельно, сами моды не меняются. Ошибки будут, особенно в коротких надписях: если в Workshop есть готовый перевод, берите его.",
             "Tick mods and press Translate. The translation is kept apart, the mods themselves don't change. Expect mistakes, above all in short labels: if the Workshop has a ready translation, take that one.",
             "勾选模组并点击「翻译」。翻译单独保存，模组本身不会改变。难免有错误，尤其是短标签：如果创意工坊有现成的翻译，请优先使用。"
         ),
@@ -238,10 +259,15 @@ struct Row {
     id: String,
     has: Option<Translated>,
     made: Option<usize>,
+    /// Texts that came into the mod after it was translated here.
+    new: usize,
+    /// Texts that somebody else's translation leaves out.
+    left_out: usize,
 }
 
 fn mods_list(app: &mut App, ui: &mut Ui, icons: &mut Icons) {
     let made = app.machine_made();
+    let missing = app.machine_missing();
     let language = app.translations.target_lang.game_folder();
     let query = app.machine.query.trim().to_lowercase();
     let listed = if query.is_empty() {
@@ -253,7 +279,12 @@ fn mods_list(app: &mut App, ui: &mut Ui, icons: &mut Icons) {
     let row_of = |(m, has): (&crate::models::ModInfo, Option<Translated>)| {
         let id = m.package_id.to_lowercase();
         let made = made.iter().position(|one| one.id == id && one.language == language);
+        let plain = crate::mod_content::plain_id(&id);
+        let new = made.and_then(|_| missing.new.get(&plain).copied());
+        let left_out = missing.partly.get(&plain).filter(|_| made.is_none()).copied();
         (!own(m)).then(|| Row {
+            new: new.unwrap_or(0),
+            left_out: left_out.unwrap_or(0),
             m: m.clone(),
             id,
             has,
@@ -267,6 +298,8 @@ fn mods_list(app: &mut App, ui: &mut Ui, icons: &mut Icons) {
     let fits = |row: &Row, listed: ListedMods| match listed {
         ListedMods::Untranslated => row.has.is_none() && row.made.is_none(),
         ListedMods::Found => row.made.is_some(),
+        ListedMods::Renewed => row.new > 0,
+        ListedMods::Partly => row.left_out > 0,
         ListedMods::All => true,
     };
     let searched = |row: &Row| row.m.name.to_lowercase().contains(&query) || row.id.contains(&query);
@@ -275,6 +308,11 @@ fn mods_list(app: &mut App, ui: &mut Ui, icons: &mut Icons) {
         (
             ListedMods::Found,
             tr!("Переведены здесь", "Translated here", "在此翻译"),
+        ),
+        (ListedMods::Renewed, tr!("Есть новый текст", "New texts", "有新文本")),
+        (
+            ListedMods::Partly,
+            tr!("Переведены не полностью", "Translated in part", "部分翻译"),
         ),
         (ListedMods::All, tr!("Все", "All", "全部")),
     ]
@@ -292,6 +330,9 @@ fn mods_list(app: &mut App, ui: &mut Ui, icons: &mut Icons) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
             for (l, label, count) in choices {
+                if matches!(l, ListedMods::Renewed | ListedMods::Partly) && count == 0 && listed != l {
+                    continue;
+                }
                 if chip(ui, None, label, count, query.is_empty() && listed == l).clicked() {
                     app.machine.listed = l;
                     app.machine.query.clear();
@@ -460,6 +501,14 @@ fn show_row(
                 }
             }
             on_button = remove.hovered() || open.hovered();
+            if row.new > 0 {
+                let text = tr!("новых текстов: {}", "new texts: {}", "新文本：{}", row.new);
+                tag(ui, &text, THEME.accent_amber).on_hover_text(tr!(
+                    "Мод обновился, и в нём есть текст без перевода. Переведите мод ещё раз: остальное не изменится",
+                    "The mod was updated and has texts without a translation. Translate it again: the rest won't change",
+                    "模组已更新，有未翻译的文本。请重新翻译该模组：其余部分不会改变"
+                ));
+            }
             let text = tr!(
                 "переведено {} из {}",
                 "{} of {} translated",
@@ -478,6 +527,14 @@ fn show_row(
                 ));
             }
             return;
+        }
+        if row.left_out > 0 {
+            let text = tr!("без перевода: {}", "not translated: {}", "未翻译：{}", row.left_out);
+            tag(ui, &text, THEME.accent_amber).on_hover_text(tr!(
+                "В переводе этого мода не хватает строк. Отметьте мод и переведите: добавится только то, чего нет",
+                "The translation of this mod lacks some lines. Tick the mod and translate it: only what is missing is added",
+                "该模组的翻译缺少部分文本。勾选并翻译该模组：只会补充缺少的内容"
+            ));
         }
         let state = match row.has {
             Some(Translated::BuiltIn) => tr!("есть в моде", "in the mod itself", "模组自带"),

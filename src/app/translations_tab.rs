@@ -24,6 +24,10 @@ pub enum ListedMods {
     Untranslated,
     /// The ones translations were found for.
     Found,
+    /// The ones translated here that have new texts since.
+    Renewed,
+    /// The ones whose translation by others leaves a part out.
+    Partly,
     All,
 }
 
@@ -755,7 +759,26 @@ mod tests {
         screen.draw(|ui| render_translations_view(&mut app, ui));
         let (name, title) = (screen.text("Beta"), screen.text("Beta Russian Language Pack"));
         assert!(name.right() < title.left() && !screen.shows("x.beta") && !screen.shows("X.Beta"));
-        screen.text(tr!("выключен", "disabled", "已停用"));
+        // Its switch stands before the two buttons at the end of the row.
+        let pack = app.translations_for_target_lang()[0].clone();
+        let is_on = |app: &App| {
+            app.active_mods
+                .iter()
+                .any(|id| id.eq_ignore_ascii_case(&pack.package_id))
+        };
+        assert!(!is_on(&app) && app.original_is_on(&pack));
+        for x in (940..1080).step_by(4) {
+            if !is_on(&app) {
+                let place = egui::pos2(x as f32, name.center().y);
+                screen.click(place, |ui| render_translations_view(&mut app, ui));
+            }
+        }
+        assert!(is_on(&app));
+        app.turn_translation(&pack.package_id, false);
+        assert!(!is_on(&app));
+        // Without the mod itself the switch has no use.
+        app.active_mods.retain(|id| !id.eq_ignore_ascii_case("x.beta"));
+        assert!(!app.original_is_on(&pack));
         app.translations.installed_query = "gamma".into();
         screen.draw(|ui| render_translations_view(&mut app, ui));
         assert!(!screen.shows("Beta"));
