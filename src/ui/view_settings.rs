@@ -165,10 +165,10 @@ fn render_companion_card(app: &mut App, ui: &mut Ui) {
 
 /// Smart Colony QoL: one mod in the place of many.
 fn smart_colony_card(app: &mut App, ui: &mut Ui) {
-    use crate::app::smart_colony_tab::PACKAGE_ID;
+    use crate::app::smart_colony_tab::{PACKAGE_ID, WORKSHOP_ID};
     use crate::i18n::tr;
     let folder = app.find_mod(PACKAGE_ID).map(|m| m.dir_path.clone());
-    let on = app.active_mods.iter().any(|id| id.eq_ignore_ascii_case(PACKAGE_ID));
+    let on = app.smart_colony_on().is_some();
     let replaced = app.replaced_by_smart_colony().len();
     let fits = app.steam_paths.engine == GameEngine::Waylith;
     ui.add_space(8.0);
@@ -232,6 +232,13 @@ fn smart_colony_card(app: &mut App, ui: &mut Ui) {
                     app.turn_on_smart_colony();
                 }
             }
+            if on && secondary_button(ui, tr!("Выключить", "Turn off", "关闭")).clicked() {
+                app.turn_off_smart_colony();
+            }
+            let page = tr!("Страница в Workshop", "Workshop page", "创意工坊页面");
+            if secondary_button_icon(ui, ICON_STEAM, page).clicked() {
+                open_in_workshop_tab(ui.ctx(), WORKSHOP_ID);
+            }
             if let Some(folder) = folder {
                 if secondary_button_icon(ui, ICON_FOLDER, t.get(TranslationKey::SteamCmdBtnFolder)).clicked() {
                     open_external(folder);
@@ -241,8 +248,7 @@ fn smart_colony_card(app: &mut App, ui: &mut Ui) {
     });
 }
 
-/// Which tabs the top bar shows (U1): four can be hidden, the Log Analyzer can get a
-/// short label or an icon, Settings an icon. Mods and Settings always stay.
+/// Which tabs the side bar shows, in its order. Settings always stays.
 fn render_tabs_card(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
     full_card(ui, |ui| {
@@ -307,26 +313,22 @@ pub enum Section {
     Appearance,
     Tabs,
     Paths,
-    Launch,
     Steam,
     Companion,
     Order,
-    Mods,
     Translator,
     Backups,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 11] = [
+    const ALL: [Section; 9] = [
         Section::Appearance,
         Section::Tabs,
         Section::Paths,
-        Section::Launch,
         Section::Steam,
         Section::Companion,
         Section::Order,
-        Section::Mods,
         Section::Translator,
         Section::Backups,
         Section::About,
@@ -336,12 +338,10 @@ impl Section {
         match self {
             Section::Appearance => crate::i18n::tr!("Внешний вид", "Appearance", "外观"),
             Section::Tabs => crate::i18n::tr!("Вкладки", "Tabs", "标签页"),
-            Section::Paths => crate::i18n::tr!("Папки и файлы", "Folders and files", "文件夹和文件"),
-            Section::Launch => crate::i18n::tr!("Запуск игры", "Game launch", "启动游戏"),
+            Section::Paths => crate::i18n::tr!("Папки и запуск", "Folders and launch", "文件夹与启动"),
             Section::Steam => crate::i18n::tr!("Steam и SteamCMD", "Steam and SteamCMD", "Steam 和 SteamCMD"),
             Section::Companion => crate::i18n::tr!("Моды-компаньоны", "Companion mods", "伴侣模组"),
             Section::Order => crate::i18n::tr!("Порядок загрузки", "Load order", "加载顺序"),
-            Section::Mods => crate::i18n::tr!("Версии и копии", "Versions and copies", "版本和副本"),
             Section::Translator => crate::i18n::tr!("Переводчик", "Translator", "翻译器"),
             Section::Backups => crate::i18n::tr!("Бэкапы", "Backups", "备份"),
             Section::About => crate::i18n::tr!("Программа", "App", "程序"),
@@ -353,11 +353,9 @@ impl Section {
             Section::Appearance => ICON_CAT_RETEXTURE,
             Section::Tabs => ICON_MODS,
             Section::Paths => ICON_FOLDER,
-            Section::Launch => ICON_PLAY,
             Section::Steam => ICON_STEAM,
             Section::Companion => ICON_CAT_FRAMEWORK,
             Section::Order => ICON_SORT,
-            Section::Mods => ICON_HISTORY,
             Section::Translator => ICON_TRANSLATIONS,
             Section::Backups => ICON_SAVE,
             Section::About => ICON_INFO,
@@ -374,11 +372,11 @@ fn groups() -> [(&'static str, &'static [Section]); 4] {
         ),
         (
             crate::i18n::tr!("Игра", "Game", "游戏"),
-            &[Section::Paths, Section::Launch, Section::Steam, Section::Companion],
+            &[Section::Paths, Section::Steam, Section::Companion],
         ),
         (
             crate::i18n::tr!("Моды", "Mods", "模组"),
-            &[Section::Order, Section::Mods, Section::Translator],
+            &[Section::Order, Section::Translator],
         ),
         (
             crate::i18n::tr!("Общее", "General", "常规"),
@@ -531,8 +529,11 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                 match section {
                     Section::Appearance => appearance_section(app, ui),
                     Section::Tabs => render_tabs_card(app, ui),
-                    Section::Paths => paths_section(app, ui),
-                    Section::Launch => launch_section(app, ui),
+                    Section::Paths => {
+                        paths_section(app, ui);
+                        ui.add_space(8.0);
+                        launch_card(app, ui);
+                    }
                     Section::Steam => render_steamcmd_card(app, ui),
                     Section::Companion => {
                         render_companion_card(app, ui);
@@ -544,8 +545,9 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                         own_order_rules_card(app, ui);
                         ui.add_space(8.0);
                         ignored_order_card(app, ui);
+                        ui.add_space(8.0);
+                        mod_updates_card(app, ui);
                     }
-                    Section::Mods => mods_section(app, ui),
                     Section::Translator => super::view_machine_translation::models_card(app, ui),
                     Section::Backups => super::view_backups::render_backups_section(app, ui),
                     Section::About => about_section(app, ui),
@@ -553,7 +555,6 @@ pub fn render_settings_view(app: &mut App, ui: &mut Ui) {
                 match section {
                     Section::Tabs => mark_card(ui, Place::TabSwitches, top),
                     Section::Companion => mark_card(ui, Place::Companion, top),
-                    Section::Mods => mark_card(ui, Place::Copies, top),
                     Section::Translator => mark_card(ui, Place::Translator, top),
                     _ => {}
                 }
@@ -1002,7 +1003,7 @@ fn paths_section(app: &mut App, ui: &mut Ui) {
 }
 
 /// Launch flags of the installed engine, extra arguments, a save backup before launch.
-fn launch_section(app: &mut App, ui: &mut Ui) {
+fn launch_card(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
     full_card(ui, |ui| {
         group_title(ui, t.get(TranslationKey::SettingsLaunchTitle));
@@ -1084,9 +1085,10 @@ fn community_db_card(app: &mut App, ui: &mut Ui) {
     });
 }
 
-/// Updates of the mods and duplicates hidden with "Ignore".
-fn mods_section(app: &mut App, ui: &mut Ui) {
+/// Whether the app watches for updates of the mods.
+fn mod_updates_card(app: &mut App, ui: &mut Ui) {
     let t = app.i18n;
+    let top = ui.cursor().min;
     full_card(ui, |ui| {
         group_title(ui, t.get(TranslationKey::SettingsVersionsTitle));
         let mut watch = app.watch_mod_updates;
@@ -1103,55 +1105,7 @@ fn mods_section(app: &mut App, ui: &mut Ui) {
             app.set_watch_mod_updates(watch);
         }
     });
-
-    ui.add_space(8.0);
-    full_card(ui, |ui| {
-        group_title(
-            ui,
-            crate::i18n::tr!("Скрытые копии модов", "Hidden mod copies", "已隐藏的模组副本"),
-        );
-        let hidden = app.hidden_duplicates().len();
-        if hidden > 0 {
-            let count = crate::i18n::tr!("Скрыто: {}", "Hidden: {}", "已隐藏：{}", hidden);
-            let show = t.get(TranslationKey::SettingsShowDuplicates);
-            let show_all = if hidden > 1 {
-                crate::i18n::tr!("Показать все снова", "Show all again", "全部重新显示")
-            } else {
-                show
-            };
-            let size = Vec2::new(styled_button_width(ui, false, show_all), 32.0);
-            control_row(ui, &count, None, size, |ui| {
-                if secondary_button(ui, show_all).clicked() {
-                    app.show_ignored_duplicates();
-                }
-            });
-            let mut show_one = None;
-            for copy in app.hidden_duplicates() {
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(egui::RichText::new(&copy.name).color(THEME.text_primary).size(13.0))
-                        .on_hover_text(&copy.package_id);
-                    if hidden > 1 && small_button(ui, show, ButtonStyle::Secondary).clicked() {
-                        show_one = Some(copy.package_id.clone());
-                    }
-                });
-                super::view_mods::copy_folders(ui, copy);
-            }
-            if let Some(id) = show_one {
-                app.show_ignored_duplicate(&id);
-            }
-        } else {
-            hint(
-                ui,
-                crate::i18n::tr!(
-                    "Нет. Копию можно скрыть кнопкой «Игнорировать» в карточке дублей на вкладке «Моды».",
-                    "None. A copy can be hidden with \"Ignore\" in the duplicates card on the Mods tab.",
-                    "无。可在“模组”页的重复卡片中用“忽略”隐藏副本。"
-                ),
-            );
-        }
-    });
+    mark_card(ui, Place::ModUpdates, top);
 }
 
 /// Update check, all settings in one file, feedback, the game.
@@ -1271,9 +1225,9 @@ fn about_section(app: &mut App, ui: &mut Ui) {
         hint(
             ui,
             crate::i18n::tr!(
-                "Откроется форма на GitHub; версии программы и игры уже вписаны. Нужен аккаунт GitHub.",
-                "Opens a form on GitHub with the app and game versions filled in. Needs a GitHub account.",
-                "将在 GitHub 打开表单，程序和游戏版本已填好。需要 GitHub 账号。"
+                "«Нашёл баг» соберёт отчёт одним файлом, «Есть идея» откроет форму на GitHub. Чтобы отправить, нужен аккаунт GitHub.",
+                "\"Report a bug\" puts a report into one file, \"Suggest an idea\" opens a form on GitHub. Sending needs a GitHub account.",
+                "「报告错误」会把报告整理成一个文件，「提个建议」会打开 GitHub 表单。提交需要 GitHub 账号。"
             ),
         );
         ui.add_space(6.0);
@@ -1677,43 +1631,5 @@ mod tests {
         assert_eq!(prefs.own_accent, picked, "kept for later");
         screen.click(name.center(), |ui| accent_choice(&mut app, ui));
         assert_eq!(own(&app), picked);
-    }
-}
-
-#[cfg(test)]
-mod hidden_copies_tests {
-    use super::*;
-    use crate::models::ModOrigin;
-    use crate::scanner::DuplicateModEntry;
-    use crate::ui::test_screen::Screen;
-
-    #[test]
-    fn hidden_copies_are_named_and_come_back_one_by_one() {
-        let mut app = App::default();
-        app.rescan_rx = None;
-        app.duplicate_mods = ["one", "two"]
-            .map(|id| DuplicateModEntry {
-                package_id: format!("copy.{id}"),
-                name: format!("Copied {id}"),
-                origins: vec![
-                    (ModOrigin::Local, format!("Mods/{id}").into()),
-                    (ModOrigin::Workshop, format!("294100/{id}").into()),
-                ],
-            })
-            .to_vec();
-        app.ignored_duplicates.clear();
-        app.ignore_duplicate("copy.one");
-        app.ignore_duplicate("copy.two");
-        let mut screen = Screen::new(640.0, 900.0, 1.0);
-        screen.draw(|ui| mods_section(&mut app, ui));
-        assert!(["Copied one", "Mods/one", "294100/one", "Copied two"]
-            .iter()
-            .all(|text| screen.shows(text)));
-        let row = screen.text("Copied one").center().y;
-        let right = screen.text("Copied one").right();
-        screen.click(egui::pos2(right + 30.0, row), |ui| mods_section(&mut app, ui));
-        screen.draw(|ui| mods_section(&mut app, ui));
-        assert!(!screen.shows("Copied one") && screen.shows("Copied two"));
-        app.show_ignored_duplicates();
     }
 }

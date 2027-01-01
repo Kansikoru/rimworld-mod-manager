@@ -323,7 +323,10 @@ impl App {
         if let Some(path) = log_target {
             // One that is going on gives way: another log may have been chosen.
             // Matching stack frames to mods walks every mod folder: done in the background (S5).
-            let (mods, active) = (self.all_mods.clone(), self.active_mods.clone());
+            let (mods, active) = (
+                crate::scanner::one_copy_each(&self.all_mods, &self.active_mods),
+                self.active_mods.clone(),
+            );
             self.analyzer.silent = false;
             self.status_message = tr!(
                 "Анализ лога {}...",

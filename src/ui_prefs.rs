@@ -115,8 +115,8 @@ impl UiFont {
 }
 
 /// Which tabs the side bar shows. Any tab can be hidden but Settings (or hidden tabs
-/// couldn't come back). `Default` shows them all (a prefs file from before a tab could be
-/// hidden); a first start shows only Mods and Workshop (`first_start`).
+/// couldn't come back). `Default` is for a prefs file from before these choices: all tabs, icons
+/// only; a first start has their names too (`first_start`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TabPrefs {
     #[serde(default)]
@@ -216,14 +216,10 @@ impl UiPrefs {
 }
 
 impl TabPrefs {
-    /// The very first start: Mods and Workshop; the rest is turned on in Settings → Tabs.
+    /// The very first start: every tab, with its name.
     pub fn first_start() -> Self {
         Self {
-            hide_sets: true,
-            hide_saves: true,
-            hide_translations: true,
-            hide_optimizer: true,
-            hide_analyzer: true,
+            sidebar_labels: true,
             ..Self::default()
         }
     }
@@ -319,19 +315,19 @@ mod tests {
     #[test]
     fn tab_choices_survive_saving() {
         let mut prefs = UiPrefs::default();
-        prefs.tabs.hide_translations = false;
+        prefs.tabs.hide_translations = true;
         prefs.tabs.hide_mods = true;
-        prefs.tabs.sidebar_labels = true;
+        prefs.tabs.sidebar_labels = false;
         let back: UiPrefs = serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
         assert_eq!(back, prefs);
     }
 
     #[test]
-    fn first_start_shows_only_mods_and_workshop() {
+    fn first_start_shows_every_tab_with_its_name() {
         let tabs = UiPrefs::default().tabs;
         assert!(!tabs.hide_mods && !tabs.hide_workshop);
-        assert!(tabs.hide_sets && tabs.hide_saves && tabs.hide_translations);
-        assert!(tabs.hide_optimizer && tabs.hide_analyzer);
+        assert!(!tabs.hide_sets && !tabs.hide_saves && !tabs.hide_translations);
+        assert!(!tabs.hide_optimizer && !tabs.hide_analyzer && tabs.sidebar_labels);
     }
 
     #[test]

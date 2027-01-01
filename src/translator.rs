@@ -290,7 +290,7 @@ mod tests {
             paths.local_mods_path.as_deref(),
             paths.game_data_path.as_deref(),
         );
-        let (mods, _) = crate::scanner::dedupe_mods(mods);
+        let (mods, _) = crate::scanner::dedupe_mods(mods, &[]);
         let config = crate::mods_config::get_default_mods_config_path().unwrap();
         let active = crate::mods_config::read_active_mods(&config).unwrap();
         let on = crate::mod_content::plain_ids(&active);

@@ -512,7 +512,10 @@ pub fn assign_categories(mods: &mut [ModInfo], overrides: &HashMap<String, Vec<M
     }
     for m in mods.iter_mut() {
         let key = m.package_id.to_lowercase();
-        m.categories = match overrides.get(&key) {
+        let chosen = overrides
+            .get(&key)
+            .or_else(|| overrides.get(key.strip_suffix("_steam")?));
+        m.categories = match chosen {
             Some(user) => user.clone(),
             None => compute_categories(m, dependents.get(&key).copied().unwrap_or(0)),
         };

@@ -11,12 +11,14 @@ pub struct WorkshopTabState {
     pub query: crate::workshop_browse::BrowseQuery,
     pub search: String,
     pub items: Vec<crate::workshop_browse::WorkshopItem>,
+    /// How many pages this list has; `None`: Steam didn't say.
+    pub pages: Option<u32>,
     pub selected: Option<String>,
     pub error: Option<String>,
     pub(super) rx: Option<Receiver<Result<crate::workshop_browse::Loaded, String>>>,
     /// Where the last list came from: once the website refuses, the Steam client goes first.
     pub source: crate::workshop_browse::Source,
-    pub(super) loaded: bool,
+    pub loaded: bool,
     /// The picked collection's mods: its ID and the result.
     pub collection: Option<CollectionMods>,
     pub(super) collection_rx: Option<Receiver<CollectionMods>>,
@@ -147,6 +149,7 @@ impl App {
     pub fn search_workshop_tab(&mut self) {
         self.workshop.query.text = self.workshop.search.trim().to_string();
         self.workshop.query.page = 1;
+        self.workshop.pages = None;
         self.browse_workshop();
     }
 
@@ -154,7 +157,8 @@ impl App {
         if self.workshop.rx.is_some() {
             return;
         }
-        self.workshop.query.page = page.max(1);
+        let last = self.workshop.pages.unwrap_or(crate::workshop_browse::MAX_PAGES);
+        self.workshop.query.page = page.clamp(1, last.max(1));
         self.browse_workshop();
     }
 
@@ -172,6 +176,10 @@ impl App {
                 }
                 self.workshop.items = items;
                 self.workshop.source = loaded.source;
+                if let Some(pages) = loaded.pages {
+                    self.workshop.query.page = pages.current;
+                    self.workshop.pages = Some(pages.total);
+                }
             }
             Some(Ok(Err(e))) => {
                 // The site refused and the other way is turned off: say where it is.

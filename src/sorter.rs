@@ -1012,11 +1012,14 @@ mod tests {
     #[ignore]
     fn real_order_complaints() {
         let paths = crate::steam::detect_steam_paths();
-        let mut mods = crate::scanner::dedupe_mods(crate::scanner::scan_mods(
-            paths.workshop_path.as_deref(),
-            paths.local_mods_path.as_deref(),
-            paths.game_data_path.as_deref(),
-        ))
+        let mut mods = crate::scanner::dedupe_mods(
+            crate::scanner::scan_mods(
+                paths.workshop_path.as_deref(),
+                paths.local_mods_path.as_deref(),
+                paths.game_data_path.as_deref(),
+            ),
+            &[],
+        )
         .0;
         crate::scanner::resolve_versioned_fields(&mut mods, paths.game_major_minor().as_deref());
         crate::matcher::classify_and_link_translations(&mut mods);

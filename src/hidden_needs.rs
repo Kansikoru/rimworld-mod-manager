@@ -354,7 +354,7 @@ mod tests {
             paths.local_mods_path.as_deref(),
             paths.game_data_path.as_deref(),
         );
-        let (mut mods, _) = crate::scanner::dedupe_mods(mods);
+        let (mut mods, _) = crate::scanner::dedupe_mods(mods, &[]);
         crate::scanner::resolve_versioned_fields(&mut mods, paths.game_major_minor().as_deref());
         let game = game_assemblies(paths.game_path.as_deref().unwrap());
         println!("{} libraries of the game", game.len());

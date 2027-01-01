@@ -18,7 +18,9 @@ const WINDOW: &str = "mod_card";
 fn chosen(app: &App) -> Option<ModInfo> {
     let id = app.selected_mod_id.as_ref()?;
     let mut mods = app.all_mods.iter();
-    mods.find(|m| m.package_id.eq_ignore_ascii_case(id)).cloned()
+    mods.find(|m| m.package_id.eq_ignore_ascii_case(id))
+        .or_else(|| crate::app::copies::find_spare(&app.duplicate_mods, id))
+        .cloned()
 }
 
 /// Where the card was drawn this frame (kept in egui's memory, not in the app).
@@ -273,7 +275,7 @@ fn about(app: &mut App, ui: &mut Ui, m: &ModInfo, name_size: f32) {
             }
         }
     });
-    let id = egui::RichText::new(&m.package_id).color(THEME.text_secondary);
+    let id = egui::RichText::new(crate::scanner::without_folder(&m.package_id)).color(THEME.text_secondary);
     line(ui, id.monospace().size(12.0)).on_hover_text("Package ID");
     if !m.author.is_empty() {
         hint(ui, &t.get(TranslationKey::ModsAuthor).replace("{}", &m.author));

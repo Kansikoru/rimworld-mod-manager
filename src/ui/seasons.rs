@@ -314,6 +314,13 @@ pub fn paint_backdrop(ui: &Ui) {
     keep_moving(ui.ctx());
 }
 
+/// The text of the status bar: the snow at the bottom of the window stays lower than it.
+pub fn keep_readable(ctx: &egui::Context, text: Rect) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(READABLE), text));
+}
+
+const READABLE: &str = "seasons_readable_text";
+
 /// Snow piles up on a side bar tab nobody opens (grass grows, a butterfly lands, leaves fall),
 /// sheds lightly on hover, and shakes off on click. The chosen tab stays clean.
 pub fn nav_item(ui: &Ui, rect: Rect, id: egui::Id, clicked: bool, selected: bool) {

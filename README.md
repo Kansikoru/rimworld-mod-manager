@@ -26,12 +26,12 @@ The Windows program and the AppImage update themselves: click the new version in
 
 ## Getting started
 
-1. Start the program. It finds the Steam game by itself. If your game is from another store, set its folder in **Settings → Folders and files**.
+1. Start the program. It finds the Steam game by itself. If your game is from another store, set its folder in **Settings → Folders and launch**.
 2. On the **Mods** tab turn on the mods you want with the **+** button.
 3. Click **Auto-Sort** and look at the warnings, if there are any.
 4. Click **Save Order**, then **Play**.
 
-On the first start the program offers a short tour. You can open it again in **Settings → App**. The other tabs are turned on in **Settings → Tabs**.
+On the first start the program offers a short tour. You can open it again in **Settings → App**. Tabs you don't need can be turned off in **Settings → Tabs**.
 
 ## What it does
 

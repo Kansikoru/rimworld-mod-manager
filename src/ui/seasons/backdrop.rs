@@ -103,6 +103,8 @@ struct BackdropState {
     particles: Vec<BackdropParticle>,
     /// Anti-aliased bottom-edge snowdrift across the full window (Winter & New Year).
     floor_snow: SnowDrift,
+    /// The text at the bottom of the window the snow must not cover.
+    readable: Option<Rect>,
     /// Snow shaken off the tabs, on its way down.
     lumps: Vec<Lump>,
     /// Flying snow clods & powder puffs kicked up by cursor sweeps or the snowplow.
@@ -182,6 +184,7 @@ impl BackdropState {
             rng,
             particles: Vec::new(),
             floor_snow,
+            readable: None,
             lumps: Vec::new(),
             floor_clods: Vec::with_capacity(48),
             floor_items,
@@ -571,6 +574,11 @@ impl BackdropState {
                 }
 
                 self.floor_snow.relax(wind, dt);
+                if let Some(text) = self.readable {
+                    let under = (text.left() - rect.left() - 6.0, text.right() - rect.left() + 6.0);
+                    self.floor_snow
+                        .sink(under, (rect.bottom() - text.bottom() - 2.0).max(2.0), dt);
+                }
 
                 // Launch the mini snowplow once enough snow has piled along the bottom!
                 self.sweeper.cooldown = (self.sweeper.cooldown - dt).max(0.0);
@@ -970,6 +978,7 @@ pub(super) fn paint_backdrop_inner(ui: &Ui, season: Season) {
             *state = BackdropState::new(season, rect, t);
         }
         state.lumps.extend(super::tabs::take_shaken_snow(ctx));
+        state.readable = ctx.data(|d| d.get_temp(egui::Id::unique(super::READABLE)));
         state.update(rect, t, pointer);
         state.paint(&p, rect, &mut sprites, t, pointer);
     }
@@ -1078,6 +1087,26 @@ mod tests {
         assert!(after_first < heap, "{after_first}");
         assert!((2..=4).contains(&passes), "{passes} passes");
         assert!(state.floor_snow.top() <= FLOOR_MAX_SNOW);
+    }
+
+    /// A heap as high as it gets sinks under the text of the status bar, and only there.
+    #[test]
+    fn the_snow_stays_under_the_status_text() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1300.0, 800.0));
+        let calm = WindSample { base_x: 0.0, gust: 0.0 };
+        let mut state = BackdropState::new(Season::Winter, rect, 0.0);
+        state.sweeper.cooldown = 1e6;
+        state.floor_snow.heights.fill(HEAP_MAX);
+        let text = Rect::from_min_max(Pos2::new(270.0, 778.0), Pos2::new(400.0, 793.0));
+        state.readable = Some(text);
+        for _ in 0..50 {
+            state.step_floor(rect, calm, None, FIXED_DT);
+        }
+        for x in [270.0, 335.0, 400.0] {
+            let height = state.floor_snow.height_at(x);
+            assert!(height < rect.bottom() - text.bottom(), "{height} at {x}");
+        }
+        assert!(state.floor_snow.height_at(900.0) > HEAP_MAX - 1.0);
     }
 
     /// Leaves and petals lying on the floor stay on the window's bottom edge when the window

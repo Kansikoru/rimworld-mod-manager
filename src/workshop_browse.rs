@@ -208,6 +208,18 @@ pub fn parse_browse_ids(html: &str) -> Vec<String> {
     ids
 }
 
+/// Steam shows this many pages of a list at most.
+pub const MAX_PAGES: u32 = 1000;
+
+/// Which page of how many this is, from the same embedded JSON.
+pub fn parse_pages(html: &str) -> Option<Pages> {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"\\"current_page\\":(\d+),\\"total_pages\\":(\d+)"#).unwrap());
+    let found = RE.captures(html)?;
+    let (current, total) = (found[1].parse().ok()?, found[2].parse().ok()?);
+    (total > 0).then_some(Pages { current, total })
+}
+
 /// The collections page embeds each collection's items too, so only the top-level entries
 /// (followed by `creator`) are taken; older pages had links.
 pub fn parse_collection_ids(html: &str) -> Vec<String> {
@@ -424,6 +436,16 @@ pub enum Source {
 pub struct Loaded {
     pub items: Vec<WorkshopItem>,
     pub source: Source,
+    /// Only the website tells it.
+    pub pages: Option<Pages>,
+}
+
+/// The page the website gave and how many there are. Asked for a page past the end, it gives the
+/// last one of the catalog, and an empty one of a search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pages {
+    pub current: u32,
+    pub total: u32,
 }
 
 /// How to reach Steam: the game's `steam_api64.dll` (no Steam client route without it), and
@@ -445,9 +467,16 @@ fn with_fallback(
         return web().map(|items| Loaded {
             items,
             source: Source::Web,
+            pages: None,
         });
     };
-    let loaded = |source| move |items| Loaded { items, source };
+    let loaded = |source| {
+        move |items| Loaded {
+            items,
+            source,
+            pages: None,
+        }
+    };
     let both_failed = |web_error: String, client_error: String| {
         format!(
             "{web_error}\n{}",
@@ -476,7 +505,14 @@ fn with_fallback(
 
 /// One page of the tab, from the website or through the Steam client.
 pub fn load_page(q: &BrowseQuery, route: &Route) -> Result<Loaded, String> {
-    with_fallback(route, || fetch_page(q), |dll| fetch_page_via_steam(dll, q))
+    let mut pages = None;
+    let web = || {
+        let (items, told) = fetch_page(q)?;
+        pages = told;
+        Ok(items)
+    };
+    let loaded = with_fallback(route, web, |dll| fetch_page_via_steam(dll, q))?;
+    Ok(Loaded { pages, ..loaded })
 }
 
 /// Given items (a mod opened from another tab), from the Web API or through the Steam client.
@@ -626,7 +662,7 @@ fn fetch_items_via_steam(dll: &Path, ids: &[String]) -> Result<Vec<WorkshopItem>
 }
 
 /// One page: the browse page for the IDs, then their details.
-pub fn fetch_page(q: &BrowseQuery) -> Result<Vec<WorkshopItem>, String> {
+pub fn fetch_page(q: &BrowseQuery) -> Result<(Vec<WorkshopItem>, Option<Pages>), String> {
     let agent = steam_web::agent();
     let url = browse_url(q);
     // The headers a browser sends: the page is made for one.
@@ -655,9 +691,9 @@ pub fn fetch_page(q: &BrowseQuery) -> Result<Vec<WorkshopItem>, String> {
         return Err(crate::i18n::text(crate::i18n::TranslationKey::WsPageWithoutItems).to_string());
     }
     if q.section == Section::Mods {
-        return fetch_details(&ids, DETAILS_TIMEOUT);
+        return Ok((fetch_details(&ids, DETAILS_TIMEOUT)?, parse_pages(&html)));
     }
-    fetch_collections(&ids)
+    Ok((fetch_collections(&ids)?, parse_pages(&html)))
 }
 
 /// `GetCollectionDetails` for the given collections.
@@ -1056,6 +1092,24 @@ mod tests {
         assert_eq!(parse_browse_ids(html), ["111", "222"]);
         let old = r#"<a href="https://steamcommunity.com/sharedfiles/filedetails/?id=5"></a><a href="https://steamcommunity.com/sharedfiles/filedetails/?id=6">"#;
         assert_eq!(parse_browse_ids(old), ["5", "6"]);
+    }
+
+    #[test]
+    fn how_many_pages_there_are() {
+        let html = r#"{\"eresult\":1,\"current_page\":50,\"total_pages\":279,\"total_count\":8355,\"results\":["#;
+        assert_eq!(
+            parse_pages(html),
+            Some(Pages {
+                current: 50,
+                total: 279
+            })
+        );
+        assert_eq!(
+            parse_pages(r#"\"current_page\":1,\"total_pages\":0,"#),
+            None,
+            "nothing found"
+        );
+        assert_eq!(parse_pages("<html>"), None);
     }
 
     #[test]
@@ -1516,13 +1570,14 @@ mod tests {
     #[test]
     #[ignore]
     fn live_workshop_browse() {
-        let items = fetch_page(&BrowseQuery {
+        let (items, pages) = fetch_page(&BrowseQuery {
             version: Some("1.6".into()),
             page: 1,
             ..Default::default()
         })
         .unwrap();
-        println!("{} items", items.len());
+        println!("{} items, {pages:?}", items.len());
+        assert!(pages.is_some_and(|p| p.current == 1 && p.total > 100));
         for i in items.iter().take(5) {
             println!(
                 "{} | {} | {} subs | {} | {:?} | {:?}",
@@ -1538,14 +1593,14 @@ mod tests {
         let url = items.iter().find_map(|i| i.preview_url.clone()).unwrap();
         let img = load_preview(&sized_preview(&url, 320), 320).expect("preview");
         println!("preview {}x{}", img.width(), img.height());
-        let found = fetch_page(&BrowseQuery {
+        let (found, _) = fetch_page(&BrowseQuery {
             text: "HugsLib".into(),
             page: 1,
             ..Default::default()
         })
         .unwrap();
         assert!(found.iter().any(|i| i.id == "818773962"));
-        let cols = fetch_page(&BrowseQuery {
+        let (cols, _) = fetch_page(&BrowseQuery {
             section: Section::Collections,
             page: 1,
             ..Default::default()
@@ -1566,5 +1621,14 @@ mod tests {
         let mods = fetch_collection_mods(&first.children).unwrap();
         println!("first collection: {} of {} mods", mods.len(), first.children.len());
         assert!(!mods.is_empty());
+        // Past the end.
+        let (items, pages) = fetch_page(&BrowseQuery {
+            text: "harmony".into(),
+            page: 99_999,
+            ..Default::default()
+        })
+        .unwrap();
+        println!("{pages:?}");
+        assert!(items.is_empty() && pages.is_some_and(|p| p.total > 1 && p.current > p.total));
     }
 }

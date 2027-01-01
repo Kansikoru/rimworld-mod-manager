@@ -379,14 +379,16 @@ fn suspect_card(app: &App, ui: &mut Ui, suspect: &Suspect) -> Option<String> {
     turn_off.then(|| suspect.package_id.clone())
 }
 
-/// Every different error of the log, folded away: the cards above tell only of what the app knows.
+/// Every different error of the log: the cards above tell only of what the app knows. Folded
+/// away, unless no mod is blamed above.
 fn error_list(ui: &mut Ui, t: I18n, report: &LogReport) {
     if report.errors.is_empty() {
         return;
     }
+    let nobody = report.suspect.is_none() && report.culprits.is_empty();
     full_card(ui, |ui| {
         let title = format!("{}: {}", t.get(TranslationKey::ReportErrorList), report.errors.len());
-        fold(ui, "analyzer_all_errors", &title, false, |ui| {
+        fold(ui, "analyzer_all_errors", &title, nobody, |ui| {
             few_rows(ui, "analyzer_errors", 20, report.errors.len(), |ui, i| {
                 let error = &report.errors[i];
                 sunken(ui, |ui| {

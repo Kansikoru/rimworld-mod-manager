@@ -20,6 +20,25 @@ impl App {
         active.filter(|id| replaces.contains(&plain(id))).cloned().collect()
     }
 
+    /// The copy of it that is on: the Workshop's has an ID of its own beside a local one.
+    pub fn smart_colony_on(&self) -> Option<&String> {
+        let its = |id: &&String| crate::mod_content::plain_id(id) == PACKAGE_ID;
+        self.active_mods.iter().find(its)
+    }
+
+    pub fn turn_off_smart_colony(&mut self) {
+        let Some(id) = self.smart_colony_on().cloned() else {
+            return;
+        };
+        self.deactivate_mod(&id);
+        self.status_message = tr!(
+            "Smart Colony QoL выключен. Моды, которые он заменял, включите сами. Нажмите «Сохранить порядок»",
+            "Smart Colony QoL is off. Turn on the mods it replaced yourself. Press \"Save Order\"",
+            "已关闭 Smart Colony QoL。请自行启用被它取代的模组，然后点击「保存排序」"
+        )
+        .to_string();
+    }
+
     /// The button on its card: downloads the mod, or turns it on; asks first if mods are to go off.
     pub fn turn_on_smart_colony(&mut self) {
         if self.find_mod(PACKAGE_ID).is_none() {

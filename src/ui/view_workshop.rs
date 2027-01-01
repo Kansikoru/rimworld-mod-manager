@@ -460,6 +460,10 @@ fn render_grid(
                 }
             });
         });
+        // Another page may open.
+        if app.workshop.query.page > 1 {
+            render_pager(app, ui, actions);
+        }
         return;
     }
     if app.workshop.items.is_empty() {
@@ -474,6 +478,10 @@ fn render_grid(
                 t.get(TranslationKey::WsEmpty)
             };
             ui.add(egui::Label::new(egui::RichText::new(text).color(THEME.text_muted)).wrap());
+        }
+        // A page past the end of the list: the way back.
+        if app.workshop.query.page > 1 {
+            render_pager(app, ui, actions);
         }
         return;
     }
@@ -511,10 +519,15 @@ fn render_grid(
             }
         });
 
+    render_pager(app, ui, actions);
+}
+
+/// Under the list: the previous page, the number of this one (another can be typed), the next.
+fn render_pager(app: &App, ui: &mut Ui, actions: &mut Vec<WsAction>) {
     if app.workshop.query.section == Section::Downloaded {
         return;
     }
-    // Pages: Steam doesn't say how many there are, a full page means there's a next one.
+    let t = app.i18n;
     ui.add_space(6.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -529,13 +542,30 @@ fn render_grid(
         {
             actions.push(WsAction::Page(page - 1));
         }
-        ui.label(
-            egui::RichText::new(fmt(t.get(TranslationKey::WsPage), &[&page.to_string()])).color(THEME.text_secondary),
-        );
+        let label = |ui: &mut Ui, text: &str| {
+            if !text.trim().is_empty() {
+                ui.label(egui::RichText::new(text.trim()).color(THEME.text_secondary));
+            }
+        };
+        let (before, after) = t.get(TranslationKey::WsPage).split_once("{}").unwrap_or_default();
+        label(ui, before);
+        if let Some(typed) = ui.add_enabled_ui(!busy, |ui| page_field(ui, page)).inner {
+            if typed != page {
+                actions.push(WsAction::Page(typed));
+            }
+        }
+        label(ui, after);
+        if let Some(total) = app.workshop.pages {
+            let of = crate::i18n::tr!("из {}", "of {}", "共 {} 页");
+            label(ui, &fmt(of, &[&total.to_string()]));
+        }
+        // Steam didn't say how many there are: a full page means there's a next one.
+        let more = app
+            .workshop
+            .pages
+            .map_or(app.workshop.items.len() >= PER_PAGE, |total| page < total);
         if ui
-            .add_enabled_ui(app.workshop.items.len() >= PER_PAGE && !busy, |ui| {
-                secondary_button(ui, t.get(TranslationKey::WsNext))
-            })
+            .add_enabled_ui(more && !busy, |ui| secondary_button(ui, t.get(TranslationKey::WsNext)))
             .inner
             .clicked()
         {
@@ -551,6 +581,50 @@ fn render_grid(
             .on_hover_text(t.get(TranslationKey::WsViaSteamClientHint));
         }
     });
+}
+
+/// The page's number in a field: empty once it is clicked, so the new one is just typed.
+/// Returns what was typed, on Enter.
+fn page_field(ui: &mut Ui, page: u32) -> Option<u32> {
+    let id = egui::Id::unique("ws_page_field");
+    let mut text = if ui.memory(|m| m.has_focus(id)) {
+        ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default()
+    } else {
+        page.to_string()
+    };
+    let field = egui::Frame {
+        inner_margin: egui::Margin::symmetric(8, 0),
+        corner_radius: CornerRadius::same(6),
+        fill: THEME.bg_dark,
+        stroke: Stroke::new(1.0_f32, THEME.border_subtle),
+        ..Default::default()
+    }
+    .show(ui, |ui| {
+        ui.set_height(30.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut text)
+                .id(id)
+                .hint_text(egui::RichText::new(page.to_string()).color(THEME.text_muted))
+                .frame(egui::Frame::NONE)
+                .char_limit(4)
+                .align(egui::Align2::CENTER_CENTER)
+                .desired_width(40.0),
+        )
+    })
+    .inner
+    .on_hover_text(crate::i18n::tr!(
+        "Напишите номер страницы и нажмите Enter",
+        "Type a page number and press Enter",
+        "输入页码并按回车键"
+    ));
+    if field.gained_focus() {
+        text.clear();
+    }
+    text.retain(|c| c.is_ascii_digit());
+    let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    let typed = text.parse().ok().filter(|_| entered);
+    ui.data_mut(|d| d.insert_temp(id, text));
+    typed
 }
 
 /// A preview drawn into `rect` without stretching (letterboxed on the dark color).
@@ -1228,6 +1302,54 @@ mod tests {
         screen.click(seen, |ui| render_workshop_view(&mut app, ui));
         assert_eq!(changes(&app.workshop.downloaded[0]), Default::default());
         assert!(!screen.shows("+2 -1"));
+    }
+
+    #[test]
+    fn a_page_is_opened_by_its_number() {
+        let mut app = App::default();
+        app.rescan_rx = None;
+        app.steam_paths = Default::default();
+        app.workshop.loaded = true;
+        app.workshop.items = vec![WorkshopItem {
+            id: "5".into(),
+            title: "A mod".into(),
+            ..Default::default()
+        }];
+        app.workshop.query.page = 7;
+        app.workshop.pages = Some(279);
+        let typed = |app: &App, screen: &mut Screen, number: &str| {
+            let mut actions = Vec::new();
+            let mut page = |ui: &mut Ui| render_pager(app, ui, &mut actions);
+            screen.draw(&mut page);
+            let field = screen.text("7").center();
+            screen.click(field, &mut page);
+            screen.write(number, &mut page);
+            screen.key(egui::Key::Enter, &mut page);
+            let pages = actions.iter().map(|a| match a {
+                WsAction::Page(p) => *p,
+                _ => 0,
+            });
+            pages.collect::<Vec<_>>()
+        };
+        let mut screen = Screen::new(700.0, 200.0, 1.0);
+        assert_eq!(typed(&app, &mut screen, "42"), [42]);
+        assert_eq!(typed(&app, &mut screen, "x"), [0; 0], "not a number");
+        assert_eq!(typed(&app, &mut screen, "7"), [0; 0], "this page");
+
+        for (width, scale) in [(560.0, 1.0), (560.0, 1.5), (1300.0, 1.5)] {
+            let mut screen = Screen::new(width, 700.0, scale);
+            screen.draw(|ui| render_workshop_view(&mut app, ui));
+            assert_eq!(screen.unreadable(), [""; 0], "{width} {scale}");
+            screen.text(&fmt(crate::i18n::tr!("из {}", "of {}", "共 {} 页"), &["279"]));
+        }
+        // Nothing there, or an error: the way to another page stays.
+        app.workshop.items.clear();
+        for error in [None, Some("HTTP 500".to_string())] {
+            app.workshop.error = error;
+            let mut screen = Screen::new(1300.0, 700.0, 1.0);
+            screen.draw(|ui| render_workshop_view(&mut app, ui));
+            screen.text("7");
+        }
     }
 
     #[test]

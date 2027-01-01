@@ -8,8 +8,8 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-/// Files the player made (settings, own rules, colours, notes, tags, categories, hidden copies...).
-pub const FILES: [&str; 12] = [
+/// Files the player made (settings, own rules, colours, notes, tags, categories...).
+pub const FILES: [&str; 11] = [
     "settings.json",
     "ui_prefs.json",
     "user_order_rules.json",
@@ -18,7 +18,6 @@ pub const FILES: [&str; 12] = [
     "mod_notes.json",
     "modlist_tags.json",
     "category_overrides.json",
-    "ignored_duplicates.json",
     "optimizer_ignore.txt",
     "community_rules.json",
     "downloaded_collections.json",

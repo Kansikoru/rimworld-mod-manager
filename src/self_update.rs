@@ -313,27 +313,51 @@ pub fn updated_from() -> Option<String> {
     args.next().filter(|v| parse_version(v).is_some())
 }
 
-/// What is new in the release `tag`, in the language of the interface (background thread).
+/// What is new in the release `tag`, in the language of the interface (background thread). From the
+/// list of changes of that version: the API has it too, but answers only 60 times an hour for
+/// everyone behind one address (a provider, a VPN).
 pub fn notes(tag: &str, russian: bool) -> Result<String, String> {
-    let url = format!("https://api.github.com/repos/Kansikoru/rimworld-mod-manager/releases/tags/{tag}");
+    let url = format!("https://raw.githubusercontent.com/Kansikoru/rimworld-mod-manager/{tag}/CHANGELOG.md");
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
     let answer = agent.get(&url).call().map_err(|e| match e {
         ureq::Error::Status(code, _) => format!("HTTP {code}"),
         ureq::Error::Transport(e) => e.kind().to_string(),
     })?;
-    let release: serde_json::Value = serde_json::from_reader(answer.into_reader()).map_err(|e| e.to_string())?;
-    Ok(notes_in(release["body"].as_str().unwrap_or_default(), russian))
+    let changes = answer.into_string().map_err(|e| e.to_string())?;
+    let ours = changes_of(&changes, tag).ok_or_else(|| {
+        tr!(
+            "описания этой версии нет",
+            "this version has no description",
+            "此版本没有说明"
+        )
+    })?;
+    Ok(notes_in(&ours, russian))
 }
 
-/// The notes are written in English, then in Russian; the rest GitHub adds.
+/// The part of CHANGELOG.md about the version `tag`.
+fn changes_of(changes: &str, tag: &str) -> Option<String> {
+    let changes = changes.replace('\r', "");
+    let (_, rest) = changes.split_once(&format!("## [{tag}]"))?;
+    let (_, rest) = rest.split_once('\n')?;
+    let part = rest.split("\n## [").next()?.trim();
+    (!part.is_empty()).then(|| part.to_string())
+}
+
+/// The notes are written in English, then in Russian; the link to all changes isn't for reading.
 fn notes_in(body: &str, russian: bool) -> String {
     let body = body.replace('\r', "");
     let parts: Vec<&str> = body
         .split("\n\n")
         .map(str::trim)
-        .filter(|p| !p.is_empty() && !p.starts_with("**Full Changelog**") && !p.starts_with("<!--"))
+        .filter(|p| !p.is_empty() && !p.starts_with("[Full changelog") && !p.starts_with("<!--"))
         .collect();
-    let ours = |p: &&&str| crate::models::contains_cyrillic(p) == russian;
+    // By most of its letters: a button or a mod may be named in the other language.
+    let is_russian = |p: &str| {
+        let letters = p.chars().filter(|c| c.is_alphabetic());
+        let (own, all) = letters.fold((0, 0), |(own, all), c| (own + usize::from(!c.is_ascii()), all + 1));
+        own * 2 > all
+    };
+    let ours = |p: &&&str| is_russian(p) == russian;
     let mut chosen: Vec<&str> = parts.iter().filter(ours).copied().collect();
     if chosen.is_empty() {
         chosen = parts;
@@ -510,10 +534,22 @@ mod tests {
 
     #[test]
     fn the_notes_are_shown_in_one_language() {
-        let body = "New **button**.\r\n\r\nНовая **кнопка**.\r\n\r\n**Full Changelog**: https://x";
-        assert_eq!(notes_in(body, true), "Новая кнопка.");
-        assert_eq!(notes_in(body, false), "New button.");
+        let body =
+            "New **button** («Да»).\r\n\r\nНовая **кнопка** (OK).\r\n\r\n[Full changelog / Все изменения](https://x)";
+        assert_eq!(notes_in(body, true), "Новая кнопка (OK).");
+        assert_eq!(notes_in(body, false), "New button («Да»).");
         assert_eq!(notes_in("Only English.", true), "Only English.");
         assert_eq!(notes_in("", true), "");
+    }
+
+    #[test]
+    fn the_notes_of_a_version_are_found_in_the_list_of_changes() {
+        let changes = "# History\r\n\r\n## [v2.4.1](https://x)\r\n\r\nNewer.\r\n\r\n## [v2.4](https://x)\r\n\r\nOne.\r\n\r\nTwo.\r\n\r\n## [v2.3](https://x)\r\n\r\nOlder.\r\n";
+        assert_eq!(changes_of(changes, "v2.4").unwrap(), "One.\n\nTwo.");
+        assert_eq!(changes_of(changes, "v2.3").unwrap(), "Older.");
+        assert!(changes_of(changes, "v2.5").is_none());
+        // The program's own list: this version is in it, in both languages.
+        let own = changes_of(include_str!("../CHANGELOG.md"), concat!("v", env!("CARGO_PKG_VERSION"))).unwrap();
+        assert!(notes_in(&own, true) != notes_in(&own, false));
     }
 }

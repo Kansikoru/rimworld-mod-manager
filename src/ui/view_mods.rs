@@ -274,7 +274,7 @@ fn selected_workshop_ids(lists: &ModLists) -> Vec<String> {
         .chain(lists.all.iter().map(|m| m.package_id.as_str()));
     let mut out: Vec<String> = Vec::new();
     for id in ids.filter(|id| selected(id)) {
-        if let Some(ws) = lookup_mod(lists.index, lists.all, id).and_then(workshop_id_of) {
+        if let Some(ws) = lists.find(id).and_then(workshop_id_of) {
             if !out.contains(&ws) {
                 out.push(ws);
             }
@@ -283,16 +283,18 @@ fn selected_workshop_ids(lists: &ModLists) -> Vec<String> {
     out
 }
 
-/// Where the copies of a mod are; a click opens the folder.
-pub(super) fn copy_folders(ui: &mut Ui, dup: &crate::scanner::DuplicateModEntry) {
-    for (origin, dir) in &dup.origins {
-        ui.horizontal(|ui| {
-            origin_badge(ui, *origin);
-            let link = egui::RichText::new(dir.display().to_string()).size(12.0);
-            if ui.add(egui::Link::new(link)).clicked() {
-                open_external(dir);
-            }
-        });
+/// The tag of a copy the game doesn't list: why it has no "+".
+fn spare_badge(ui: &mut Ui, m: &ModInfo) {
+    if !crate::scanner::is_spare(&m.package_id) {
+        return;
+    }
+    let tag = crate::i18n::tr!("копия", "copy", "副本");
+    if let Some(tag) = tag_if_fits(ui, tag, THEME.text_muted) {
+        tag.on_hover_text(crate::i18n::tr!(
+            "Из одинаковых копий игра видит только одну, и это другая. Эту включить нельзя",
+            "Of such copies the game sees only one, and it is the other. This one can't be turned on",
+            "对于相同的副本，游戏只能识别其中一个，即另一个。此副本无法启用"
+        ));
     }
 }
 
@@ -303,6 +305,13 @@ struct ModLists<'a> {
     active: &'a [String],
     all: &'a [ModInfo],
     index: &'a std::collections::HashMap<String, usize>,
+    copies: &'a [crate::scanner::DuplicateModEntry],
+}
+
+impl<'a> ModLists<'a> {
+    fn find(&self, id: &str) -> Option<&'a ModInfo> {
+        lookup_mod(self.index, self.all, id).or_else(|| crate::app::copies::find_spare(self.copies, id))
+    }
 }
 
 /// Context menu item of a Workshop mod: what its author changed in the latest updates.
@@ -350,7 +359,7 @@ fn remove_mods_items(
     steamcmd: bool,
     out: &mut Option<(DeleteKind, Vec<String>)>,
 ) {
-    let removable = |id: &str| lookup_mod(lists.index, lists.all, id).filter(|m| !is_official_content(m, game_data));
+    let removable = |id: &str| lists.find(id).filter(|m| !is_official_content(m, game_data));
     let in_selection = lists.selected.len() > 1 && lists.selected.iter().any(|s| s.eq_ignore_ascii_case(pkg_id));
     let mods: Vec<&ModInfo> = if in_selection {
         lists.selected.iter().filter_map(|id| removable(id)).collect()
@@ -363,6 +372,7 @@ fn remove_mods_items(
     let subscribed = mods.iter().filter(|m| m.steam_item_id.is_some()).count();
     let reinstallable = mods
         .iter()
+        .filter(|m| !crate::scanner::is_spare(&m.package_id))
         .filter(|m| !m.frozen && (m.steam_item_id.is_some() || (steamcmd && workshop_id_of(m).is_some())))
         .count();
     let ids: Vec<String> = mods.iter().map(|m| m.package_id.clone()).collect();
@@ -494,7 +504,7 @@ impl MarkAction {
 }
 
 fn name_colors_label() -> &'static str {
-    tr!("Назвать цвета…", "Name the colours…", "命名颜色…")
+    tr!("Назвать цвета…", "Name the colors…", "命名颜色…")
 }
 
 /// "Note" and the "Colour" submenu of a mod's menu. The colour is for this mod, or for every
@@ -508,8 +518,7 @@ fn marks_context_menu(
     notes: &Notes,
     out: &mut Option<MarkAction>,
 ) {
-    if lookup_mod(lists.index, lists.all, pkg_id).is_some() && ui.button(tr!("Заметка…", "Note…", "备注…")).clicked()
-    {
+    if lists.find(pkg_id).is_some() && ui.button(tr!("Заметка…", "Note…", "备注…")).clicked() {
         *out = Some(MarkAction::Note(pkg_id.to_string()));
         ui.close();
     }
@@ -551,7 +560,7 @@ pub fn render_color_names(app: &mut App, ctx: &egui::Context) {
     }
     let t = app.i18n;
     let mut done = false;
-    let title = tr!("Названия цветов", "Names of the colours", "颜色名称");
+    let title = tr!("Названия цветов", "Names of the colors", "颜色名称");
     let open = super::windows::dialog(ctx, "color_names", title, 320.0, |ui, _| {
         // As tall as a field from the start, so the dot before it is level with it.
         ui.spacing_mut().interact_size.y = 30.0;
@@ -1194,58 +1203,13 @@ fn render_mods_main(app: &mut App, ui: &mut Ui, card: Option<super::mod_card::Pl
 
     render_dependency_alert(app, ui);
 
-    // Duplicate copies of the same mod (e.g. Workshop + game Mods folder); ones the player
-    // ignored stay hidden while they have the same copies.
-    let shown_dups = app.shown_duplicates();
-    let mut ignore_dup: Option<String> = None;
-    if !shown_dups.is_empty() {
-        card_container(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add(svg_icon(ICON_STATUS_DUPLICATE, Vec2::splat(18.0), THEME.accent_amber));
-                ui.label(
-                    egui::RichText::new(fmt(
-                        t.get(TranslationKey::ModsDuplicatesTitle),
-                        &[&shown_dups.len().to_string()],
-                    ))
-                    .color(THEME.accent_amber)
-                    .strong(),
-                );
-            });
-            for dup in &shown_dups {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!("{} ({})", dup.name, dup.package_id))
-                            .color(THEME.text_primary)
-                            .size(12.0),
-                    );
-                    if small_button(ui, t.get(TranslationKey::DuplicatesIgnore), ButtonStyle::Secondary)
-                        .on_hover_text(t.get(TranslationKey::DuplicatesIgnoreHint))
-                        .clicked()
-                    {
-                        ignore_dup = Some(dup.package_id.clone());
-                    }
-                });
-                copy_folders(ui, dup);
-            }
-        });
-        ui.add_space(4.0);
-    }
-    if let Some(id) = ignore_dup {
-        app.ignore_duplicate(&id);
-    }
-
     super::view_updated::updated_line(app, ui);
     render_version_issues(app, ui);
 
     // Narrow window: one list at a time, with a switch between them; the "Filters" button
     // shares its row.
     if ui.available_width() < NARROW_MODS {
-        let active: std::collections::HashSet<String> = app.active_mods.iter().map(|s| s.to_lowercase()).collect();
-        let available = app
-            .all_mods
-            .iter()
-            .filter(|m| !active.contains(&m.package_id.to_lowercase()))
-            .count();
+        let available = app.visible_available_rows().0;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             let active_count = app.active_mods.len();
@@ -2659,6 +2623,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                             active: &app.active_mods,
                                             all: &app.all_mods,
                                             index: &app.mod_index,
+                                            copies: &app.duplicate_mods,
                                         },
                                     );
                                     if !is_protected_package_id(pkg_id)
@@ -2697,6 +2662,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                             active: &app.active_mods,
                                             all: &app.all_mods,
                                             index: &app.mod_index,
+                                            copies: &app.duplicate_mods,
                                         },
                                         pkg_id,
                                         app.mod_colors.get(&pkg_id.to_lowercase()).copied(),
@@ -2714,6 +2680,7 @@ fn render_active_mods_column(app: &mut App, ui: &mut Ui) {
                                             active: &app.active_mods,
                                             all: &app.all_mods,
                                             index: &app.mod_index,
+                                            copies: &app.duplicate_mods,
                                         },
                                         pkg_id,
                                         game_data.as_deref(),
@@ -3113,7 +3080,10 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
     let trans_lang = app.translations.batch_lang;
     let mut open_translations = false;
     let (available_count, visible_rows) = app.visible_available_rows();
-    let mut visible_mods: Vec<_> = visible_rows.into_iter().map(|i| &app.all_mods[i]).collect();
+    let mut visible_mods: Vec<_> = visible_rows
+        .iter()
+        .filter_map(|&row| crate::app::copies::row_mod(&app.all_mods, &app.duplicate_mods, row))
+        .collect();
 
     // Order of the list (F9 of the plan): chosen here, applied at the end of the frame.
     let current_sort = app.inactive_sort;
@@ -3216,6 +3186,7 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                         let is_selected = app.selected_mod_ids.contains(&m.package_id)
                             || app.selected_mod_id.as_deref() == Some(&m.package_id);
 
+                        let spare_row = crate::scanner::is_spare(&m.package_id);
                         let relation = related.get(&m.package_id.to_lowercase());
                         let row = mod_row_frame(is_selected, relation.is_some(), hovered).show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -3292,7 +3263,9 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                     let steam_id_ctx = workshop_id_of(m);
                                     let pkg_id_ctx = m.package_id.clone();
                                     label_resp.context_menu(|ui| {
-                                        if ui.button(app.i18n.get(TranslationKey::ModsCtxActivate)).clicked() {
+                                        if !spare_row
+                                            && ui.button(app.i18n.get(TranslationKey::ModsCtxActivate)).clicked()
+                                        {
                                             activate_id = Some(pkg_id_ctx.clone());
                                             ui.close();
                                         }
@@ -3308,7 +3281,9 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                             activate_selected = true;
                                             ui.close();
                                         }
-                                        ui.separator();
+                                        if !spare_row {
+                                            ui.separator();
+                                        }
                                         if ui.button(app.i18n.get(TranslationKey::ModsCtxOpenFolder)).clicked() {
                                             open_external(&dir_path_ctx);
                                             ui.close();
@@ -3328,10 +3303,12 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                                 active: &app.active_mods,
                                                 all: &app.all_mods,
                                                 index: &app.mod_index,
+                                                copies: &app.duplicate_mods,
                                             },
                                         );
 
-                                        if !is_protected_package_id(&pkg_id_ctx)
+                                        if !spare_row
+                                            && !is_protected_package_id(&pkg_id_ctx)
                                             && !pkg_id_ctx.to_lowercase().starts_with("ludeon.rimworld")
                                         {
                                             ui.separator();
@@ -3347,7 +3324,7 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                                 ui.close();
                                             }
                                         }
-                                        if !pkg_id_ctx.to_lowercase().starts_with("ludeon.rimworld") {
+                                        if !spare_row && !pkg_id_ctx.to_lowercase().starts_with("ludeon.rimworld") {
                                             category_context_menu(
                                                 ui,
                                                 t,
@@ -3358,21 +3335,24 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                                 &mut cat_reset,
                                             );
                                         }
-                                        marks_context_menu(
-                                            ui,
-                                            t,
-                                            &ModLists {
-                                                selected: &app.selected_mod_ids,
-                                                active: &app.active_mods,
-                                                all: &app.all_mods,
-                                                index: &app.mod_index,
-                                            },
-                                            &pkg_id_ctx,
-                                            app.mod_colors.get(&pkg_id_ctx.to_lowercase()).copied(),
-                                            &app.notes,
-                                            &mut mark_action,
-                                        );
-                                        super::view_updated::versions_submenu(&app.updated, ui, m, &mut restore);
+                                        if !spare_row {
+                                            marks_context_menu(
+                                                ui,
+                                                t,
+                                                &ModLists {
+                                                    selected: &app.selected_mod_ids,
+                                                    active: &app.active_mods,
+                                                    all: &app.all_mods,
+                                                    index: &app.mod_index,
+                                                    copies: &app.duplicate_mods,
+                                                },
+                                                &pkg_id_ctx,
+                                                app.mod_colors.get(&pkg_id_ctx.to_lowercase()).copied(),
+                                                &app.notes,
+                                                &mut mark_action,
+                                            );
+                                            super::view_updated::versions_submenu(&app.updated, ui, m, &mut restore);
+                                        }
                                         remove_mods_items(
                                             ui,
                                             t,
@@ -3381,6 +3361,7 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                                 active: &app.active_mods,
                                                 all: &app.all_mods,
                                                 index: &app.mod_index,
+                                                copies: &app.duplicate_mods,
                                             },
                                             &pkg_id_ctx,
                                             game_data.as_deref(),
@@ -3403,6 +3384,7 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                     );
                                     gone_badge(ui, m, app.mod_updates.as_ref(), t);
                                     frozen_badge(ui, m, t);
+                                    spare_badge(ui, m);
                                     if let Some(u) = update_map.get(&m.package_id.to_lowercase()) {
                                         if update_badge(
                                             ui,
@@ -3433,6 +3415,9 @@ fn render_inactive_mods_column(app: &mut App, ui: &mut Ui) {
                                         .layout(egui::Layout::right_to_left(egui::Align::Center)),
                                     |ui| {
                                         ui.add_space(8.0); // room for the scrollbar
+                                        if spare_row {
+                                            return;
+                                        }
                                         if boxed_icon_button(ui, ICON_PLUS)
                                             .on_hover_text(t.get(TranslationKey::BtnActivate))
                                             .clicked()
@@ -3626,6 +3611,7 @@ mod mark_tests {
                     active: &app.active_mods,
                     all: &app.all_mods,
                     index: &app.mod_index,
+                    copies: &app.duplicate_mods,
                 };
                 marks_context_menu(ui, t, &lists, "note.off", None, &app.notes, &mut chosen);
             };

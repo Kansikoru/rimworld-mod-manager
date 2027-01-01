@@ -126,11 +126,11 @@ mod tests {
         let ctx = egui::Context::default();
         app.current_tab = AppTab::Mods;
         app.put_tab(AppTab::Mods, true);
-        assert_eq!(app.current_tab, AppTab::Workshop);
+        assert_eq!(app.current_tab, AppTab::Sets);
         // "Open in the mods" and the like.
         app.current_tab = AppTab::Mods;
-        app.go_to_tab_window(&ctx, AppTab::Sets);
-        assert_eq!(app.current_tab, AppTab::Sets);
+        app.go_to_tab_window(&ctx, AppTab::Workshop);
+        assert_eq!(app.current_tab, AppTab::Workshop);
         // From the window itself, while the program shows the last one that was left.
         for tab in app.visible_tabs() {
             if tab != AppTab::Settings {

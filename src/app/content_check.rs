@@ -244,7 +244,10 @@ impl App {
         if std::mem::take(&mut self.content.look_again) {
             cache.look_again();
         }
-        let (mods, active) = (self.all_mods.clone(), self.active_mods.clone());
+        let (mods, active) = (
+            crate::scanner::one_copy_each(&self.all_mods, &self.active_mods),
+            self.active_mods.clone(),
+        );
         let game_dir = self.steam_paths.game_path.clone();
         let version = self.steam_paths.game_version.clone();
         self.content.running_for.clone_from(&active);
@@ -401,7 +404,10 @@ impl App {
     /// Counts in the background what the save has of the mods `off`.
     pub(super) fn start_loss_count(&mut self, save: PathBuf, off: Vec<String>, before: Vec<String>) {
         self.content.loss = SaveLoss::default();
-        let (mods, now) = (self.all_mods.clone(), self.active_mods.clone());
+        let (mods, now) = (
+            crate::scanner::one_copy_each(&self.all_mods, &self.active_mods),
+            self.active_mods.clone(),
+        );
         let version = self.steam_paths.game_version.clone();
         let cache = self.content.cache.clone();
         self.content.loss_rx = Some(self.spawn_task(move || {

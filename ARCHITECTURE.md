@@ -95,6 +95,7 @@ Areas of the application, `src/app/`:
 | [report.rs](src/app/report.rs) | What goes into a bug report |
 | [collection_export.rs](src/app/collection_export.rs) | A modpack into a Steam collection: what it lacks, what it has besides, filling it |
 | [content_check.rs](src/app/content_check.rs) | Checking a list by the mods' files: code that is missing, overrides, what a save would lose, reasons for a place, replacements |
+| [copies.rs](src/app/copies.rs) | Several copies of one mod: a row for each |
 | [smart_colony_tab.rs](src/app/smart_colony_tab.rs) | Smart Colony QoL: downloading it from the Workshop, turning off the mods it replaces |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Finding the broken mod step by step |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Installing SteamCMD and downloading through it |
@@ -105,7 +106,7 @@ Areas of the application, `src/app/`:
 
 | File | What it does |
 |---|---|
-| [scanner.rs](src/scanner.rs) | Reads mod folders and `About.xml`, works out content and languages, drops duplicates with the same packageId |
+| [scanner.rs](src/scanner.rs) | Reads mod folders and `About.xml`, works out content and languages, lists copies of a mod as the game does |
 | [mod_watch.rs](src/mod_watch.rs) | Watches the mod folders and Steam's record of the versions in them: a look every 2 seconds moves the counters, a full scan starts by itself now and then |
 | [categories.rs](src/categories.rs) | A mod's category from what is inside it. The user's own categories win |
 | [matcher.rs](src/matcher.rs) | What is a translation and of which mod, matching translations by name |
@@ -295,7 +296,7 @@ On Windows everything is in `%LOCALAPPDATA%\RimWorldModManager`, on Linux in `~/
 | `user_order_rules.json` | The user's own order rules |
 | `ignored_order_warnings.json` | Pairs of mods whose order isn't warned about |
 | `community_rules.json` | Downloaded community rules |
-| `ignored_duplicates.json`, `optimizer_ignore.txt` | What the user asked not to show and not to touch |
+| `optimizer_ignore.txt` | What the user asked not to touch |
 | `modlist_tags.json`, `modlist_images\`, `modlist_settings\` | Modpack tags, pictures and settings |
 | `mod_settings_backup\` | Mod settings before a modpack's settings replaced them |
 | `backups\` | Copies of `ModsConfig.xml` |

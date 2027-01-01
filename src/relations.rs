@@ -49,7 +49,7 @@ fn translates(tr: &ModInfo, original: &ModInfo) -> bool {
 fn extends(addon: &ModInfo, base: &ModInfo) -> bool {
     !addon.is_translation_mod
         && !base.is_translation_mod
-        && !addon.package_id.eq_ignore_ascii_case(&base.package_id)
+        && plain_id(&addon.package_id) != plain_id(&base.package_id)
         && base.name_lower.chars().count() >= MIN_NAME
         && addon.name_lower.contains(&base.name_lower)
 }

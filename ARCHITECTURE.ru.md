@@ -95,6 +95,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | [report.rs](src/app/report.rs) | Что входит в отчёт об ошибке |
 | [collection_export.rs](src/app/collection_export.rs) | Сборка в коллекцию Steam: чего в ней не хватает, что лишнее, заполнение |
 | [content_check.rs](src/app/content_check.rs) | Проверка списка по файлам модов: недостающий чужой код, перекрытия, потери сейва, причины места, замены |
+| [copies.rs](src/app/copies.rs) | Несколько копий одного мода: у каждой своя строка |
 | [smart_colony_tab.rs](src/app/smart_colony_tab.rs) | Smart Colony QoL: загрузка из Workshop, отключение модов, которые он заменяет |
 | [bisect_tab.rs](src/app/bisect_tab.rs) | Поиск сломанного мода по шагам |
 | [steamcmd_tab.rs](src/app/steamcmd_tab.rs) | Установка SteamCMD и загрузки через него |
@@ -105,7 +106,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 
 | Файл | За что отвечает |
 |---|---|
-| [scanner.rs](src/scanner.rs) | Читает папки модов и `About.xml`, определяет содержимое и языки, убирает дубли с одинаковым packageId |
+| [scanner.rs](src/scanner.rs) | Читает папки модов и `About.xml`, определяет содержимое и языки, копии одного мода перечисляет так же, как игра |
 | [mod_watch.rs](src/mod_watch.rs) | Следит за папками модов и за записью Steam об их версиях: взгляд раз в 2 секунды двигает счётчики, полное сканирование само запускается изредка |
 | [categories.rs](src/categories.rs) | Категория мода по тому, что у него внутри. Ручные категории пользователя важнее |
 | [matcher.rs](src/matcher.rs) | Что является переводом и чей он, подбор переводов по названию |
@@ -295,7 +296,7 @@ RimWorld Mod Manager: программа на Rust (окно на egui/eframe), 
 | `user_order_rules.json` | Свои правила порядка |
 | `ignored_order_warnings.json` | Пары модов, о порядке которых не предупреждать |
 | `community_rules.json` | Скачанные правила сообщества |
-| `ignored_duplicates.json`, `optimizer_ignore.txt` | Что пользователь попросил не показывать и не трогать |
+| `optimizer_ignore.txt` | Что пользователь попросил не трогать |
 | `modlist_tags.json`, `modlist_images\`, `modlist_settings\` | Метки, картинки и настройки сборок |
 | `mod_settings_backup\` | Настройки модов до замены настройками сборки |
 | `backups\` | Копии `ModsConfig.xml` |

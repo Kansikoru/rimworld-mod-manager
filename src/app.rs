@@ -34,6 +34,7 @@ pub mod backups_tab;
 mod bisect_tab;
 pub mod collection_export;
 pub mod content_check;
+pub(crate) mod copies;
 pub mod drop_install;
 mod machine_translation;
 mod modpacks_tab;
@@ -77,25 +78,6 @@ fn tab_icon(tab: AppTab) -> egui::ImageSource<'static> {
         AppTab::Analyzer => ICON_SEARCH,
         AppTab::Settings => ICON_SETTINGS,
     }
-}
-
-fn ignored_duplicates_path() -> PathBuf {
-    crate::game_install::manager_data_dir().join("ignored_duplicates.json")
-}
-
-fn load_ignored_duplicates(path: &Path) -> HashMap<String, Vec<PathBuf>> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
-}
-
-fn save_ignored_duplicates(path: &Path, ignored: &HashMap<String, Vec<PathBuf>>) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let text = serde_json::to_string_pretty(ignored).map_err(std::io::Error::other)?;
-    crate::fs_util::write_atomic(path, text)
 }
 
 /// Runs its function when dropped: at the end of a job, however it ends (a panic too).
@@ -323,7 +305,7 @@ pub fn changelog_id_of(m: &ModInfo) -> Option<String> {
 
 /// A mod that came from the Workshop and isn't frozen yet can be frozen.
 pub fn can_freeze(m: &ModInfo) -> bool {
-    !m.frozen && workshop_id_of(m).is_some()
+    !m.frozen && !crate::scanner::is_spare(&m.package_id) && workshop_id_of(m).is_some()
 }
 
 /// Deletion waiting for the user's confirmation in a modal window.
@@ -540,9 +522,9 @@ impl AppTab {
     /// Every tab, in the side bar's order.
     pub const ALL: [AppTab; 8] = [
         AppTab::Mods,
-        AppTab::Workshop,
         AppTab::Sets,
         AppTab::Saves,
+        AppTab::Workshop,
         AppTab::Translations,
         AppTab::Optimizer,
         AppTab::Analyzer,
@@ -738,9 +720,6 @@ pub struct App {
     pub color_filter: std::collections::HashSet<crate::mod_colors::ModColor>,
     /// DLCs shown (lowercase IDs; empty: all): mods that require one of them.
     pub dlc_filter: std::collections::HashSet<&'static str>,
-    /// Copies in the duplicates card the player hid (`ignored_duplicates.json`): lowercase
-    /// package ID -> the folders it had then. A new copy shows the mod again.
-    pub ignored_duplicates: HashMap<String, Vec<PathBuf>>,
     /// Order of the available mods list and the data it needs, loaded when first chosen:
     /// Steam's details of the Workshop items (by Workshop ID), folder sizes and creation
     /// dates (by lowercase package ID).
@@ -1160,7 +1139,6 @@ impl App {
             naming_colors: false,
             color_filter: std::collections::HashSet::new(),
             dlc_filter: std::collections::HashSet::new(),
-            ignored_duplicates: load_ignored_duplicates(&ignored_duplicates_path()),
             inactive_sort: InactiveSort::Default,
             workshop_stats: None,
             workshop_stats_rx: None,
@@ -1202,6 +1180,7 @@ impl App {
                 },
                 search: String::new(),
                 items: Vec::new(),
+                pages: None,
                 selected: None,
                 error: None,
                 rx: None,
@@ -1784,7 +1763,7 @@ pub fn modpack_from_collection(
 
 /// Adds `id` (lower case) unless the list already has it in any letter case.
 pub fn add_active_id(active: &mut Vec<String>, id: &str) -> bool {
-    if active.iter().any(|a| a.eq_ignore_ascii_case(id)) {
+    if crate::scanner::is_spare(id) || active.iter().any(|a| a.eq_ignore_ascii_case(id)) {
         return false;
     }
     active.push(id.to_lowercase());
@@ -1798,7 +1777,7 @@ pub fn move_mods(active: &mut Vec<String>, ids: &[String], to: usize) {
     let mut wanted: Vec<String> = Vec::with_capacity(ids.len());
     for id in ids {
         let lower = id.to_lowercase();
-        if !wanted.contains(&lower) {
+        if !wanted.contains(&lower) && !crate::scanner::is_spare(&lower) {
             wanted.push(lower);
         }
     }
@@ -1873,7 +1852,7 @@ impl App {
     /// Finds an installed mod by package ID: case-insensitive, and understands the
     /// `_steam` suffix RimWorld adds to a Workshop copy when a local copy also exists.
     pub fn find_mod(&self, id: &str) -> Option<&ModInfo> {
-        lookup_mod(&self.mod_index, &self.all_mods, id)
+        lookup_mod(&self.mod_index, &self.all_mods, id).or_else(|| copies::find_spare(&self.duplicate_mods, id))
     }
 
     /// Official content (Core/DLC in the game's Data folder) — never touched by the optimizer or deletion.
@@ -1908,6 +1887,7 @@ impl App {
 
     fn apply_category_overrides(&mut self) {
         crate::categories::assign_categories(&mut self.all_mods, &self.category_overrides);
+        self.dress_spare_copies();
         if let Err(e) =
             crate::categories::save_overrides(&crate::categories::overrides_path(), &self.category_overrides)
         {
@@ -2075,10 +2055,14 @@ impl App {
         let game_mm = self.steam_paths.game_major_minor();
         self.rescan_rx = Some(self.spawn_task(move || {
             let scanned = scan_mods(workshop.as_deref(), local.as_deref(), data.as_deref());
-            // Two copies with the same packageId show up twice in the game's mod list: keep one, warn about it.
-            let (mut unique, duplicates) = crate::scanner::dedupe_mods(scanned);
+            // Several copies of a mod: listed as the game lists them, with a warning.
+            let turned_away = crate::scanner::last_copies_turned_away();
+            let (mut unique, mut duplicates) = crate::scanner::dedupe_mods(scanned, &turned_away);
             // `*ByVersion` blocks of About.xml for the installed game version (S16).
             crate::scanner::resolve_versioned_fields(&mut unique, game_mm.as_deref());
+            for dup in &mut duplicates {
+                crate::scanner::resolve_versioned_fields(&mut dup.spare, game_mm.as_deref());
+            }
             classify_and_link_translations(&mut unique);
             crate::categories::assign_categories(&mut unique, &overrides);
             let optimizer_dds = crate::optimizer::count_wrong_orientation(
@@ -2244,6 +2228,7 @@ impl App {
         // Sets can be added or changed in the game itself: re-read them with the mods.
         self.refresh_modlists();
         self.rebuild_mod_index();
+        self.dress_spare_copies();
 
         // Drop cached thumbnails of mods that are gone (the cache folder doesn't grow forever).
         let previews: std::collections::HashSet<PathBuf> =
@@ -2935,44 +2920,6 @@ impl App {
             .and_then(|r| r.mods.get(&package_id.to_lowercase()))
     }
 
-    // ----- Duplicates the player hid (F9 of the plan) -----
-
-    /// Duplicates to show: not hidden, or hidden with other folders than now.
-    pub fn shown_duplicates(&self) -> Vec<&crate::scanner::DuplicateModEntry> {
-        self.duplicate_mods
-            .iter()
-            .filter(|d| !self.is_duplicate_ignored(d))
-            .collect()
-    }
-
-    fn is_duplicate_ignored(&self, d: &crate::scanner::DuplicateModEntry) -> bool {
-        self.ignored_duplicates
-            .get(&d.package_id.to_lowercase())
-            .is_some_and(|dirs| d.origins.iter().all(|(_, dir)| dirs.contains(dir)))
-    }
-
-    /// The duplicates that are hidden now (Settings).
-    pub fn hidden_duplicates(&self) -> Vec<&crate::scanner::DuplicateModEntry> {
-        self.duplicate_mods
-            .iter()
-            .filter(|d| self.is_duplicate_ignored(d))
-            .collect()
-    }
-
-    /// "Ignore" on a duplicate: hidden while it has these copies.
-    pub fn ignore_duplicate(&mut self, package_id: &str) {
-        let Some(d) = self
-            .duplicate_mods
-            .iter()
-            .find(|d| d.package_id.eq_ignore_ascii_case(package_id))
-        else {
-            return;
-        };
-        let dirs = d.origins.iter().map(|(_, dir)| dir.clone()).collect();
-        self.ignored_duplicates.insert(package_id.to_lowercase(), dirs);
-        self.save_ignored_duplicates();
-    }
-
     // ----- Settings in one file (F9 of the plan, item 22) -----
 
     /// "Save settings to a file": the current settings go to disk first, then into the zip.
@@ -3015,24 +2962,6 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             Err(e) => self.status_message = fmt(t.get(TranslationKey::SettingsBackupError), &[&e.to_string()]),
-        }
-    }
-
-    /// Shows every hidden duplicate again.
-    pub fn show_ignored_duplicates(&mut self) {
-        self.ignored_duplicates.clear();
-        self.save_ignored_duplicates();
-    }
-
-    /// Shows one hidden duplicate again.
-    pub fn show_ignored_duplicate(&mut self, package_id: &str) {
-        self.ignored_duplicates.remove(&package_id.to_lowercase());
-        self.save_ignored_duplicates();
-    }
-
-    fn save_ignored_duplicates(&mut self) {
-        if let Err(e) = save_ignored_duplicates(&ignored_duplicates_path(), &self.ignored_duplicates) {
-            self.status_message = fmt(self.i18n.get(TranslationKey::DuplicatesSaveFailed), &[&e.to_string()]);
         }
     }
 
@@ -3325,7 +3254,7 @@ impl App {
         let pending = PendingDelete {
             kind: DeleteKind::Single,
             ids: vec![m.package_id.clone()],
-            names: vec![m.name.clone()],
+            names: vec![self.name_to_delete(m)],
             copies: Vec::new(),
             pack: None,
         };
@@ -3353,7 +3282,7 @@ impl App {
         let pending = PendingDelete {
             kind,
             ids: mods.iter().map(|m| m.package_id.clone()).collect(),
-            names: mods.iter().map(|m| m.name.clone()).collect(),
+            names: mods.iter().map(|m| self.name_to_delete(m)).collect(),
             copies: Vec::new(),
             pack: None,
         };
@@ -3376,8 +3305,8 @@ impl App {
         match kind {
             DeleteKind::Unsubscribe => {
                 if done.steam_ok {
-                    let ids: Vec<String> = targets.iter().map(|(id, _, _)| id.clone()).collect();
-                    self.turn_off(&ids);
+                    let gone: Vec<_> = targets.iter().map(|(id, dir, _)| (id.clone(), dir.clone())).collect();
+                    self.turn_off(&self.without_other_copies(&gone));
                     let removals = targets.into_iter().filter_map(|(_, dir, ws)| {
                         let ws = ws?;
                         let accepted = done.unsubscribed.contains(&ws);
@@ -3405,12 +3334,12 @@ impl App {
             // The mods stay installed and enabled; the rescan picks up the new folders.
             DeleteKind::Freeze | DeleteKind::Unfreeze => {}
             _ => {
-                let gone: Vec<String> = targets
+                let gone: Vec<(String, PathBuf)> = targets
                     .into_iter()
                     .filter(|(_, dir, _)| !dir.exists())
-                    .map(|(id, _, _)| id)
+                    .map(|(id, dir, _)| (id, dir))
                     .collect();
-                self.turn_off(&gone);
+                self.turn_off(&self.without_other_copies(&gone));
             }
         }
     }
@@ -4045,11 +3974,12 @@ impl eframe::App for App {
             .frame(status_frame)
             .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
+                    let text = ui.label(
                         egui::RichText::new(&self.status_message)
                             .color(THEME.text_secondary)
                             .size(12.0),
                     );
+                    crate::ui::seasons::keep_readable(ui.ctx(), text.rect);
                     if self.steam_progress.is_some() || self.steam_queue.has_downloads() {
                         ui.add_space(8.0);
                         if crate::ui::components::small_button(
@@ -4288,9 +4218,12 @@ impl App {
             ui.add(egui::Label::new(fmt(t.get(body), &[&pending.names.len().to_string()])).wrap());
             ui.add_space(8.0);
             windows::list_above(ui, room, 48.0, |ui| {
-                for (name, id) in pending.names.iter().zip(&pending.ids) {
+                for (at, name) in pending.names.iter().enumerate() {
                     let name = egui::RichText::new(name).color(THEME.text_secondary).size(12.0);
-                    ui.add(egui::Label::new(name).wrap()).on_hover_text(id);
+                    let row = ui.add(egui::Label::new(name).wrap());
+                    if let Some(id) = pending.ids.get(at) {
+                        row.on_hover_text(id);
+                    }
                 }
             });
             ui.add_space(12.0);
@@ -5302,7 +5235,7 @@ mod tests {
             paths.local_mods_path.as_deref(),
             paths.game_data_path.as_deref(),
         );
-        let (mut mods, _) = crate::scanner::dedupe_mods(scanned);
+        let (mut mods, _) = crate::scanner::dedupe_mods(scanned, &[]);
         crate::scanner::resolve_versioned_fields(&mut mods, paths.game_major_minor().as_deref());
         classify_and_link_translations(&mut mods);
         let config = get_default_mods_config_path().expect("ModsConfig.xml");

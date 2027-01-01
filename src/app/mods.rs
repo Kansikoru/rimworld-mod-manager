@@ -135,26 +135,37 @@ impl App {
         text_ok && (!self.filters_on() || (self.passes_category_filter(m) && self.passes_extra_filters(m, game_mm)))
     }
 
-    /// The available mod count before filtering, and the rows shown after filtering.
+    /// The available mod count before filtering, and the rows shown after filtering
+    /// (`copies::row_mod`): next to a mod its copies the game doesn't list.
     pub(crate) fn visible_available_rows(&self) -> (usize, Vec<usize>) {
-        // A Workshop copy with the _steam suffix is already active.
+        // `<id>_steam` is a mod of its own only next to a copy in the Mods folder.
         let active: HashSet<_> = self
             .active_mods
             .iter()
-            .map(|id| {
-                let lower = id.to_lowercase();
-                lower.strip_suffix("_steam").map(str::to_string).unwrap_or(lower)
-            })
+            .map(|id| self.find_mod(id).map_or(id, |m| &m.package_id).to_lowercase())
             .collect();
         let queries = self.queries(&self.available_search_query);
         let game_mm = self.steam_paths.game_major_minor();
+        let mut spares: HashMap<String, Vec<usize>> = HashMap::new();
+        for (i, m) in crate::app::copies::spares(&self.duplicate_mods).enumerate() {
+            let of = spares.entry(crate::mod_content::plain_id(&m.package_id)).or_default();
+            of.push(self.all_mods.len() + i);
+        }
         let mut total = 0;
         let mut shown = Vec::new();
         for (i, m) in self.all_mods.iter().enumerate() {
-            if !active.contains(&m.package_id.to_lowercase()) {
+            let own = (!active.contains(&m.package_id.to_lowercase())).then_some(i);
+            let copies = match spares.is_empty() {
+                true => None,
+                false => spares.remove(&crate::mod_content::plain_id(&m.package_id)),
+            };
+            for row in own.into_iter().chain(copies.into_iter().flatten()) {
+                let Some(m) = crate::app::copies::row_mod(&self.all_mods, &self.duplicate_mods, row) else {
+                    continue;
+                };
                 total += 1;
                 if self.mod_shown(Some(m), &m.package_id, &queries, game_mm.as_deref()) {
-                    shown.push(i);
+                    shown.push(row);
                 }
             }
         }
@@ -315,6 +326,7 @@ impl App {
     /// compared case-insensitively and stored in lower case, like ModsConfig.xml does).
     /// Returns whether it was added.
     pub fn activate_mod(&mut self, id: &str) -> bool {
+        self.tell_of_spare(id);
         add_active_id(&mut self.active_mods, id)
     }
 
@@ -324,8 +336,12 @@ impl App {
             .visible_available_rows()
             .1
             .into_iter()
-            .map(|i| self.all_mods[i].package_id.clone())
+            .filter_map(|row| self.all_mods.get(row).map(|m| m.package_id.clone()))
             .collect();
+        // One copy of a mod is enough: the game turns the second one off.
+        let one_each = crate::scanner::one_copy_each(&self.all_mods, &self.active_mods);
+        let one_each: HashSet<String> = one_each.into_iter().map(|m| m.package_id).collect();
+        let ids: Vec<_> = ids.into_iter().filter(|id| one_each.contains(id)).collect();
         let enabled: Vec<String> = ids.into_iter().filter(|id| self.activate_mod(id)).collect();
         self.turn_on_translations_of(&enabled);
         self.validate_deps();
@@ -355,6 +371,30 @@ impl App {
             self.status_message = fmt(self.i18n.get(TranslationKey::DepTurnedOff), &[&name]);
             self.turn_off_translations_of(&[id.to_string()]);
             self.validate_deps();
+        }
+    }
+
+    /// Whether the mod a translation is for is on, or isn't known.
+    pub fn original_is_on(&self, translation: &ModInfo) -> bool {
+        let of = translation
+            .parent_package_id
+            .as_deref()
+            .map(crate::mod_content::plain_id);
+        of.is_none_or(|of| self.active_mods.iter().any(|id| crate::mod_content::plain_id(id) == of))
+    }
+
+    /// The switch of an installed translation. One turned on goes to the end, after its mod.
+    pub fn turn_translation(&mut self, id: &str, on: bool) {
+        if !on {
+            self.deactivate_mod(id);
+        } else if self.activate_mod(id) {
+            self.validate_deps();
+            self.status_message = tr!(
+                "Включён перевод: {} (порядок не сохранён)",
+                "Translation turned on: {} (order not saved)",
+                "已启用翻译：{}（排序未保存）",
+                self.mod_display_name(id)
+            );
         }
     }
 
@@ -400,7 +440,8 @@ impl App {
     pub(super) fn add_translations_of(&mut self, ids: &[String], speaks: impl Fn(&ModInfo) -> bool) -> Vec<String> {
         let game = self.steam_paths.game_major_minor();
         let fits = |m: &ModInfo| crate::version_check::supports_version(m, game.as_deref()) != Some(false);
-        let on = crate::relations::translations_to_turn_on(&self.active_mods, ids, &self.all_mods, speaks, fits);
+        let all = crate::scanner::one_copy_each(&self.all_mods, &self.active_mods);
+        let on = crate::relations::translations_to_turn_on(&self.active_mods, ids, &all, speaks, fits);
         for id in &on {
             add_active_id(&mut self.active_mods, id);
         }
@@ -756,6 +797,7 @@ impl App {
         };
         match self.drop_target.take() {
             Some(DropTarget::Active(to)) => {
+                drag.ids.iter().for_each(|id| self.tell_of_spare(id));
                 move_mods(&mut self.active_mods, &drag.ids, to);
                 if !drag.from_active {
                     self.turn_on_translations_of(&drag.ids);
@@ -910,5 +952,52 @@ mod tests {
             h.observe(&[i.to_string()]);
         }
         assert_eq!(h.undo.len(), ActiveHistory::MAX_STEPS);
+    }
+
+    /// A mod from the Mods folder and its Workshop copy are two rows, each on or off by itself.
+    #[test]
+    fn both_copies_of_a_mod_are_rows_of_their_own() {
+        let copy = |id: &str, origin, dir: &str| ModInfo {
+            package_id: id.into(),
+            origin,
+            dir_path: dir.into(),
+            ..Default::default()
+        };
+        let mut app = App {
+            rescan_rx: None,
+            ..App::default()
+        };
+        let (mods, duplicates) = crate::scanner::dedupe_mods(
+            vec![
+                copy("my.mod", crate::models::ModOrigin::Workshop, "ws/1"),
+                copy("My.Mod", crate::models::ModOrigin::Local, "Mods/Mine"),
+            ],
+            &[],
+        );
+        (app.all_mods, app.duplicate_mods) = (mods, duplicates);
+        app.rebuild_mod_index();
+        let off = |app: &App| -> Vec<String> {
+            let rows = app.visible_available_rows().1.into_iter();
+            rows.map(|i| app.all_mods[i].package_id.clone()).collect()
+        };
+        app.active_mods.clear();
+        assert_eq!(off(&app), ["my.mod_steam", "My.Mod"]);
+        app.active_mods = vec!["my.mod_steam".into()];
+        assert_eq!(off(&app), ["My.Mod"]);
+        assert_eq!(
+            app.find_mod("my.mod_steam").unwrap().dir_path,
+            std::path::Path::new("ws/1")
+        );
+        app.active_mods = vec!["my.mod".into()];
+        assert_eq!(off(&app), ["my.mod_steam"]);
+        // "Enable All" doesn't turn the second copy on.
+        app.activate_all_mods();
+        assert_eq!(app.active_mods, ["my.mod"]);
+        // The game's list still says `_steam` though the copy in Mods is gone.
+        app.all_mods.truncate(1);
+        app.all_mods[0].package_id = "my.mod".into();
+        app.rebuild_mod_index();
+        app.active_mods = vec!["my.mod_steam".into()];
+        assert!(off(&app).is_empty());
     }
 }

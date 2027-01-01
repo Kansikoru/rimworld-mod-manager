@@ -232,7 +232,7 @@ mod tests {
             paths.local_mods_path.as_deref(),
             paths.game_data_path.as_deref(),
         );
-        let (mut mods, _) = crate::scanner::dedupe_mods(mods);
+        let (mut mods, _) = crate::scanner::dedupe_mods(mods, &[]);
         crate::scanner::resolve_versioned_fields(&mut mods, paths.game_major_minor().as_deref());
         let ids: Vec<String> = mods.iter().map(|m| m.package_id.clone()).collect();
         let place = crate::sorter::sort_load_order_with_db(&ids, &mods, None);

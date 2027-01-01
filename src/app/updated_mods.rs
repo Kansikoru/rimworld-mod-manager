@@ -69,7 +69,8 @@ impl App {
         let since = save.and_then(|save| self.nothing_since(save));
         let of_save = save.map(|save| plain_ids(&save.ids)).unwrap_or_default();
         // A frozen mod keeps its version.
-        let mods: Vec<ModInfo> = self.all_mods.iter().filter(|m| !m.frozen).cloned().collect();
+        let mut mods = crate::scanner::one_copy_each(&self.all_mods, &self.active_mods);
+        mods.retain(|m| !m.frozen);
         let workshop = self.steam_paths.workshop_path.clone();
         let steamcmd = self.steamcmd_dir();
         let programs = self.steam_paths.steam_path.iter().chain([&steamcmd]);

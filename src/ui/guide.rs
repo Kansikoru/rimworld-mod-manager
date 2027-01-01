@@ -24,7 +24,7 @@ pub enum Place {
     TabSwitches,
     Feedback,
     Companion,
-    Copies,
+    ModUpdates,
     Languages,
     SteamCmdSwitch,
     SteamCmdInstall,
@@ -86,7 +86,7 @@ fn page_of(place: Place) -> (AppTab, Option<Section>) {
         Place::TabSwitches => (Settings, Some(Section::Tabs)),
         Place::Feedback => (Settings, Some(Section::About)),
         Place::Companion => (Settings, Some(Section::Companion)),
-        Place::Copies => (Settings, Some(Section::Mods)),
+        Place::ModUpdates => (Settings, Some(Section::Order)),
         Place::SteamCmdSwitch | Place::SteamCmdInstall => (Settings, Some(Section::Steam)),
         Place::Translator => (Settings, Some(Section::Translator)),
         Place::MachineTranslation => (Translations, None),
@@ -183,12 +183,12 @@ fn words(place: Place) -> (&'static str, &'static str) {
                 "供游戏使用的小模组，可以不安装。它会测量游戏加载时间和模组占用的显存，日志分析器会显示哪些模组较慢或互相冲突。它不会改变游戏内容。"
             ),
         ),
-        Place::Copies => (
-            tr!("Версии и копии", "Versions and copies", "版本和副本"),
+        Place::ModUpdates => (
+            tr!("Обновления модов", "Mod updates", "模组更新"),
             tr!(
-                "Программа следит, какие моды обновились после последнего сейва. Если обновление всё сломало, нажмите на мод правой кнопкой и верните прошлую версию. Ниже - копии одного мода, которые вы скрыли.",
-                "The app watches which mods were updated after your last save. If an update broke something, right-click the mod and bring back the version before. Below are the copies of a mod you have hidden.",
-                "程序会关注上次存档后更新了哪些模组。如果更新导致问题，请右键点击模组并恢复之前的版本。下方是您隐藏的模组副本。"
+                "Программа следит, какие моды обновились после последнего сейва. Если обновление всё сломало, нажмите на мод правой кнопкой и верните прошлую версию.",
+                "The app watches which mods were updated after your last save. If an update broke something, right-click the mod and bring back the version before.",
+                "程序会关注上次存档后更新了哪些模组。如果更新导致问题，请右键点击模组并恢复之前的版本。"
             ),
         ),
         Place::Languages => (
@@ -210,7 +210,7 @@ fn words(place: Place) -> (&'static str, &'static str) {
         Place::Translator => (
             tr!("Переводчик модов", "Mod translator", "模组翻译器"),
             tr!(
-                "Если у мода нет перевода, программа переведёт его сама. Скачайте здесь язык, с которого переводить, чаще всего это английский. Ошибки в таком переводе будут, поэтому готовый перевод из Мастерской лучше.",
+                "Если у мода нет перевода, программа переведёт его сама. Скачайте здесь язык, с которого переводить, чаще всего это английский. Ошибки в таком переводе будут, поэтому готовый перевод из Workshop лучше.",
                 "If a mod has no translation, the app can translate it for you. Download the language to translate from here, mostly it is English. Such a translation has mistakes, so a ready one from the Workshop is better.",
                 "如果模组没有翻译，程序可以为您翻译。请在这里下载源语言，通常是英语。这种翻译会有错误，因此创意工坊的现成翻译更好。"
             ),
@@ -264,7 +264,7 @@ impl App {
             Place::TabSwitches,
             Place::Feedback,
             Place::Companion,
-            Place::Copies,
+            Place::ModUpdates,
             Place::Languages,
             Place::SteamCmdSwitch,
             Place::SteamCmdInstall,

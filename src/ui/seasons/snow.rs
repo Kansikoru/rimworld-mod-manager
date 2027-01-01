@@ -266,6 +266,19 @@ impl SnowDrift {
         }
     }
 
+    /// Lets the snow between `from` and `to` sink to `height`; it slopes up on both sides.
+    pub(super) fn sink(&mut self, (from, to): (f32, f32), height: f32, dt: f32) {
+        let cells = self.heights.len().saturating_sub(1).max(1) as f32;
+        let share = (8.0 * dt).min(1.0);
+        for i in 0..self.heights.len() {
+            let x = i as f32 / cells * self.width;
+            let cap = height + (from - x).max(x - to).max(0.0) * 0.35;
+            for h in [&mut self.heights[i], &mut self.back_heights[i]] {
+                *h -= (*h - cap).max(0.0) * share;
+            }
+        }
+    }
+
     /// Mean height across the middle 70% of the drift (used to trigger the colonist shovel cycle).
     pub(super) fn top(&self) -> f32 {
         self.heights.iter().copied().fold(0.0, f32::max)

@@ -179,9 +179,10 @@ impl ContentCache {
     }
 }
 
-/// An ID as the conditions compare it: lower case, without the game's `_steam`.
+/// An ID as the conditions compare it: lower case, without the game's `_steam` and the folder of
+/// a spare copy.
 pub fn plain_id(id: &str) -> String {
-    let lower = id.trim().to_lowercase();
+    let lower = crate::scanner::without_folder(id.trim()).to_lowercase();
     lower.strip_suffix("_steam").map_or(lower.clone(), str::to_string)
 }
 
@@ -717,7 +718,7 @@ mod tests {
             paths.local_mods_path.as_deref(),
             paths.game_data_path.as_deref(),
         );
-        let (mods, _) = crate::scanner::dedupe_mods(mods);
+        let (mods, _) = crate::scanner::dedupe_mods(mods, &[]);
         let active: HashSet<String> = mods.iter().map(|m| plain_id(&m.package_id)).collect();
         let version = paths.game_version.as_deref();
         let mut cache = ContentCache::default();

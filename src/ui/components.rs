@@ -740,13 +740,23 @@ const SWITCH_SIZE: Vec2 = Vec2::new(36.0, 20.0);
 
 /// An on/off switch: a pill with a round knob, the accent color when on.
 pub fn toggle_switch(ui: &mut Ui, on: &mut bool) -> egui::Response {
+    switch(ui, None, on)
+}
+
+/// The switch of a row in a list that scrolls. egui tells widgets apart by their place, and another
+/// row's switch in that place would slide over to its own state; `of` is what the row is about.
+pub fn row_switch(ui: &mut Ui, of: &str, on: &mut bool) -> egui::Response {
+    switch(ui, Some(egui::Id::unique(("row_switch", of))), on)
+}
+
+fn switch(ui: &mut Ui, slides_as: Option<egui::Id>, on: &mut bool) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(SWITCH_SIZE, Sense::click());
     if response.clicked() {
         *on = !*on;
         response.mark_changed();
     }
     if ui.is_rect_visible(rect) {
-        let t = ui.ctx().animate_bool_responsive(response.id, *on);
+        let t = ui.ctx().animate_bool_responsive(slides_as.unwrap_or(response.id), *on);
         let off_fill = if response.hovered() {
             THEME.border_strong.gamma_multiply(1.3)
         } else {
@@ -1223,6 +1233,33 @@ pub fn shown_path(path: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use crate::ui::test_screen::Screen;
+
+    #[test]
+    fn switches_stand_still_while_their_list_scrolls() {
+        let ctx = egui::Context::default();
+        // Where the knobs are, from the left end of their switches, in one frame.
+        let knobs = |rows: &[(&str, bool)]| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::splat(300.0))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                for (of, on) in rows {
+                    row_switch(ui, of, &mut on.clone());
+                }
+            });
+            output.textures_delta.clear();
+            let knob = |s: &egui::epaint::ClippedShape| match &s.shape {
+                egui::Shape::Circle(c) => Some(c.center.x),
+                _ => None,
+            };
+            output.shapes.iter().filter_map(knob).collect::<Vec<f32>>()
+        };
+        let before = knobs(&[("a", true), ("b", false), ("c", true)]);
+        assert!(before[0] > before[1] && before[0] == before[2]);
+        let after = knobs(&[("b", false), ("c", true), ("d", false)]);
+        assert_eq!(after, [before[1], before[2], before[1]]);
+    }
 
     #[test]
     fn a_fold_and_the_rest_of_a_list_open_on_a_click() {

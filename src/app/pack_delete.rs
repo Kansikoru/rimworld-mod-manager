@@ -415,7 +415,8 @@ impl App {
                     .find(|m| m.package_id.eq_ignore_ascii_case(&dup.package_id))?;
                 let id = dir.file_name()?.to_str()?;
                 let steam = dir.parent() == self.steam_paths.workshop_path.as_deref();
-                (steam && *dir != m.dir_path && unwanted.iter().any(|u| u == id)).then(|| ModInfo {
+                let listed = self.all_mods.iter().any(|m| m.dir_path == *dir);
+                (steam && !listed && unwanted.iter().any(|u| u == id)).then(|| ModInfo {
                     dir_path: dir.clone(),
                     steam_item_id: Some(id.to_string()),
                     ..(*m).clone()

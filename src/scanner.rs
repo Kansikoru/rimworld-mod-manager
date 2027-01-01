@@ -759,49 +759,135 @@ pub fn scan_languages(mod_dir: &Path) -> Vec<String> {
     result
 }
 
-/// Removes extra copies of the same packageId (case-insensitive), keeping scan order.
-/// A local copy wins over a Workshop copy — RimWorld refers to the Workshop one as `<id>_steam`.
-/// Returns the unique mods and the list of duplicates found (for a warning in the UI).
-pub fn dedupe_mods(mods: Vec<ModInfo>) -> (Vec<ModInfo>, Vec<DuplicateModEntry>) {
-    let mut unique: Vec<ModInfo> = Vec::with_capacity(mods.len());
-    let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+/// Lists the mods as the game does (`ModLister.TryAddMod`). A mod that is both in the Mods folder
+/// and in the Workshop is listed twice, the Workshop copy as `<id>_steam`. Of two copies from the
+/// same place the game takes one and never looks at the other: `turned_away` has the ones it didn't
+/// take (`copies_turned_away`); without them the first copy found is listed. The other one goes to
+/// `DuplicateModEntry::spare`.
+/// Returns the listed mods and the mods with several copies and where they are.
+pub fn dedupe_mods(mods: Vec<ModInfo>, turned_away: &[std::path::PathBuf]) -> (Vec<ModInfo>, Vec<DuplicateModEntry>) {
+    let turned_away: HashSet<String> = turned_away.iter().map(|dir| dir_key(dir)).collect();
+    let mut listed: Vec<ModInfo> = Vec::with_capacity(mods.len());
+    let mut index: std::collections::HashMap<(String, bool), usize> = std::collections::HashMap::new();
     let mut dups: Vec<DuplicateModEntry> = Vec::new();
     let mut dup_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
 
     for m in mods {
-        let key = m.package_id.to_lowercase();
-        match index.get(&key) {
-            None => {
-                index.insert(key, unique.len());
-                unique.push(m);
+        let id = m.package_id.to_lowercase();
+        let workshop = m.origin == ModOrigin::Workshop;
+        let same_place = index.get(&(id.clone(), workshop)).copied();
+        let twin = index.get(&(id.clone(), !workshop)).copied();
+        if let Some(first) = same_place.or(twin) {
+            // The same folder reached twice is not a second copy.
+            let here = dir_key(&m.dir_path);
+            if [same_place, twin]
+                .into_iter()
+                .flatten()
+                .any(|at| dir_key(&listed[at].dir_path) == here)
+            {
+                continue;
             }
-            Some(&pos) => {
-                // The same folder reached twice is not a second copy.
-                if dir_key(&m.dir_path) == dir_key(&unique[pos].dir_path) {
-                    continue;
-                }
-                let di = *dup_index.entry(key.clone()).or_insert_with(|| {
-                    dups.push(DuplicateModEntry {
-                        package_id: unique[pos].package_id.clone(),
-                        name: unique[pos].name.clone(),
-                        origins: vec![(unique[pos].origin, unique[pos].dir_path.clone())],
-                    });
-                    dups.len() - 1
+            let at = *dup_index.entry(id.clone()).or_insert_with(|| {
+                dups.push(DuplicateModEntry {
+                    package_id: listed[first].package_id.clone(),
+                    name: listed[first].name.clone(),
+                    origins: vec![(listed[first].origin, listed[first].dir_path.clone())],
+                    spare: Vec::new(),
                 });
-                dups[di].origins.push((m.origin, m.dir_path.clone()));
-                if m.origin == ModOrigin::Local && unique[pos].origin == ModOrigin::Workshop {
-                    unique[pos] = m;
+                dups.len() - 1
+            });
+            dups[at].origins.push((m.origin, m.dir_path.clone()));
+        }
+        match same_place {
+            None => {
+                index.insert((id, workshop), listed.len());
+                listed.push(m);
+            }
+            Some(at) => {
+                let mut spare = if turned_away.contains(&dir_key(&listed[at].dir_path))
+                    && !turned_away.contains(&dir_key(&m.dir_path))
+                {
+                    std::mem::replace(&mut listed[at], m)
+                } else {
+                    m
+                };
+                let folder = spare.dir_path.file_name().unwrap_or_default().to_string_lossy();
+                spare.package_id = format!("{}{SPARE}{folder}", spare.package_id);
+                if let Some(&dup) = dup_index.get(&id) {
+                    dups[dup].spare.push(spare);
                 }
             }
         }
     }
-    // A frozen copy next to its subscription is what the user asked for, not a mistake.
-    dups.retain(|d| {
-        !index
-            .get(&d.package_id.to_lowercase())
-            .is_some_and(|&pos| unique[pos].frozen)
-    });
-    (unique, dups)
+
+    // A frozen copy next to its subscription is what the user asked for, not a mistake: it
+    // stands for both.
+    let mut frozen: HashSet<String> = HashSet::new();
+    let mut hidden: HashSet<usize> = HashSet::new();
+    for ((id, workshop), &at) in &index {
+        let Some(&local) = index.get(&(id.clone(), false)).filter(|_| *workshop) else {
+            continue;
+        };
+        if listed[local].frozen {
+            frozen.insert(id.clone());
+            hidden.insert(at);
+        } else {
+            listed[at].package_id.push_str("_steam");
+        }
+    }
+    dups.retain(|d| !frozen.contains(&d.package_id.to_lowercase()));
+    let listed = listed.into_iter().enumerate().filter(|(at, _)| !hidden.contains(at));
+    (listed.map(|(_, m)| m).collect(), dups)
+}
+
+/// The mods without the second copy of any (`<id>` and `<id>_steam`): the one that is on stays,
+/// the one from the Mods folder when both or none are. For checks that know mods by plain IDs.
+pub fn one_copy_each(mods: &[ModInfo], active: &[String]) -> Vec<ModInfo> {
+    let on: HashSet<String> = active.iter().map(|id| id.to_lowercase()).collect();
+    let ids: HashSet<String> = mods.iter().map(|m| m.package_id.to_lowercase()).collect();
+    let steam_wins = |plain: &str| !on.contains(plain) && on.contains(&format!("{plain}_steam"));
+    let stays = |m: &&ModInfo| {
+        let id = m.package_id.to_lowercase();
+        match id.strip_suffix("_steam") {
+            Some(plain) if ids.contains(plain) => steam_wins(plain),
+            _ => !(ids.contains(&format!("{id}_steam")) && steam_wins(&id)),
+        }
+    };
+    mods.iter().filter(stays).cloned().collect()
+}
+
+/// The copies the game didn't take at its last start: it names them in its log, each followed by
+/// the one it took. Which of two Workshop copies that is depends on the order Steam gives them in.
+pub fn copies_turned_away(log: &str) -> Vec<std::path::PathBuf> {
+    let mut lines = log.lines();
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    while let Some(line) = lines.next() {
+        if !line.contains("Tried loading mod with the same packageId multiple times") {
+            continue;
+        }
+        let (Some(away), Some(taken)) = (lines.next(), lines.next()) else {
+            break;
+        };
+        // The list is made anew now and then: the last word counts.
+        let (away, taken) = (Path::new(away.trim()), Path::new(taken.trim()));
+        found.retain(|dir| dir != taken && dir != away);
+        found.push(away.to_path_buf());
+    }
+    found
+}
+
+/// `copies_turned_away` of the newest log on this computer.
+pub fn last_copies_turned_away() -> Vec<std::path::PathBuf> {
+    use std::io::Read;
+    // The game says it while it starts; a log of a long play may be huge.
+    const START: u64 = 16 * 1024 * 1024;
+    let logs = crate::analyzer::detect_rimworld_log_paths();
+    let mut text = Vec::new();
+    if let Some(file) = logs.first().and_then(|(_, path)| std::fs::File::open(path).ok()) {
+        // A read that breaks off leaves what was read.
+        let _ = file.take(START).read_to_end(&mut text);
+    }
+    copies_turned_away(&String::from_utf8_lossy(&text))
 }
 
 #[derive(Debug, Clone)]
@@ -809,6 +895,21 @@ pub struct DuplicateModEntry {
     pub package_id: String,
     pub name: String,
     pub origins: Vec<(ModOrigin, std::path::PathBuf)>,
+    /// The copies the game doesn't list: rows of their own to be seen and deleted, with the ID `<id>#<folder>`; they can't be turned on.
+    pub spare: Vec<ModInfo>,
+}
+
+/// Stands between the ID and the folder of a copy the game doesn't list. No real ID has it.
+const SPARE: char = '#';
+
+/// The ID is of a copy the game doesn't list (`DuplicateModEntry::spare`).
+pub fn is_spare(id: &str) -> bool {
+    id.contains(SPARE)
+}
+
+/// The ID without the folder of a copy the game doesn't list.
+pub fn without_folder(id: &str) -> &str {
+    id.split(SPARE).next().unwrap_or(id)
 }
 
 #[cfg(test)]
@@ -886,18 +987,21 @@ mod tests {
         let folder = dir.join("Mods").join("1195427067");
         std::fs::create_dir_all(&folder).unwrap();
         let path = folder.display().to_string();
-        let (unique, dups) = dedupe_mods(vec![
-            m("com.bymarcin.ArchitectIcons", ModOrigin::Workshop, &path),
-            m(
-                "com.bymarcin.ArchitectIcons",
-                ModOrigin::Local,
-                &if crate::platform::CASE_INSENSITIVE_PATHS {
-                    path.to_uppercase()
-                } else {
-                    format!("{path}/")
-                },
-            ),
-        ]);
+        let (unique, dups) = dedupe_mods(
+            vec![
+                m("com.bymarcin.ArchitectIcons", ModOrigin::Workshop, &path),
+                m(
+                    "com.bymarcin.ArchitectIcons",
+                    ModOrigin::Local,
+                    &if crate::platform::CASE_INSENSITIVE_PATHS {
+                        path.to_uppercase()
+                    } else {
+                        format!("{path}/")
+                    },
+                ),
+            ],
+            &[],
+        );
         assert_eq!(unique.len(), 1);
         assert!(dups.is_empty(), "one folder seen twice is not two copies");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1263,10 +1367,13 @@ mod tests {
             m("b.second", ModOrigin::Workshop, "ws/3"),
             m("Brrainz.Harmony", ModOrigin::Local, "Mods/Harmony"),
         ];
-        let (unique, dups) = dedupe_mods(mods);
+        let (unique, dups) = dedupe_mods(mods, &[]);
         let ids: Vec<&str> = unique.iter().map(|m| m.package_id.as_str()).collect();
-        assert_eq!(ids, vec!["a.first", "Brrainz.Harmony", "b.second"]);
-        assert_eq!(unique[1].origin, ModOrigin::Local);
+        assert_eq!(
+            ids,
+            vec!["a.first", "brrainz.harmony_steam", "b.second", "Brrainz.Harmony"]
+        );
+        assert_eq!(unique[3].origin, ModOrigin::Local);
         assert_eq!(dups.len(), 1);
         assert_eq!(dups[0].origins.len(), 2);
 
@@ -1275,9 +1382,63 @@ mod tests {
             frozen: true,
             ..m("Brrainz.Harmony", ModOrigin::Local, "Mods/Harmony (frozen)")
         };
-        let (unique, dups) = dedupe_mods(vec![m("brrainz.harmony", ModOrigin::Workshop, "ws/2009463077"), frozen]);
+        let (unique, dups) = dedupe_mods(
+            vec![m("brrainz.harmony", ModOrigin::Workshop, "ws/2009463077"), frozen],
+            &[],
+        );
         assert!(unique.len() == 1 && unique[0].frozen);
         assert!(dups.is_empty());
+    }
+
+    /// Two Workshop copies: the row is the copy the game takes, as its log tells.
+    #[test]
+    fn of_two_workshop_copies_the_one_the_game_takes_is_listed() {
+        let log = "ERROR [Verse] Tried loading mod with the same packageId multiple times: A.Leg. Ignoring the duplicates.\r\n\
+                   ws/1\r\nws/2\r\n    at Verse.Log.Error";
+        let away = copies_turned_away(log);
+        assert_eq!(away, [std::path::PathBuf::from("ws/1")]);
+        let mods = || {
+            vec![
+                m("a.leg", ModOrigin::Workshop, "ws/1"),
+                m("A.Leg", ModOrigin::Workshop, "ws/2"),
+            ]
+        };
+        let (listed, dups) = dedupe_mods(mods(), &away);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].dir_path, Path::new("ws/2"));
+        assert_eq!(dups[0].spare.len(), 1);
+        assert_eq!(dups[0].spare[0].package_id, "a.leg#1");
+        assert_eq!(dups[0].spare[0].dir_path, Path::new("ws/1"));
+        // Nothing in the log: the first one.
+        let (listed, dups) = dedupe_mods(mods(), &[]);
+        assert_eq!(listed[0].dir_path, Path::new("ws/1"));
+        assert_eq!(dups[0].spare[0].package_id, "A.Leg#2");
+        // Another start took the other one: the last word counts.
+        let later = format!("{log}\nTried loading mod with the same packageId multiple times: A.Leg.\nws/2\nws/1\n");
+        assert_eq!(copies_turned_away(&later), [std::path::PathBuf::from("ws/2")]);
+    }
+
+    /// For the checks one of the two copies stays: the one that is on.
+    #[test]
+    fn one_copy_stays_for_the_checks() {
+        let (mods, _) = dedupe_mods(
+            vec![
+                m("a.mod", ModOrigin::Workshop, "ws/1"),
+                m("A.Mod", ModOrigin::Local, "Mods/A"),
+                m("b.real_steam", ModOrigin::Workshop, "ws/2"),
+            ],
+            &[],
+        );
+        let of = |active: &[&str]| -> Vec<String> {
+            let active: Vec<String> = active.iter().map(|id| id.to_string()).collect();
+            one_copy_each(&mods, &active)
+                .into_iter()
+                .map(|m| m.package_id)
+                .collect()
+        };
+        assert_eq!(of(&[]), ["A.Mod", "b.real_steam"]);
+        assert_eq!(of(&["a.mod_steam"]), ["a.mod_steam", "b.real_steam"]);
+        assert_eq!(of(&["a.mod_steam", "a.mod"]), ["A.Mod", "b.real_steam"]);
     }
 
     #[test]

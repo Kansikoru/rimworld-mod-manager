@@ -12,7 +12,13 @@ pub fn classify_and_link_translations(mods: &mut [ModInfo]) {
     for (i, m) in mods.iter().enumerate() {
         let id_lower = m.package_id.to_lowercase();
         id_to_index.insert(id_lower.clone(), i);
-        name_to_id.insert(clean_name(&m.name), id_lower);
+        // A translation names its mod without the `_steam` of a second copy.
+        let steam_copy = id_lower.ends_with("_steam") && m.origin == crate::models::ModOrigin::Workshop;
+        if steam_copy {
+            name_to_id.entry(clean_name(&m.name)).or_insert(id_lower);
+        } else {
+            name_to_id.insert(clean_name(&m.name), id_lower);
+        }
     }
 
     // 2. Identify translation mods
